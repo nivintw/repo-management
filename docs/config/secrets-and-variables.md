@@ -88,6 +88,7 @@ Two things override that skip-if-exists default for an existing secret:
 
 - **`--force-secrets`** (on both `plan` and `apply`) re-pushes *every* declared secret
   unconditionally — the blunt rotation lever.
+
 - **Source timestamps (automatic under Actions).** GitHub does expose each secret's
   `updated_at`, even though it hides the value. When `plan` or `apply` runs inside GitHub Actions, the
   tool reads the `updated_at` of its *own* repo's Actions secrets — the ones backing the
@@ -105,6 +106,7 @@ Two things override that skip-if-exists default for an existing secret:
     `FOO: ${{ secrets.FOO }}`, not `FOO: ${{ secrets.BAR }}`. The comparison keys off the
     source secret's *name*, so a renamed mapping just won't match. (This repo's
     `test_workflow_secrets` enforces the identity for its own workflows.)
+
   - The source secret must be a **repo-level** Actions secret — org-level secrets inherited
     by the repo aren't returned by the read.
 

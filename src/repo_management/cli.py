@@ -40,7 +40,7 @@ from repo_management.roadmap import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
     from repo_management.changes import Change
 
@@ -105,7 +105,7 @@ def _fail(message: str) -> typer.Exit:
 
 
 @contextmanager
-def _api_errors() -> Iterator[None]:
+def _api_errors() -> Generator[None]:
     """Map the expected API/config/IO failures to a clean ``error:`` exit, never a traceback."""
     try:
         yield
