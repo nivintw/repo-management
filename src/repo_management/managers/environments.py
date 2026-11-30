@@ -60,8 +60,11 @@ if TYPE_CHECKING:
 class _BranchPolicyLike(Protocol):
     """Anything exposing GitHub's two branch-policy flags — the config model or PyGithub's."""
 
-    protected_branches: bool
-    custom_branch_policies: bool
+    # Read-only properties: PyGithub exposes these flags without setters, and they're only read.
+    @property
+    def protected_branches(self) -> bool: ...
+    @property
+    def custom_branch_policies(self) -> bool: ...
 
 
 class EnvironmentsManager:
