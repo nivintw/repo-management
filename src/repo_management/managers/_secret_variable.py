@@ -73,31 +73,35 @@ def plan_secrets(
     """Diff ``desired`` secrets against ``container.get_secrets()``.
 
     Values are write-only, so an existing secret is normally left untouched — re-pushing it
-    every apply is pure churn. The list is authoritative: anything absent from ``desired`` is
-    deleted. ``policy`` (see :class:`SecretsPolicy`, default skip-if-exists) decides when an
-    *existing* secret is re-pushed anyway.
+    every apply is pure churn. ``policy`` (see :class:`SecretsPolicy`, default skip-if-exists)
+    decides when an *existing* secret is re-pushed anyway. Management is per item: a secret
+    not in ``desired`` is never touched, and one marked ``absent`` is deleted if it exists. An
+    empty ``desired`` manages nothing, so the live listing is skipped.
     """
+    if not desired:
+        return []
     policy = policy or SecretsPolicy()
     # getattr, not attribute access: the SecretsContainer protocol only promises get_secrets()
     # yields objects with a name, and this helper also serves the environments manager. A
     # container that doesn't expose updated_at just reads as undatable — which _source_is_newer
     # already treats as skip-if-exists — rather than crashing a run that isn't even comparing.
-    existing = {
-        secret.name: getattr(secret, "updated_at", None) for secret in container.get_secrets()
-    }
+    # Keyed by the uppercased name: GitHub stores secret names uppercase and matches them
+    # case-insensitively, so a config's `token` is the live `TOKEN`.
+    existing = {secret.name.upper(): secret for secret in container.get_secrets()}
     changes: list[Change] = []
     for secret in desired:
-        if secret.name not in existing:
+        live = existing.get(secret.name.upper())
+        if secret.absent:
+            if live is not None:
+                changes.append(_delete_secret(container, live.name, domain, target_prefix))
+        elif live is None:
             changes.append(_upsert_secret(container, secret, domain, target_prefix, exists=False))
-        elif policy.force or _source_is_newer(secret, existing[secret.name], policy.source_secrets):
-            changes.append(_upsert_secret(container, secret, domain, target_prefix, exists=True))
-
-    wanted = {secret.name for secret in desired}
-    changes.extend(
-        _delete_secret(container, name, domain, target_prefix)
-        for name in existing
-        if name not in wanted
-    )
+        elif policy.force or _source_is_newer(
+            secret, getattr(live, "updated_at", None), policy.source_secrets
+        ):
+            # Re-push under the live name, so a config's `token` addresses the live `TOKEN`.
+            renamed = secret.model_copy(update={"name": live.name})
+            changes.append(_upsert_secret(container, renamed, domain, target_prefix, exists=True))
     return changes
 
 
@@ -179,21 +183,28 @@ def plan_variables(
 ) -> list[Change]:
     """Diff ``desired`` variables against ``container.get_variables()``.
 
-    Mirrors :class:`~repo_management.managers.variables.VariablesManager`'s policy: values are
-    readable, so an existing variable is updated only when its value actually differs, and the
-    list is authoritative — anything absent is deleted.
+    Values are readable, so an existing variable is updated only when its value actually
+    differs. Management is per item: a variable not in ``desired`` is never touched, and one
+    marked ``absent`` is deleted if it exists. An empty ``desired`` manages nothing, so the live
+    listing is skipped.
     """
-    existing = {variable.name: variable for variable in container.get_variables()}
+    if not desired:
+        return []
+    # Uppercased like secret names: GitHub matches variable names case-insensitively.
+    existing = {variable.name.upper(): variable for variable in container.get_variables()}
     changes: list[Change] = []
 
     for item in desired:
-        current = existing.get(item.name)
+        current = existing.get(item.name.upper())
+        if item.absent:
+            if current is not None:
+                changes.append(_delete_variable(current, domain, target_prefix))
+            continue
         # A variable's value IS diff-input — shown in the plan and compared to decide
         # update-vs-no-op — so it must be resolved here, unlike a secret's. But one variable
         # whose value is truly absent (no inline value, and its source env var unset) must not
         # abort the whole plan: emit a per-item diagnostic and carry on, so every other line
-        # (including unrelated deletes below) still shows. The CLI reports the diagnostic and
-        # exits non-zero.
+        # still shows. The CLI reports the diagnostic and exits non-zero.
         try:
             value = item.resolve()
         except ConfigError as exc:
@@ -203,13 +214,6 @@ def plan_variables(
             changes.append(_create_variable(container, item.name, value, domain, target_prefix))
         elif current.value != value:
             changes.append(_update_variable(current, value, domain, target_prefix))
-
-    wanted_names = {item.name for item in desired}
-    changes.extend(
-        _delete_variable(variable, domain, target_prefix)
-        for name, variable in existing.items()
-        if name not in wanted_names
-    )
     return changes
 
 

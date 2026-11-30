@@ -4,7 +4,7 @@
 # Shared baseline config for nivintw repos. Pulled in via `extends:` from every applied
 # config (gha-public.yml, gha-private.yml, and further layers like package.yml built on top
 # of them) and merged underneath each. A base file lists no repos of its own. A child can override
-# a section — e.g. set `secrets: null` — to opt that repo out of an authoritative section.
+# a section — e.g. set `labels: null` — to opt that repo out of an authoritative section.
 #
 # EDIT ME. These are safe defaults — tighten/loosen to taste. Reminder on semantics:
 #   - A section you DECLARE is authoritative: anything on the repo not listed here is
@@ -12,6 +12,8 @@
 #   - EXCEPT collaborators / teams / deploy_keys, which are add-only by default: they manage
 #     only what they list and never revoke anything else. Set `<section>_mode: authoritative`
 #     to opt one back into pruning.
+#   - AND secrets / variables / webhooks, which are managed per item: only listed items are
+#     managed, unlisted ones are never touched, and `absent: true` deletes one.
 #   - `~DEFAULT_BRANCH` resolves per-repo (main here, master on cxxserv/cxxtests).
 
 settings:
@@ -134,9 +136,8 @@ rulesets:
 
 variables:
   # Actions variables. Unlike secrets, values are readable, shown in plans, and updated
-  # only when they differ. Authoritative: a variable not listed here is deleted — so if a
-  # workflow authenticates with a variable (e.g. an App client ID), declare it here or an
-  # apply will remove it.
+  # only when they differ. Managed per item: only the variables listed here are managed;
+  # anything else on a repo is left alone, and `absent: true` retires one fleet-wide.
   - {name: CI_CLIENT_ID, value: Iv23lieFW7nh4fTOAbgf}
   # The CI App's slug: the scaffold's approve-bot-prs workflow uses it to recognize PRs
   # authored by the App (Renovate / release-please) before approving them.

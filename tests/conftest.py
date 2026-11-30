@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -65,6 +66,9 @@ def make_autolink(
     return autolink
 
 
+_HOOK_IDS = itertools.count(1)
+
+
 def make_hook(
     url: str,
     events: list[str],
@@ -72,9 +76,11 @@ def make_hook(
     active: bool,
     content_type: str = "json",
     insecure_ssl: str = "0",
+    hook_id: int | None = None,
 ) -> MagicMock:
-    """Build a mock PyGithub webhook with the given config."""
+    """Build a mock PyGithub webhook with the given config (and a unique id unless given)."""
     hook = MagicMock(name=f"Hook({url})")
+    hook.id = next(_HOOK_IDS) if hook_id is None else hook_id
     hook.events = events
     hook.active = active
     hook.config = {"url": url, "content_type": content_type, "insecure_ssl": insecure_ssl}
@@ -104,3 +110,47 @@ def make_deploy_key(title: str, key: str, *, read_only: bool = True) -> MagicMoc
     deploy_key.key = key
     deploy_key.read_only = read_only
     return deploy_key
+
+
+def make_rule(rule_type: str, **attrs: object) -> MagicMock:
+    """Build a mock environment protection rule of ``rule_type``."""
+    rule = MagicMock(name=f"ProtectionRule({rule_type})")
+    rule.type = rule_type
+    for key, value in attrs.items():
+        setattr(rule, key, value)
+    return rule
+
+
+def make_environment(
+    name: str,
+    *,
+    wait_timer: int | None = None,
+    reviewers: list[MagicMock] | None = None,
+    prevent_self_review: bool | None = None,
+    branch_policy: dict[str, bool] | None = None,
+) -> MagicMock:
+    """Build a mock PyGithub environment with the given protection rules and no secrets."""
+    env = MagicMock(name=f"Environment({name})")
+    env.name = name
+    rules = []
+    if wait_timer is not None:
+        rules.append(make_rule("wait_timer", wait_timer=wait_timer))
+    if reviewers is not None or prevent_self_review is not None:
+        rules.append(
+            make_rule(
+                "required_reviewers",
+                prevent_self_review=prevent_self_review or False,
+                reviewers=reviewers or [],
+            )
+        )
+    env.protection_rules = rules
+    if branch_policy is not None:
+        policy = MagicMock(name="BranchPolicy")
+        policy.protected_branches = branch_policy["protected_branches"]
+        policy.custom_branch_policies = branch_policy["custom_branch_policies"]
+        env.deployment_branch_policy = policy
+    else:
+        env.deployment_branch_policy = None
+    env.get_secrets.return_value = []
+    env.get_variables.return_value = []
+    return env

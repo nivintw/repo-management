@@ -14,7 +14,7 @@ algorithm and base64 body (see :func:`~repo_management.config.normalize_deploy_k
 ``ssh-keygen``-style trailing comment, or the ambient whitespace a YAML block scalar can
 introduce, must not cause a key that's otherwise unchanged to be planned as a spurious
 delete+recreate. The same normalizer governs the ``extends:`` keyed-list merge for this
-section (see ``config.py``'s ``_KEY_NORMALIZERS``), so two entries differing only by
+section (see ``config.py``'s ``_KEYED_LISTS``), so two entries differing only by
 comment/whitespace can't both survive a merge as if they were different keys.
 
 GitHub's deploy-key API has no update endpoint, and PyGithub's ``RepositoryKey.update()``

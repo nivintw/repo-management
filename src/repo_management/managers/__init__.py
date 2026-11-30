@@ -58,8 +58,8 @@ def build_managers(
 
     ``force_secrets`` re-pushes existing secret values (rotation) instead of skipping them;
     ``source_secrets`` re-pushes only the secrets whose source changed more recently than the
-    target's ``updated_at``. Every other manager is stateless, so both only reach
-    :class:`SecretsManager`.
+    target's ``updated_at``. Both reach :class:`SecretsManager` and the environment secrets
+    of :class:`EnvironmentsManager`; every other manager is stateless.
     """
     return [
         SettingsManager(),
@@ -76,7 +76,7 @@ def build_managers(
         PagesManager(),
         SecretsManager(force=force_secrets, source_secrets=source_secrets),
         VariablesManager(),
-        EnvironmentsManager(),
+        EnvironmentsManager(force=force_secrets, source_secrets=source_secrets),
     ]
 
 
