@@ -78,12 +78,17 @@ class LabelsManager:
         after_description = (
             item.description if item.description is not None else current.description
         )
+        before = _summary(current.color, current.description)
+        after = _summary(item.color, after_description)
+        if current.name != item.name:
+            # A case-only rename would otherwise show identical before and after.
+            before, after = {"name": current.name, **before}, {"name": item.name, **after}
         return Change(
             domain=self.domain,
             action=Action.UPDATE,
             target=f"label:{item.name}",
-            before=_summary(current.color, current.description),
-            after=_summary(item.color, after_description),
+            before=before,
+            after=after,
             apply=apply,
         )
 
