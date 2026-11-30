@@ -599,3 +599,41 @@ def test_plan_repo_lets_a_fleet_fatal_condition_escape(monkeypatch: pytest.Monke
 
     with pytest.raises(RateLimitExceededException):
         plan_repo(MagicMock(), SharedConfig())
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        BadCredentialsException(401, {"message": "Bad credentials"}),
+        RateLimitExceededException(403, {"message": "rate limit exceeded"}),
+    ],
+)
+def test_plan_config_lets_a_fleet_fatal_fetch_escape(exc: GithubException) -> None:
+    """A dead token or rate limit on the repo fetch dooms the run, not just that repo.
+
+    The fetch is the first call made for every repository, so it's where a dead token is most
+    likely to show up. ``get_repo`` rewraps API errors as ``ConfigError`` to name the repo; it
+    must not rewrap these, or each repository would report the same failure in turn.
+    """
+    client = MagicMock()
+    client.get_repo.side_effect = exc
+
+    with pytest.raises(type(exc)):
+        plan_config(client, Config(repos=["o/a", "o/b"]))
+    client.get_repo.assert_called_once_with("o/a")  # surfaced once, not per repository
+
+
+def test_preflight_lets_a_fleet_fatal_condition_escape() -> None:
+    """The fourth isolation point honors the same contract as plan, fetch and apply."""
+    change = Change(
+        "secrets",
+        Action.CREATE,
+        "secret:TOK",
+        None,
+        None,
+        lambda: None,
+        preflight=_raiser(RateLimitExceededException(403, {"message": "rate limit exceeded"})),
+    )
+
+    with pytest.raises(RateLimitExceededException):
+        preflight_plan(RepoPlan("o/r", [change]))

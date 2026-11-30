@@ -9,7 +9,13 @@ import os
 import warnings
 from typing import TYPE_CHECKING
 
-from github import Auth, Github, GithubException
+from github import (
+    Auth,
+    BadCredentialsException,
+    Github,
+    GithubException,
+    RateLimitExceededException,
+)
 
 from repo_management.config import ConfigError
 
@@ -20,6 +26,12 @@ if TYPE_CHECKING:
 
 TOKEN_ENV = "GITHUB_TOKEN"  # noqa: S105 — env var name, not a secret
 SOURCE_REPO_ENV = "GITHUB_REPOSITORY"
+
+# Conditions that doom the whole run rather than one repository: a token GitHub rejects, or an
+# exhausted rate limit. Isolating them per repository would report one problem N times and — as
+# PyGithub retries rate-limit responses with backoff — stall on every repo in turn. Every layer
+# that isolates or rewraps failures lets these through, so they surface once at the CLI boundary.
+FLEET_FATAL = (BadCredentialsException, RateLimitExceededException)
 
 
 def api_message(exc: GithubException) -> str:
@@ -83,9 +95,12 @@ def get_repo(client: Github, full_name: str) -> Repository:
 
     Raises:
         ConfigError: If the repository cannot be fetched.
+        BadCredentialsException, RateLimitExceededException: Unwrapped — see ``FLEET_FATAL``.
     """
     try:
         return client.get_repo(full_name)
+    except FLEET_FATAL:
+        raise
     except GithubException as exc:
         msg = f"cannot access repository {full_name!r}: {api_message(exc)}"
         raise ConfigError(msg) from exc
