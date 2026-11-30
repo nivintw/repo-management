@@ -8,10 +8,9 @@ actual applied configs and assert invariants about what they resolve to — so a
 ``extends:`` or a fat-fingered section can't silently change what an apply does to live
 repos. The motivating cases:
 
-- ddns (#22): it must inherit the standardised credentials from the package/base layers and
-  prune the legacy pre-scaffold names.
-- repo-management itself: as the fleet's secret source it must retain every ``value_from_env``
-  secret any config injects, or an apply prunes the source out from under the fleet.
+- ddns (#22): it must inherit exactly the standardised credentials from the package/base layers.
+- repo-management itself: as the fleet's secret source it must declare every ``value_from_env``
+  secret any config injects, so the vault it feeds the fleet from stays under management.
 """
 
 from __future__ import annotations
@@ -33,27 +32,23 @@ CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
 
 def _names(items: list[Secret] | list[Variable] | None) -> set[str]:
-    return {item.name for item in items or []}
+    """The names a config keeps present (``absent`` entries are being deleted)."""
+    return {item.name for item in items or [] if not item.absent}
 
 
 def test_ddns_resolves_to_standardised_credentials() -> None:
-    """package.yml manages ddns directly: exactly the standard creds, pruning legacy ones.
-
-    The exact-set assertions are authoritative — anything ddns carries that is NOT listed is
-    pruned by an apply. That is precisely how this migration retires the pre-scaffold names:
-    GIST_SECRET and CI_APP_SECRET (secrets) and CI_APP_APPID (variable).
-    """
+    """package.yml manages ddns directly: exactly the standard creds, and nothing marked absent."""
     config = load_config(CONFIG_DIR / "package.yml")
 
     assert config.repos == ["nivintw/ddns"]
     assert config.settings is not None
     assert config.settings.private is False
 
-    # Authoritative sections must be declared (not the old `null` opt-out), or an apply
-    # would leave the legacy credentials in place.
+    # The sections must be declared (not the old `null` opt-out), or the creds go unmanaged.
     assert config.secrets is not None
     assert config.variables is not None
 
+    assert not any(item.absent for item in [*config.secrets, *config.variables])
     assert _names(config.secrets) == {"CI_APP_PRIVATE_KEY", "GIST_PAT", "RENOVATE_APP_PRIVATE_KEY"}
     assert _names(config.variables) == {"CI_CLIENT_ID", "CI_APP_SLUG", "RENOVATE_CLIENT_ID"}
 
@@ -62,10 +57,10 @@ def test_repo_management_vault_holds_every_injected_secret() -> None:
     """The source repo's own config must retain every value_from_env secret any config injects.
 
     apply-config.yml injects each value_from_env secret from repo-management's own Actions
-    secrets into the managed repos. repo-management is itself managed (authoritatively), so a
-    secret its config omits is pruned from the source — breaking the fleet apply. A narrower
-    authoritative secrets set on the source once did exactly that to a vaulted token; this
-    locks it shut by deriving the expected set from every config rather than hard-coding it.
+    secrets into the managed repos, and repo-management is itself managed. Under the old
+    section-authoritative rule a narrower secrets set on the source once pruned a vaulted token;
+    the source must still declare (and never mark ``absent``) each one. The expected set is
+    derived from every config rather than hard-coded.
     """
     vault = load_config(CONFIG_DIR / "repo-management.yml")
 
@@ -76,10 +71,13 @@ def test_repo_management_vault_holds_every_injected_secret() -> None:
     # live repo private and 404 every public URL.
     assert vault.settings.private is False
 
+    configs = [load_config(path) for path in CONFIG_DIR.glob("*.yml")]
+    # The source name, not the destination name: the workflow exports the vault's secret of
+    # that name as the env var, whatever name the target repo gives it.
     injected = {
-        secret.name
-        for path in CONFIG_DIR.glob("*.yml")
-        for secret in load_config(path).secrets or []
+        secret.value_from_env
+        for config in configs
+        for secret in config.all_secrets()
         if secret.value_from_env is not None
     }
     missing = injected - _names(vault.secrets)

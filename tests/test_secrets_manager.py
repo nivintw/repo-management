@@ -243,16 +243,92 @@ def test_absent_secret_creates_regardless_of_source(
     assert [c.action for c in changes] == [Action.CREATE]
 
 
-def test_unlisted_secret_is_deleted(repo: MagicMock) -> None:
-    """A declared secrets section is authoritative: a secret absent from it is deleted."""
-    repo.get_secrets.return_value = [make_secret("STALE_SECRET")]
+def test_unlisted_secret_is_untouched(repo: MagicMock) -> None:
+    """Management is per item: a secret the config doesn't list is never deleted."""
+    repo.get_secrets.return_value = [make_secret("OTHER_TOOLS_SECRET")]
     desired = SharedConfig(secrets=[Secret(name="WANTED", value="v")])
 
     changes = SecretsManager().plan(repo, desired)
 
-    actions = {change.target: change.action for change in changes}
-    assert actions == {"secret:WANTED": Action.CREATE, "secret:STALE_SECRET": Action.DELETE}
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    assert (delete.before, delete.after) == ("(exists)", None)
-    delete.apply()
-    repo.delete_secret.assert_called_once_with("STALE_SECRET")
+    assert {change.target: change.action for change in changes} == {"secret:WANTED": Action.CREATE}
+
+
+def test_empty_secrets_section_deletes_nothing(repo: MagicMock) -> None:
+    """An empty list is not a "delete everything" instruction."""
+    repo.get_secrets.return_value = [make_secret("KEEP")]
+
+    assert SecretsManager().plan(repo, SharedConfig(secrets=[])) == []
+    repo.get_secrets.assert_not_called()  # nothing to manage, so nothing to list
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["default", "force"])
+def test_absent_secret_is_deleted_when_present(repo: MagicMock, *, force: bool) -> None:
+    """``absent: true`` deletes an existing secret, ignoring its value fields and ``force``."""
+    repo.get_secrets.return_value = [make_secret("RETIRED")]
+    with pytest.warns(UserWarning, match="absent: true"):
+        desired = SharedConfig(
+            secrets=[Secret(name="RETIRED", value_from_env="UNSET_VAR", absent=True)]
+        )
+
+    changes = SecretsManager(force=force).plan(repo, desired)
+
+    assert [(change.target, change.action) for change in changes] == [
+        ("secret:RETIRED", Action.DELETE)
+    ]
+    assert (changes[0].before, changes[0].after) == ("(exists)", None)
+    changes[0].apply()
+    repo.delete_secret.assert_called_once_with("RETIRED")
+    repo.create_secret.assert_not_called()
+
+
+def test_absent_secret_missing_is_noop(repo: MagicMock) -> None:
+    """``absent: true`` on a secret that doesn't exist plans nothing."""
+    desired = SharedConfig(secrets=[Secret(name="RETIRED", absent=True)])
+
+    assert SecretsManager(force=True).plan(repo, desired) == []
+
+
+def test_absent_secret_matches_the_live_name_case_insensitively(repo: MagicMock) -> None:
+    """GitHub stores ``GIST_PAT``; a config's ``gist_pat`` still deletes it."""
+    repo.get_secrets.return_value = [make_secret("GIST_PAT")]
+    desired = SharedConfig(secrets=[Secret(name="gist_pat", absent=True)])
+
+    [change] = SecretsManager().plan(repo, desired)
+
+    assert (change.action, change.target) == (Action.DELETE, "secret:GIST_PAT")
+    change.apply()
+    repo.delete_secret.assert_called_once_with("GIST_PAT")
+
+
+def test_present_secret_in_lowercase_is_not_recreated(repo: MagicMock) -> None:
+    """A lowercase name for an existing uppercase secret is the same secret, so no create."""
+    repo.get_secrets.return_value = [make_secret("TOKEN")]
+
+    assert (
+        SecretsManager().plan(repo, SharedConfig(secrets=[Secret(name="token", value="v")])) == []
+    )
+
+
+def test_rotation_addresses_the_live_name(repo: MagicMock) -> None:
+    """A forced re-push of config ``token`` targets and writes the live ``TOKEN``."""
+    repo.get_secrets.return_value = [make_secret("TOKEN")]
+
+    [change] = SecretsManager(force=True).plan(
+        repo, SharedConfig(secrets=[Secret(name="token", value="v")])
+    )
+
+    assert (change.action, change.target) == (Action.UPDATE, "secret:TOKEN")
+    change.apply()
+    repo.create_secret.assert_called_once_with("TOKEN", "v")
+
+
+def test_absent_secret_ignores_a_newer_source_timestamp(repo: MagicMock) -> None:
+    """Source-timestamp re-push never applies to an ``absent`` entry; it is only deleted."""
+    old = datetime(2026, 1, 1, tzinfo=UTC)
+    repo.get_secrets.return_value = [make_secret("RETIRED", updated_at=old)]
+    desired = SharedConfig(secrets=[Secret(name="RETIRED", absent=True)])
+    newer = {"RETIRED": datetime(2026, 6, 1, tzinfo=UTC)}
+
+    changes = SecretsManager(source_secrets=newer).plan(repo, desired)
+
+    assert [(c.action, c.target) for c in changes] == [(Action.DELETE, "secret:RETIRED")]

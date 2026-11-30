@@ -21,6 +21,12 @@ def test_no_variables_is_noop(repo: MagicMock) -> None:
     assert VariablesManager().plan(repo, desired) == []
 
 
+def test_empty_variables_section_skips_the_api(repo: MagicMock) -> None:
+    """An empty list manages nothing, so the live variables aren't even listed."""
+    assert VariablesManager().plan(repo, SharedConfig(variables=[])) == []
+    repo.get_variables.assert_not_called()
+
+
 def test_new_variable_produces_create(repo: MagicMock) -> None:
     """A variable not in get_variables() yields one create change showing its value."""
     repo.get_variables.return_value = []
@@ -88,7 +94,12 @@ def test_unresolvable_variable_is_a_diagnostic_not_a_crash(
     monkeypatch.delenv("VAR_SRC", raising=False)
     stale = make_variable("STALE", "old")
     repo.get_variables.return_value = [stale]
-    desired = SharedConfig(variables=[Variable(name="REGION", value_from_env="VAR_SRC")])
+    desired = SharedConfig(
+        variables=[
+            Variable(name="REGION", value_from_env="VAR_SRC"),
+            Variable(name="STALE", absent=True),
+        ]
+    )
 
     changes = VariablesManager().plan(repo, desired)  # must not raise
 
@@ -102,17 +113,51 @@ def test_unresolvable_variable_is_a_diagnostic_not_a_crash(
         problem.apply()
 
 
-def test_unlisted_variable_is_deleted(repo: MagicMock) -> None:
-    """A declared variables section is authoritative: a variable absent from it is deleted."""
-    stale = make_variable("STALE", "old")
-    repo.get_variables.return_value = [stale]
+def test_unlisted_variable_is_untouched(repo: MagicMock) -> None:
+    """Management is per item: a variable the config doesn't list is never deleted."""
+    repo.get_variables.return_value = [make_variable("OTHER", "old")]
     desired = SharedConfig(variables=[Variable(name="WANTED", value="v")])
 
     changes = VariablesManager().plan(repo, desired)
 
-    actions = {change.target: change.action for change in changes}
-    assert actions == {"variable:WANTED": Action.CREATE, "variable:STALE": Action.DELETE}
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    assert (delete.before, delete.after) == ("old", None)
-    delete.apply()
+    assert {change.target: change.action for change in changes} == {
+        "variable:WANTED": Action.CREATE
+    }
+
+
+def test_absent_variable_is_deleted_when_present(repo: MagicMock) -> None:
+    """``absent: true`` deletes an existing variable without resolving its value fields."""
+    stale = make_variable("RETIRED", "old")
+    repo.get_variables.return_value = [stale]
+    with pytest.warns(UserWarning, match="absent: true"):
+        desired = SharedConfig(
+            variables=[Variable(name="RETIRED", value_from_env="UNSET_VAR", absent=True)]
+        )
+
+    changes = VariablesManager().plan(repo, desired)
+
+    assert [(change.target, change.action) for change in changes] == [
+        ("variable:RETIRED", Action.DELETE)
+    ]
+    assert (changes[0].before, changes[0].after) == ("old", None)
+    changes[0].apply()
     stale.delete.assert_called_once_with()
+
+
+def test_absent_variable_missing_is_noop(repo: MagicMock) -> None:
+    """``absent: true`` on a variable that doesn't exist plans nothing."""
+    desired = SharedConfig(variables=[Variable(name="RETIRED", absent=True)])
+
+    assert VariablesManager().plan(repo, desired) == []
+
+
+def test_absent_variable_matches_the_live_name_case_insensitively(repo: MagicMock) -> None:
+    """GitHub stores variable names uppercase; a config's lowercase name still matches."""
+    stale = make_variable("REGION", "us")
+    repo.get_variables.return_value = [stale]
+
+    [change] = VariablesManager().plan(
+        repo, SharedConfig(variables=[Variable(name="region", absent=True)])
+    )
+
+    assert (change.action, change.target) == (Action.DELETE, "variable:REGION")

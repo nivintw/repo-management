@@ -13,10 +13,10 @@
 # creates it straight onto build_type: workflow, so there's no legacy-vs-Actions race to fix
 # later (unlike nivintw-claude-skills, which had one — #87).
 #
-# The authoritative secrets/variables provisioned on an apply are CI_APP_PRIVATE_KEY +
-# GIST_PAT (secrets, inherited from base.yaml) and CI_CLIENT_ID + CI_APP_SLUG (variables),
-# pruning the legacy CI_APP_APPID variable and CI_APP_SECRET / GIST_SECRET secrets the old
-# (pre-scaffold) workflow used.
+# The secrets/variables provisioned on an apply are CI_APP_PRIVATE_KEY + GIST_PAT (secrets,
+# inherited from base.yaml) and CI_CLIENT_ID + CI_APP_SLUG (variables). The legacy
+# CI_APP_APPID variable and CI_APP_SECRET / GIST_SECRET secrets the old (pre-scaffold)
+# workflow used were retired in the #22 migration and are no longer on ddns.
 #
 # NOTE: with the publish tokens retired (#68), this file no longer adds anything over
 # gha-public.yml beyond its own `repos:` — it's kept as ddns's dedicated config (and a home

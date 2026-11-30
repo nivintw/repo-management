@@ -6,20 +6,18 @@
 Secret values are write-only in the GitHub API, so an existing secret's value cannot be read
 back to diff it. Consequences:
 
-- A secret that is **absent** is created.
+- A secret **not yet on the repo** is created.
 - A secret that **already exists** is left untouched by default — since we can't tell whether
   its value is current, re-writing it on every apply is pure churn.
-- A declared ``secrets`` section is authoritative: a secret absent from it is deleted.
+- A secret marked ``absent: true`` is deleted if it exists. An unlisted secret is never
+  touched: management is per item, not per section.
 
 When an *existing* secret is nonetheless re-pushed — via ``force``, or via a source-timestamp
 comparison — is decided by :class:`~repo_management.managers._secret_variable.SecretsPolicy`.
 Values are never shown in plans; ``Repository.create_secret`` performs the libsodium encryption.
 
 The diff logic itself lives in :mod:`repo_management.managers._secret_variable`, shared with the
-environments manager's per-environment secrets. Only this repo-level manager passes a
-``SecretsPolicy``; environment-scoped secrets keep the bare skip-if-exists default (the
-source-timestamp policy is scoped to repo secrets, which is all this feature targets — and all
-the fleet uses).
+environments manager's per-environment secrets, which get the same ``SecretsPolicy``.
 """
 
 from __future__ import annotations
@@ -39,7 +37,7 @@ if TYPE_CHECKING:
 
 
 class SecretsManager:
-    """Reconcile Actions secrets: create, (optionally) re-push, and delete to match the config."""
+    """Reconcile listed Actions secrets: create, (optionally) re-push, or delete if ``absent``."""
 
     domain = "secrets"
 
@@ -51,6 +49,4 @@ class SecretsManager:
 
     def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
         """Return redacted changes to create, optionally re-push, and delete secrets."""
-        if desired.secrets is None:
-            return []
-        return plan_secrets(repo, desired.secrets, domain=self.domain, policy=self._policy)
+        return plan_secrets(repo, desired.secrets or [], domain=self.domain, policy=self._policy)

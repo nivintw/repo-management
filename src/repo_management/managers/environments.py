@@ -34,12 +34,16 @@ from github.EnvironmentProtectionRuleReviewer import ReviewerParams
 from repo_management.changes import Action, Change
 from repo_management.config import ConfigError
 from repo_management.managers._secret_variable import (
+    SecretsPolicy,
     plan_secrets,
     plan_variables,
     unresolved_variable,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from datetime import datetime
+
     from github.Environment import Environment as GhEnvironment
     from github.Repository import Repository
 
@@ -47,6 +51,7 @@ if TYPE_CHECKING:
         DeploymentBranchPattern,
         Environment,
         Reviewer,
+        Secret,
         SharedConfig,
         Variable,
     )
@@ -64,12 +69,19 @@ class EnvironmentsManager:
 
     domain = "environments"
 
+    def __init__(
+        self, *, force: bool = False, source_secrets: Mapping[str, datetime] | None = None
+    ) -> None:
+        """Build the manager; environment secrets follow the same :class:`SecretsPolicy`."""
+        self._policy = SecretsPolicy(force=force, source_secrets=source_secrets)
+
     def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
         """Return changes to create, update, and delete environments to match the config."""
         if desired.environments is None:
             return []
 
-        existing = {env.name: env for env in repo.get_environments()}
+        # Environment names are case-insensitive on GitHub, so `prod` is the live `Prod`.
+        existing = {env.name.casefold(): env for env in repo.get_environments()}
         # Resolved once per (type, login/slug) and shared across every environment in this
         # call — declaring the same reviewer on multiple environments is a common pattern,
         # and the resolved ID never varies within one plan() call (same repo, same org).
@@ -77,11 +89,15 @@ class EnvironmentsManager:
         changes: list[Change] = []
         for item in desired.environments:
             changes.extend(
-                self._plan_environment(repo, item, existing.get(item.name), reviewer_cache)
+                self._plan_environment(
+                    repo, item, existing.get(item.name.casefold()), reviewer_cache
+                )
             )
 
-        wanted_names = {item.name for item in desired.environments}
-        changes.extend(self._delete(repo, name) for name in existing if name not in wanted_names)
+        wanted = {item.name.casefold() for item in desired.environments}
+        changes.extend(
+            self._delete(repo, env.name) for key, env in existing.items() if key not in wanted
+        )
         return changes
 
     def _plan_environment(
@@ -94,6 +110,8 @@ class EnvironmentsManager:
         reviewers = self._resolve_reviewers(repo, item.reviewers, reviewer_cache)
         if current is None:
             return self._create(repo, item, reviewers)
+        # The config may spell the name differently; address the live environment by its own.
+        item = item.model_copy(update={"name": current.name})
 
         changes: list[Change] = []
         rule_change = self._rule_change(repo, item, current, reviewers)
@@ -101,14 +119,18 @@ class EnvironmentsManager:
             changes.append(rule_change)
 
         prefix = f"environment:{item.name}:"
-        if item.secrets is not None:
-            changes.extend(
-                plan_secrets(current, item.secrets, domain=self.domain, target_prefix=prefix)
+        changes.extend(
+            plan_secrets(
+                current,
+                item.secrets or [],
+                domain=self.domain,
+                target_prefix=prefix,
+                policy=self._policy,
             )
-        if item.variables is not None:
-            changes.extend(
-                plan_variables(current, item.variables, domain=self.domain, target_prefix=prefix)
-            )
+        )
+        changes.extend(
+            plan_variables(current, item.variables or [], domain=self.domain, target_prefix=prefix)
+        )
         policy = item.deployment_branch_policy
         if policy is not None and policy.patterns is not None:
             changes.extend(self._pattern_changes(repo, item.name, policy.patterns))
@@ -246,17 +268,22 @@ class EnvironmentsManager:
         self, repo: Repository, item: Environment, reviewers: list[dict[str, Any]] | None
     ) -> list[Change]:
         rules = _overlay_rules(_DEFAULT_RULES, item, reviewers)
+        # A new environment has nothing to delete, so absent entries play no part in creating it.
+        item = item.model_copy(
+            update={
+                "secrets": _present(item.secrets),
+                "variables": _present(item.variables),
+            }
+        )
 
         policy = item.deployment_branch_policy
         patterns = policy.patterns if policy is not None else None
 
         def apply() -> None:
             env = repo.create_environment(item.name, **_create_environment_kwargs(rules))
-            if item.secrets is not None:
-                for change in plan_secrets(env, item.secrets, domain=self.domain):
-                    change.apply()
-            if item.variables is not None:
-                _apply_env_variables(env, item.variables, self.domain)
+            for change in plan_secrets(env, item.secrets or [], domain=self.domain):
+                change.apply()
+            _apply_env_variables(env, item.variables or [], self.domain)
             # create_environment set custom_branch_policies; register the declared patterns
             # against the now-real environment, the same fold-in used for secrets/variables.
             for pattern in patterns or []:
@@ -330,6 +357,11 @@ def _resolve_secret_values(item: Environment) -> None:
     """Resolve every declared secret's value (discarding it) — an environment-create preflight."""
     for secret in item.secrets or []:
         secret.resolve()
+
+
+def _present[T: (Secret, Variable)](items: list[T] | None) -> list[T] | None:
+    """Drop ``absent`` entries, keeping ``None`` (unmanaged) as ``None``."""
+    return None if items is None else [item for item in items if not item.absent]
 
 
 def _apply_env_variables(env: GhEnvironment, variables: list[Variable], domain: str) -> None:

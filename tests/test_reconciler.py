@@ -9,11 +9,11 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
-from conftest import make_secret
+from conftest import make_environment, make_secret
 
 from repo_management import reconciler
 from repo_management.changes import Action, Change
-from repo_management.config import Config, Secret, Settings, SharedConfig
+from repo_management.config import Config, Environment, Secret, Settings, SharedConfig
 from repo_management.managers import build_managers
 from repo_management.reconciler import RepoPlan, apply_plan, plan_config, plan_repo
 
@@ -66,6 +66,43 @@ def test_plan_repo_force_secrets_repushes(repo: MagicMock) -> None:
     assert [c.action for c in plan_repo(repo, desired, force_secrets=True)] == [Action.UPDATE]
 
 
+def test_plan_repo_force_secrets_reaches_environment_secrets(repo: MagicMock) -> None:
+    """force_secrets also reaches an existing environment's secrets through build_managers."""
+    env = make_environment("prod")
+    env.get_secrets.return_value = [make_secret("EXISTING")]
+    repo.get_environments.return_value = [env]
+    desired = SharedConfig(
+        environments=[Environment(name="prod", secrets=[Secret(name="EXISTING", value="v")])]
+    )
+
+    assert plan_repo(repo, desired) == []
+    changes = plan_repo(repo, desired, force_secrets=True)
+    assert [(c.action, c.target) for c in changes] == [
+        (Action.UPDATE, "environment:prod:secret:EXISTING")
+    ]
+
+
+@pytest.mark.parametrize(("source_day", "repushed"), [(2, True), (1, False)])
+def test_plan_repo_source_timestamps_reach_environment_secrets(
+    repo: MagicMock, monkeypatch: pytest.MonkeyPatch, source_day: int, *, repushed: bool
+) -> None:
+    """Through build_managers, a newer source re-pushes an environment secret; equal doesn't."""
+    monkeypatch.setenv("TOK_SRC", "v")
+    env = make_environment("prod")
+    env.get_secrets.return_value = [make_secret("TOK", datetime(2026, 6, 1, tzinfo=UTC))]
+    repo.get_environments.return_value = [env]
+    desired = SharedConfig(
+        environments=[
+            Environment(name="prod", secrets=[Secret(name="TOK", value_from_env="TOK_SRC")])
+        ]
+    )
+    stamps = {"TOK_SRC": datetime(2026, 6, source_day, tzinfo=UTC)}
+
+    changes = plan_repo(repo, desired, source_secrets=stamps)
+
+    assert [c.action for c in changes] == ([Action.UPDATE] if repushed else [])
+
+
 def test_plan_config_builds_a_plan_per_repo() -> None:
     """plan_config fetches each named repo and returns one RepoPlan apiece."""
     repo = MagicMock()
@@ -105,6 +142,24 @@ def test_plan_config_threads_source_secret_timestamps(monkeypatch: pytest.Monkey
 
     fetched.assert_called_once()
     assert seen == [stamps, stamps]  # same map shared across both repos, fetched only once
+
+
+def test_plan_config_reads_source_timestamps_for_environment_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An env-sourced environment secret alone is enough to read the source timestamps."""
+    fetched = MagicMock(return_value={})
+    _capture_source_secrets(monkeypatch, fetched)
+    config = Config(
+        repos=["o/r1"],
+        environments=[
+            Environment(name="prod", secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
+        ],
+    )
+
+    plan_config(MagicMock(), config)
+
+    fetched.assert_called_once()
 
 
 def test_plan_config_skips_source_read_when_nothing_would_use_it(

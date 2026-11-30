@@ -10,11 +10,13 @@ each item's natural key (so a same-key item in the override replaces the base's 
 new items are appended).
 
 Most declared sections are *authoritative*: the section is the complete desired set, so items
-present on the repo but absent from it are removed. The access-granting sections
-(``collaborators``, ``teams``, ``deploy_keys``) are the exception — they default to *add-only*
-via their ``*_mode`` keys and never remove what they don't list (see ``SectionMode``). A
-section left unset is *unmanaged* —
-the reconciler leaves that whole domain untouched.
+present on the repo but absent from it are removed. Two groups are exceptions. The
+access-granting sections (``collaborators``, ``teams``, ``deploy_keys``) default to *add-only*
+via their ``*_mode`` keys and never remove what they don't list (see ``SectionMode``).
+``secrets``, ``variables`` (repo-level and per-environment) and ``webhooks`` are managed *per
+item*: only a listed item is managed, an unlisted one is never touched, and a listed item marked
+``absent: true`` is deleted. A section left unset is *unmanaged* — the reconciler leaves that
+whole domain untouched.
 """
 
 from __future__ import annotations
@@ -22,17 +24,17 @@ from __future__ import annotations
 import copy
 import os
 import re
-from collections import Counter
-from typing import TYPE_CHECKING, Any, Literal
+import warnings
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import yaml
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, StrictBool, ValidationError, field_validator, model_validator
 
 from repo_management.base import Strict
 from repo_management.ruleset import Ruleset
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
 Permission = Literal["pull", "triage", "push", "maintain", "admin"]
@@ -77,30 +79,83 @@ def normalize_deploy_key(key: str) -> str:
     return " ".join(parts[:_DEPLOY_KEY_FIELDS]) if len(parts) >= _DEPLOY_KEY_FIELDS else key.strip()
 
 
-# Section path -> the field that identifies an item, for by-key list merges.
-_KEYED_LISTS: dict[tuple[str, ...], str] = {
-    ("rulesets",): "name",
-    ("labels",): "name",
-    ("collaborators",): "username",
-    ("teams",): "slug",
-    ("codeowners",): "pattern",
-    ("webhooks",): "url",
-    ("secrets",): "name",
-    ("variables",): "name",
-    ("deploy_keys",): "key",
-    ("autolinks",): "key_prefix",
-    ("environments",): "name",
+# An item's identity: its key, plus its overlap values for a spec that has an overlap field.
+type _Identity = tuple[str, tuple[str, ...]]
+
+
+class _KeySpec(NamedTuple):
+    """How a keyed list identifies its items, for ``extends:`` merges and duplicate checks."""
+
+    # The field that identifies an item.
+    field: str
+    # Maps the field to the identity GitHub uses, when that differs from the literal string.
+    normalize: Callable[[str], str] = str
+    # A key listed twice in one list is an error: two entries for one item would each reconcile
+    # it their own way, so every apply would undo the last.
+    unique: bool = False
+    # Same-key items merge field by field (nested dicts and keyed lists recurse) instead of the
+    # override replacing the base item whole.
+    merge_fields: bool = False
+    # A list field that also identifies an item: two same-key items are the same item only if
+    # these lists overlap (see events_overlap). GitHub lets several webhooks share a URL as long
+    # as their events don't overlap, so a webhook is its URL plus its events.
+    overlap: str | None = None
+    # The overlap field's value when an entry omits it (the model's default).
+    overlap_default: tuple[str, ...] = ()
+
+
+# A webhook's events when an entry omits them; shared by the model and the raw-entry keying.
+_DEFAULT_WEBHOOK_EVENTS = ("push",)
+
+
+# Section path -> how its items are keyed. GitHub logins, team slugs and environment names are
+# case-insensitive; Actions secret and variable names are stored and matched uppercase; a
+# deploy key's identity ignores its comment. An environment bundles several independent
+# settings plus its own per-item secrets/variables, so a child that sets only `wait_timer`
+# must not drop the base's secrets.
+_KEYED_LISTS: dict[tuple[str, ...], _KeySpec] = {
+    ("rulesets",): _KeySpec("name"),
+    ("labels",): _KeySpec("name"),
+    ("collaborators",): _KeySpec("username", str.casefold, unique=True),
+    ("teams",): _KeySpec("slug", str.casefold, unique=True),
+    ("codeowners",): _KeySpec("pattern"),
+    ("webhooks",): _KeySpec(
+        "url", unique=True, overlap="events", overlap_default=_DEFAULT_WEBHOOK_EVENTS
+    ),
+    ("secrets",): _KeySpec("name", str.upper, unique=True),
+    ("variables",): _KeySpec("name", str.upper, unique=True),
+    ("deploy_keys",): _KeySpec("key", normalize_deploy_key, unique=True),
+    ("autolinks",): _KeySpec("key_prefix"),
+    ("environments",): _KeySpec("name", str.casefold, unique=True, merge_fields=True),
+    ("environments", "secrets"): _KeySpec("name", str.upper, unique=True),
+    ("environments", "variables"): _KeySpec("name", str.upper, unique=True),
 }
 
-# Section path -> a normalizer for its keyed-merge field, for sections whose live-API
-# identity differs from the literal config string. Absent from this map means the raw
-# string is the identity (the common case).
-_KEY_NORMALIZERS: dict[tuple[str, ...], Callable[[str], str]] = {
-    ("deploy_keys",): normalize_deploy_key,
-    # GitHub logins and team slugs are case-insensitive, so `Alice` overrides `alice`.
-    ("collaborators",): str.casefold,
-    ("teams",): str.casefold,
-}
+
+def events_overlap(first: Iterable[str], second: Iterable[str]) -> bool:
+    """Whether two webhook event lists share an event; GitHub's ``*`` matches every event."""
+    a, b = set(first), set(second)
+    return "*" in a or "*" in b or bool(a & b)
+
+
+def _same_item(spec: _KeySpec, first: _Identity, second: _Identity) -> bool:
+    """Whether two ``(key, overlap)`` identities name one item under ``spec``."""
+    if spec.normalize(first[0]) != spec.normalize(second[0]):
+        return False
+    return spec.overlap is None or events_overlap(first[1], second[1])
+
+
+def _repeated_labels(entries: Iterable[tuple[str, _Identity]], spec: _KeySpec) -> list[str]:
+    """Return the labels of ``(label, identity)`` entries that name the same item as another."""
+    pairs = list(entries)
+    return sorted(
+        {
+            label
+            for index, (label, identity) in enumerate(pairs)
+            for other_index, (_, other) in enumerate(pairs)
+            if index != other_index and _same_item(spec, identity, other)
+        }
+    )
 
 
 class ConfigError(Exception):
@@ -188,14 +243,33 @@ class Collaborator(Strict):
 
 
 class Webhook(Strict):
-    """A repository webhook, matched against existing hooks by ``url``."""
+    """A repository webhook, identified by ``url`` plus ``events``.
+
+    GitHub lets several hooks share a URL as long as their events don't overlap, so an entry
+    matches the live hook on its URL whose events overlap its own. ``absent: true`` deletes the
+    hooks on ``url`` whose events overlap ``events``, which it must list (``["*"]`` for every
+    hook on the URL); its other fields are ignored.
+    """
 
     url: str
-    events: list[str] = Field(default_factory=lambda: ["push"])
+    # Non-empty: an entry with no events overlaps no hook, so it could never match one.
+    events: list[str] = Field(default_factory=lambda: list(_DEFAULT_WEBHOOK_EVENTS), min_length=1)
     active: bool = True
     content_type: Literal["json", "form"] = "json"
     insecure_ssl: bool = False
     secret_from_env: str | None = None
+    absent: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _absent_ignores_other_fields(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("absent") is True and "events" not in data:
+            msg = (
+                f"absent webhook {data.get('url')!r} must list the events of the hook(s) to "
+                "delete; use events: ['*'] for every hook on the URL"
+            )
+            raise ValueError(msg)
+        return _strip_absent_fields(cls, data, ("url", "events"))
 
     def resolve_secret(self) -> str | None:
         """Return the webhook secret from the environment, or ``None`` if unset."""
@@ -263,21 +337,59 @@ class TeamAccess(Strict):
         return value
 
 
+def _strip_absent_fields(model: type[Strict], data: object, key_fields: tuple[str, ...]) -> object:
+    """Drop an ``absent: true`` entry's other fields from the raw input, warning if any were set.
+
+    ``absent`` means "make sure this does not exist", so every other field is ignored. Dropping
+    them before validation means nothing downstream, such as ``env_sources()``, ever sees an
+    absent item's ``value_from_env``. Leaving them in the config is allowed — flipping an entry
+    to absent shouldn't mean deleting its lines — but the warning keeps anyone from reading
+    ``value_from_env: X`` next to ``absent: true`` and thinking X is still pushed.
+
+    ``key_fields`` identify the item and are kept. Only the model's own fields are dropped, so a
+    misspelt key still fails ``extra="forbid"``.
+    Anything that isn't a raw mapping (an already-built model) passes through untouched.
+    """
+    if not isinstance(data, dict) or data.get("absent") is not True:
+        return data
+    ignored = sorted(
+        k for k in data if k in model.model_fields and k not in {*key_fields, "absent"}
+    )
+    if ignored:
+        warnings.warn(
+            f"{model.__name__.lower()} {data.get(key_fields[0])!r} has 'absent: true', so "
+            f"{ignored} "
+            f"{'is' if len(ignored) == 1 else 'are'} ignored: it will only be deleted if it "
+            "exists, never created or updated",
+            stacklevel=2,
+        )
+    return {k: v for k, v in data.items() if k not in ignored}
+
+
 class _EnvValued(Strict):
     """A named value sourced either literally or from the environment.
 
     Provide exactly one of ``value`` or ``value_from_env``; :meth:`resolve` returns the
-    literal value or reads the named environment variable when the change is planned.
+    literal value or reads the named environment variable when the change is planned. Or set
+    ``absent: true`` to delete the item if it exists; every other field is then ignored.
     """
 
     name: str
     value: str | None = None
     value_from_env: str | None = None
+    absent: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _absent_ignores_other_fields(cls, data: object) -> object:
+        return _strip_absent_fields(cls, data, ("name",))
 
     @model_validator(mode="after")
     def _exactly_one_source(self) -> _EnvValued:
-        if (self.value is None) == (self.value_from_env is None):
-            msg = f"{self.name!r}: set exactly one of 'value' or 'value_from_env'"
+        if not self.absent and (self.value is None) == (self.value_from_env is None):
+            msg = (
+                f"{self.name!r}: set exactly one of 'value' or 'value_from_env', or 'absent: true'"
+            )
             raise ValueError(msg)
         return self
 
@@ -290,14 +402,14 @@ class _EnvValued(Strict):
 
 
 class Secret(_EnvValued):
-    """An Actions secret. Provide exactly one of ``value`` or ``value_from_env``.
+    """An Actions secret: exactly one of ``value``/``value_from_env``, or ``absent: true``.
 
     Values are write-only on GitHub and never shown in plans.
     """
 
 
 class Variable(_EnvValued):
-    """An Actions repository variable. Provide exactly one of ``value`` or ``value_from_env``.
+    """An Actions variable: exactly one of ``value``/``value_from_env``, or ``absent: true``.
 
     Unlike secrets, variable values are not sensitive: they are readable on GitHub and
     shown in plain text in plans, so an existing variable is updated only when its value
@@ -496,6 +608,37 @@ class Environment(Strict):
     secrets: list[Secret] | None = None
     variables: list[Variable] | None = None
 
+    @model_validator(mode="after")
+    def _one_entry_per_item(self) -> Environment:
+        _reject_repeated(
+            f"environment {self.name!r} secrets", ("environments", "secrets"), self.secrets
+        )
+        _reject_repeated(
+            f"environment {self.name!r} variables", ("environments", "variables"), self.variables
+        )
+        return self
+
+
+def _reject_repeated(label: str, path: tuple[str, ...], items: list[Any] | None) -> None:
+    """Reject a keyed section listing one item twice, by the identity ``_KEYED_LISTS`` gives it.
+
+    Two entries for one item (say one present, one ``absent``) would each reconcile it their own
+    way, so every apply would undo the last: a secret deleted and recreated forever.
+    """
+    spec = _KEYED_LISTS[path]
+    entries = [
+        (
+            getattr(item, spec.field),
+            (getattr(item, spec.field), tuple(getattr(item, spec.overlap)) if spec.overlap else ()),
+        )
+        for item in items or []
+    ]
+    duplicates = _repeated_labels(entries, spec)
+    if duplicates:
+        overlapping = f" with overlapping {spec.overlap}" if spec.overlap else ""
+        msg = f"{label} lists {duplicates} more than once{overlapping}"
+        raise ValueError(msg)
+
 
 class PagesSource(Strict):
     """The branch/path GitHub Pages builds from — only meaningful for ``build_type: legacy``."""
@@ -588,9 +731,9 @@ class SharedConfig(Strict):
             ("teams", [(item.slug, item.slug) for item in self.teams or []]),
             ("deploy_keys", [(item.title, item.key) for item in self.deploy_keys or []]),
         ):
-            normalize = _KEY_NORMALIZERS[(section,)]
-            identities = Counter(normalize(raw) for _, raw in entries)
-            duplicates = sorted({label for label, raw in entries if identities[normalize(raw)] > 1})
+            duplicates = _repeated_labels(
+                ((label, (raw, ())) for label, raw in entries), _KEYED_LISTS[(section,)]
+            )
             if duplicates:
                 msg = (
                     f"{section} lists {duplicates} more than once "
@@ -599,16 +742,41 @@ class SharedConfig(Strict):
                 raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _one_entry_per_item(self) -> SharedConfig:
+        _reject_repeated("secrets", ("secrets",), self.secrets)
+        _reject_repeated("variables", ("variables",), self.variables)
+        _reject_repeated("webhooks", ("webhooks",), self.webhooks)
+        # Each environment entry reconciles its own secrets/variables, so two entries for one
+        # environment would fight the same way two entries for one secret do.
+        _reject_repeated("environments", ("environments",), self.environments)
+        return self
+
+    def all_secrets(self) -> list[Secret]:
+        """Return the repo-level secrets followed by every environment's secrets."""
+        return [
+            *(self.secrets or []),
+            *(s for env in self.environments or [] for s in env.secrets or []),
+        ]
+
+    def all_variables(self) -> list[Variable]:
+        """Return the repo-level variables followed by every environment's variables."""
+        return [
+            *(self.variables or []),
+            *(v for env in self.environments or [] for v in env.variables or []),
+        ]
+
     def env_sources(self) -> set[str]:
         """Return every environment-variable name this config reads a value from.
 
-        The union of ``value_from_env`` across ``secrets`` and ``variables`` plus
-        ``secret_from_env`` across ``webhooks`` — i.e. the env vars that must be set for an
-        apply/plan of this config to resolve its values. The apply/plan workflows must export
-        exactly the fleet's union of these (enforced by ``tests/test_workflow_secrets.py``).
+        The union of ``value_from_env`` across ``secrets`` and ``variables`` (repo-level and
+        each environment's) plus ``secret_from_env`` across ``webhooks`` — i.e. the env vars
+        that must be set for an apply/plan of this config to resolve its values. The apply/plan
+        workflows must export exactly the fleet's union of these (enforced by
+        ``tests/test_workflow_secrets.py``).
         """
         names: set[str] = set()
-        for secret in self.secrets or []:
+        for secret in self.all_secrets():
             if secret.value_from_env is not None:
                 names.add(secret.value_from_env)
         for webhook in self.webhooks or []:
@@ -628,7 +796,7 @@ class SharedConfig(Strict):
         """
         return {
             variable.value_from_env
-            for variable in self.variables or []
+            for variable in self.all_variables()
             if variable.value_from_env is not None
         }
 
@@ -827,46 +995,111 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
-def _merge_by_key(
-    base: list[Any], override: list[Any], key: str, normalize: Callable[[str], str] | None
-) -> list[Any]:
-    """Merge lists of mappings by ``key``: override replaces same-key items, appends new.
+def _merge_by_key(base: list[Any], override: list[Any], path: tuple[str, ...]) -> list[Any]:
+    """Merge the keyed list at ``path`` by its key: override wins same-key items, appends new.
 
-    ``normalize`` (when set) matches the identity the section's manager actually diffs
-    against, so an item that differs only in a way the manager itself ignores (e.g. a
-    deploy key's optional comment) is matched as the *same* item here too.
+    A same-key override item replaces the base item whole, except in ``merge_fields``
+    sections, where the two merge field by field. The key is normalized per
+    ``_KEYED_LISTS`` to the identity the section's manager actually diffs against, so an
+    item that differs only in a way the manager itself ignores (e.g. a deploy key's optional
+    comment, or a secret name's case) is matched as the *same* item here too.
 
-    Relies on dict insertion order: reassigning an existing key keeps its position, so a
-    same-key override item replaces in place while new items land at the end.
+    For a section with an ``overlap`` field (webhooks), "same key" also needs overlapping
+    values: a child hook replaces the base hooks on its URL whose events overlap its own, and
+    keeps the ones that don't. An override item matching several base items replaces the first
+    in place and drops the rest. New items land at the end.
     """
-    if normalize:
-        # Merging keeps one entry per normalized key, which would pick a winner among duplicates
-        # within one file before the schema's own duplicate check could see them.
-        _reject_duplicates(base, key, normalize)
-        _reject_duplicates(override, key, normalize)
-    merged: dict[Any, Any] = {}
-    for index, item in enumerate([*base, *override]):
-        # Only match on a plain string key; a missing, malformed, or non-string key value
-        # (e.g. a list, which is also unhashable) is kept positionally and left for schema
-        # validation to reject cleanly.
-        raw_key = item.get(key) if isinstance(item, dict) else None
-        if isinstance(raw_key, str):
-            item_key = normalize(raw_key) if normalize else raw_key
+    spec = _KEYED_LISTS[path]
+    if spec.unique:
+        # Merging keeps one entry per item, which would pick a winner among duplicates within
+        # one file before the schema's own duplicate check could see them.
+        _reject_duplicates(base, path)
+        _reject_duplicates(override, path)
+    if spec.overlap:
+        _reject_partial_restore(base, override, path)
+    merged: list[Any] = []
+    for item in [*base, *override]:
+        identity = _raw_identity(spec, item)
+        matches = (
+            []
+            if identity is None
+            else [
+                index
+                for index, previous in enumerate(merged)
+                if (other := _raw_identity(spec, previous)) is not None
+                and _same_item(spec, identity, other)
+            ]
+        )
+        if not matches:
+            merged.append(item)
+            continue
+        previous = merged[matches[0]]
+        if spec.merge_fields and isinstance(previous, dict) and isinstance(item, dict):
+            merged[matches[0]] = _deep_merge(previous, item, path)
         else:
-            item_key = (index, "_unkeyed")
-        merged[item_key] = item
-    return list(merged.values())
+            merged[matches[0]] = item
+        for index in reversed(matches[1:]):
+            del merged[index]
+    return merged
 
 
-def _reject_duplicates(items: list[Any], key: str, normalize: Callable[[str], str]) -> None:
-    """Raise if two entries in one list share a normalized ``key``."""
-    raw_keys = [
-        item[key] for item in items if isinstance(item, dict) and isinstance(item.get(key), str)
-    ]
-    identities = Counter(normalize(raw) for raw in raw_keys)
-    duplicates = sorted({raw for raw in raw_keys if identities[normalize(raw)] > 1})
+def _reject_partial_restore(base: list[Any], override: list[Any], path: tuple[str, ...]) -> None:
+    """Raise if a present override entry restores only part of an inherited ``absent`` entry.
+
+    The base asks for every hook its absent entry overlaps to be gone; an override that brings
+    back some of those events but not all contradicts it, and replacing the absent entry would
+    silently leave the rest unmanaged. Restoring all of its events (or ``*``) is a full restore.
+    """
+    spec = _KEYED_LISTS[path]
+    for item in override:
+        identity = _raw_identity(spec, item)
+        if identity is None or item.get("absent") is True:
+            continue
+        restored = set(identity[1])
+        for previous in base:
+            other = _raw_identity(spec, previous)
+            if (
+                other is None
+                or previous.get("absent") is not True
+                or not _same_item(spec, identity, other)
+                or "*" in restored
+                or set(other[1]) <= restored
+            ):
+                continue
+            msg = (
+                f"{'.'.join(path)}: {identity[0]} {list(identity[1])} restores only part of an "
+                f"inherited absent {list(other[1])}; list the {spec.overlap} to delete "
+                f"explicitly in the absent entry, or restore all of them"
+            )
+            raise ConfigError(msg)
+
+
+def _raw_identity(spec: _KeySpec, item: object) -> _Identity | None:
+    """Return a raw entry's identity, or ``None`` when its key isn't a plain string.
+
+    A missing, malformed, or non-string key, or a malformed overlap value, is kept positionally
+    and left for schema validation to reject cleanly.
+    """
+    if not isinstance(item, dict):
+        return None
+    raw_key = item.get(spec.field)
+    if not isinstance(raw_key, str):
+        return None
+    raw_overlap = item.get(spec.overlap, spec.overlap_default) if spec.overlap else ()
+    if not isinstance(raw_overlap, list | tuple):
+        return None
+    values = tuple(value for value in raw_overlap if isinstance(value, str))
+    return (raw_key, values) if len(values) == len(raw_overlap) else None
+
+
+def _reject_duplicates(items: list[Any], path: tuple[str, ...]) -> None:
+    """Raise if two raw entries in the list at ``path`` name the same item."""
+    spec = _KEYED_LISTS[path]
+    identities = [identity for item in items if (identity := _raw_identity(spec, item)) is not None]
+    duplicates = _repeated_labels(((key, (key, over)) for key, over in identities), spec)
     if duplicates:
-        msg = f"{key} {duplicates} listed more than once"
+        overlapping = f" with overlapping {spec.overlap}" if spec.overlap else ""
+        msg = f"{'.'.join(path)}: {spec.field} {duplicates} listed more than once{overlapping}"
         raise ConfigError(msg)
 
 
@@ -887,9 +1120,7 @@ def _deep_merge(
             and isinstance(base_value, list)
             and isinstance(over_value, list)
         ):
-            result[key] = _merge_by_key(
-                base_value, over_value, _KEYED_LISTS[child_path], _KEY_NORMALIZERS.get(child_path)
-            )
+            result[key] = _merge_by_key(base_value, over_value, child_path)
         else:
             result[key] = over_value
     return result

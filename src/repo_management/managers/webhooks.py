@@ -3,11 +3,13 @@
 
 """Manager for repository webhooks.
 
-Webhooks are matched against existing hooks by their delivery URL. A declared ``webhooks``
-section is authoritative: hooks are created and updated to match, and hooks absent from the
-config are deleted. A webhook secret is write-only in the API and cannot be read back, so a
-change to *only* the secret is not detected; the secret is (re)sent whenever the hook is
-otherwise updated.
+GitHub lets several hooks share a URL as long as their events don't overlap, so a webhook is
+identified by its URL plus its events: an entry matches the live hook on its URL whose events
+overlap its own. Management is per item: a listed hook is created or updated to match, a listed
+hook marked ``absent: true`` deletes the live hooks it matches, and an unlisted hook is never
+touched. An entry that matches several live hooks, or a live hook matched by several entries,
+is reported as a problem instead of guessed at. A webhook secret is write-only in the API and
+cannot be read back to diff, so a hook that has one is re-sent on every apply.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import Action, Change
+from repo_management.config import events_overlap
 
 if TYPE_CHECKING:
     from github.Hook import Hook
@@ -26,27 +29,56 @@ _HOOK_NAME = "web"
 
 
 class WebhooksManager:
-    """Create, update, and delete webhooks (matched by URL) to match the config."""
+    """Manage listed webhooks, keyed by URL plus events; unlisted hooks are left alone."""
 
     domain = "webhooks"
 
     def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
-        """Return changes to create, update, and delete webhooks to match the config."""
-        if desired.webhooks is None:
+        """Return changes to create, update, and delete the listed webhooks."""
+        if not desired.webhooks:
             return []
 
-        existing = {hook.config.get("url"): hook for hook in repo.get_hooks()}
+        live = list(repo.get_hooks())
+        matches = [
+            [
+                hook
+                for hook in live
+                if hook.config.get("url") == webhook.url
+                and events_overlap(hook.events, webhook.events)
+            ]
+            for webhook in desired.webhooks
+        ]
+        # A live hook matched by two entries (one on `push`, one on `issues`, the hook on both)
+        # would be rewritten by each in turn, so neither entry may touch it.
+        claims: dict[int, int] = {}
+        for hooks in matches:
+            for hook in hooks:
+                claims[hook.id] = claims.get(hook.id, 0) + 1
         changes: list[Change] = []
-        for webhook in desired.webhooks:
-            current = existing.get(webhook.url)
-            if current is None:
+        for webhook, hooks in zip(desired.webhooks, matches, strict=True):
+            shared = sorted(hook.id for hook in hooks if claims[hook.id] > 1)
+            if shared:
+                changes.append(
+                    self._ambiguous(webhook, f"live hook(s) {shared} also match another entry")
+                )
+            elif webhook.absent:
+                changes.extend(self._delete(hook) for hook in hooks)
+            elif len(hooks) > 1:
+                ids = sorted(hook.id for hook in hooks)
+                changes.append(self._ambiguous(webhook, f"matches {len(hooks)} live hooks {ids}"))
+            elif not hooks:
                 changes.append(self._create(repo, webhook))
-            elif _differs(current, webhook):
-                changes.append(self._update(current, webhook))
-
-        wanted = {webhook.url for webhook in desired.webhooks}
-        changes.extend(self._delete(hook) for url, hook in existing.items() if url not in wanted)
+            elif _differs(hooks[0], webhook):
+                changes.append(self._update(hooks[0], webhook))
         return changes
+
+    def _ambiguous(self, webhook: Webhook, why: str) -> Change:
+        return Change.diagnostic(
+            self.domain,
+            _target(webhook.url, webhook.events),
+            f"{why}; split the hooks' events so each entry matches exactly one, or remove the "
+            "extra hook",
+        )
 
     def _delete(self, hook: Hook) -> Change:
         def apply() -> None:
@@ -55,7 +87,8 @@ class WebhooksManager:
         return Change(
             domain=self.domain,
             action=Action.DELETE,
-            target=f"webhook:{hook.config.get('url')}",
+            # The id tells apart hooks a `["*"]` entry deletes together on one URL.
+            target=f"{_target(hook.config.get('url'), hook.events)} (id {hook.id})",
             before=_display_hook(hook),
             after=None,
             apply=apply,
@@ -77,7 +110,7 @@ class WebhooksManager:
         return Change(
             domain=self.domain,
             action=Action.CREATE,
-            target=f"webhook:{webhook.url}",
+            target=_target(webhook.url, webhook.events),
             before=None,
             after=_display(webhook),
             apply=apply,
@@ -98,12 +131,17 @@ class WebhooksManager:
         return Change(
             domain=self.domain,
             action=Action.UPDATE,
-            target=f"webhook:{webhook.url}",
+            target=_target(webhook.url, webhook.events),
             before=_display_hook(current),
             after=_display(webhook),
             apply=apply,
             preflight=preflight,
         )
+
+
+def _target(url: object, events: list[str]) -> str:
+    """A hook's plan target: its URL plus its events, which together identify it."""
+    return f"webhook:{url} [{','.join(sorted(events))}]"
 
 
 def _config(webhook: Webhook) -> dict[str, str]:
@@ -124,7 +162,8 @@ def _differs(current: Hook, webhook: Webhook) -> bool:
     if webhook.secret_from_env is not None:
         return True
     return (
-        sorted(current.events) != sorted(webhook.events)
+        # Sets: GitHub stores an event once, so a repeated event isn't a difference.
+        set(current.events) != set(webhook.events)
         or current.active != webhook.active
         or current.config.get("content_type") != webhook.content_type
         or current.config.get("insecure_ssl") != ("1" if webhook.insecure_ssl else "0")

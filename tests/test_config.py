@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from repo_management.config import (
     Secret,
     SelectedActions,
     Settings,
+    SharedConfig,
     Variable,
     Webhook,
     load_config,
@@ -107,6 +109,28 @@ webhooks:
     assert config.variable_env_sources() == {"VAR_ENV"}
 
 
+def test_env_sources_skip_absent_items(tmp_path: Path) -> None:
+    """An ``absent`` item ignores its value fields, so it requires no env var."""
+    with pytest.warns(UserWarning, match="absent: true"):
+        config = load_config(
+            write(
+                tmp_path,
+                """
+repos:
+  - owner/repo
+secrets:
+  - {name: TOK, value_from_env: TOK_ENV, absent: true}
+variables:
+  - {name: VAR, value_from_env: VAR_ENV, absent: true}
+webhooks:
+  - {url: https://e.x/hook, events: [push], secret_from_env: HOOK_ENV, absent: true}
+""",
+            )
+        )
+    assert config.env_sources() == set()
+    assert config.variable_env_sources() == set()
+
+
 def test_env_sources_empty_without_env_backed_values(tmp_path: Path) -> None:
     """A config whose values are all inline (or absent) has an empty env_sources set."""
     config = load_config(
@@ -176,6 +200,49 @@ def test_secret_requires_exactly_one_source() -> None:
         Secret(name="X")
     with pytest.raises(ValueError, match="exactly one"):
         Secret(name="X", value="a", value_from_env="B")
+
+
+@pytest.mark.parametrize("model", [Secret, Variable])
+def test_absent_needs_no_source_and_ignores_others(model: type[Secret | Variable]) -> None:
+    """``absent: true`` lifts the exactly-one-source rule; any value fields are just ignored."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a bare `absent: true` ignores nothing, so no warning
+        assert model(name="X", absent=True).absent
+    kind = model.__name__.lower()
+    expected = rf"{kind} 'X' has 'absent: true', so \['value', 'value_from_env'\] are ignored"
+    with pytest.warns(UserWarning, match=expected):
+        item = model(name="X", value="a", value_from_env="B", absent=True)
+    assert (item.value, item.value_from_env) == (None, None)
+
+
+def test_absent_warning_fires_once_per_entry_through_load(tmp_path: Path) -> None:
+    """Revalidating a nested model mustn't mistake the cleared fields for user-set ones."""
+    path = write(
+        tmp_path,
+        "repos: [o/r]\nsecrets:\n"
+        "  - {name: OLD, value_from_env: OLD, absent: true}\n"
+        "  - {name: GONE, absent: true}\n",
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config = load_config(path)
+        SharedConfig(secrets=config.secrets)  # revalidate the already-built entries
+
+    expected = (
+        "secret 'OLD' has 'absent: true', so ['value_from_env'] is ignored: it will only be "
+        "deleted if it exists, never created or updated"
+    )
+    assert [str(w.message) for w in caught] == [expected]
+
+
+def test_absent_webhook_drops_its_secret_source() -> None:
+    """An absent webhook reads no env var: its ``secret_from_env`` is ignored, with a warning."""
+    expected = r"webhook 'https://e.x/hook' has 'absent: true', so \['secret_from_env'\] is"
+    with pytest.warns(UserWarning, match=expected):
+        hook = Webhook(
+            url="https://e.x/hook", events=["push"], secret_from_env="HOOK_ENV", absent=True
+        )
+    assert hook.secret_from_env is None
 
 
 def test_secret_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -716,6 +783,67 @@ def test_case_duplicates_in_a_base_config_are_rejected_when_merged(
         load_config(path)
 
 
+_PER_ITEM_DUPLICATES = pytest.mark.parametrize(
+    "entries",
+    [
+        "secrets:\n  - {name: D, value: x}\n  - {name: D, absent: true}\n",
+        "variables:\n  - {name: V, value: a}\n  - {name: V, value: b}\n",
+        "webhooks:\n  - {url: https://h}\n  - {url: https://h, events: [push], absent: true}\n",
+        (
+            "environments:\n  - name: prod\n    secrets:\n"
+            "      - {name: D, value: x}\n      - {name: D, absent: true}\n"
+        ),
+        (
+            "environments:\n"
+            "  - {name: prod, secrets: [{name: D, value: x}]}\n"
+            "  - {name: prod, secrets: [{name: D, absent: true}]}\n"
+        ),
+    ],
+    ids=["secrets", "variables", "webhooks", "environment-secrets", "environments"],
+)
+
+
+@_PER_ITEM_DUPLICATES
+def test_per_item_duplicates_are_rejected(tmp_path: Path, entries: str) -> None:
+    """One item listed present and absent would be deleted and recreated on alternate applies."""
+    path = write(tmp_path, f"repos: [o/r]\n{entries}")
+
+    with pytest.raises(ConfigError, match="more than once"):
+        load_config(path)
+
+
+@_PER_ITEM_DUPLICATES
+def test_per_item_duplicates_are_rejected_through_extends(tmp_path: Path, entries: str) -> None:
+    """Merging keeps one entry per key, so a duplicate pair in a base must not collapse silently."""
+    write(tmp_path, entries, name="base.yaml")
+    path = write(tmp_path, "extends: base.yaml\nrepos: [o/r]\n")
+
+    with pytest.raises(ConfigError, match="more than once"):
+        load_config(path)
+
+
+def test_merge_rejects_a_base_duplicate_the_child_section_would_collapse(tmp_path: Path) -> None:
+    """With the child declaring the section too, the merge itself must catch the base's pair."""
+    write(
+        tmp_path,
+        "secrets:\n  - {name: D, value: x}\n  - {name: D, absent: true}\n",
+        name="base.yaml",
+    )
+    path = write(tmp_path, "extends: base.yaml\nrepos: [o/r]\nsecrets:\n  - {name: Z, value: z}\n")
+
+    with pytest.raises(ConfigError, match=r"name \['D'\] listed more than once"):
+        load_config(path)
+
+
+def test_merge_only_rejects_duplicates_the_schema_rejects(tmp_path: Path) -> None:
+    """A section that tolerates duplicates standalone mustn't start rejecting them via extends."""
+    write(tmp_path, "labels:\n  - {name: base, color: ffffff}\n", name="base.yaml")
+    labels = "labels:\n  - {name: x, color: ffffff}\n  - {name: x, color: aaaaaa}\n"
+
+    load_config(write(tmp_path, f"repos: [o/r]\n{labels}", name="solo.yaml"))
+    load_config(write(tmp_path, f"extends: base.yaml\nrepos: [o/r]\n{labels}"))
+
+
 def test_deploy_keys_differing_only_by_comment_are_rejected(tmp_path: Path) -> None:
     """Both entries name one key, so each apply would swap its title and read_only."""
     path = write(
@@ -727,3 +855,278 @@ def test_deploy_keys_differing_only_by_comment_are_rejected(tmp_path: Path) -> N
 
     with pytest.raises(ConfigError, match=r"deploy_keys lists \['reader', 'writer'\]"):
         load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("section", "present", "child_absent"),
+    [
+        ("secrets", "{name: X, value_from_env: E}", "{name: X, absent: true}"),
+        (
+            "webhooks",
+            "{url: https://h, secret_from_env: E}",
+            "{url: https://h, events: [push], absent: true}",
+        ),
+    ],
+    ids=["secrets", "webhooks"],
+)
+def test_nearest_layer_wins_for_absent_in_both_directions(
+    tmp_path: Path, section: str, present: str, child_absent: str
+) -> None:
+    """A child's entry replaces the base's for that key, whichever side carries ``absent``."""
+    write(tmp_path, f"{section}:\n  - {present}\n", name="present.yaml")
+    write(tmp_path, f"{section}:\n  - {child_absent}\n", name="absent.yaml")
+
+    retired = load_config(
+        write(
+            tmp_path,
+            f"extends: present.yaml\nrepos: [o/r]\n{section}:\n  - {child_absent}\n",
+            name="retire.yaml",
+        )
+    )
+    [item] = getattr(retired, section)
+    assert item.absent
+    assert retired.env_sources() == set()
+
+    restored = load_config(
+        write(
+            tmp_path,
+            f"extends: absent.yaml\nrepos: [o/r]\n{section}:\n  - {present}\n",
+            name="restore.yaml",
+        )
+    )
+    [item] = getattr(restored, section)
+    assert not item.absent
+    assert restored.env_sources() == {"E"}
+
+
+def test_environments_merge_field_by_field_and_their_secrets_per_item(tmp_path: Path) -> None:
+    """A child that redeclares an environment keeps the base's other settings and items."""
+    write(
+        tmp_path,
+        "environments:\n"
+        "  - name: prod\n"
+        "    wait_timer: 5\n"
+        "    secrets: [{name: OLD, absent: true}, {name: KEEP, value: k}]\n"
+        "    variables: [{name: REGION, value: us}]\n",
+        name="base.yaml",
+    )
+    path = write(
+        tmp_path,
+        "extends: base.yaml\nrepos: [o/r]\nenvironments:\n"
+        "  - name: prod\n"
+        "    prevent_self_review: true\n"
+        "    secrets: [{name: KEEP, absent: true}, {name: NEW, value: n}]\n",
+    )
+
+    [env] = load_config(path).environments or []
+
+    assert (env.wait_timer, env.prevent_self_review) == (5, True)
+    assert [(s.name, s.absent) for s in env.secrets or []] == [
+        ("OLD", True),
+        ("KEEP", True),
+        ("NEW", False),
+    ]
+    assert [v.name for v in env.variables or []] == ["REGION"]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        "secrets:\n  - {name: TOKEN, value: x}\n  - {name: token, absent: true}\n",
+        "variables:\n  - {name: REGION, value: a}\n  - {name: region, value: b}\n",
+        "environments:\n  - {name: Prod}\n  - {name: prod}\n",
+    ],
+    ids=["secrets", "variables", "environments"],
+)
+def test_duplicates_differing_only_by_case_are_rejected(tmp_path: Path, entries: str) -> None:
+    """GitHub matches these names case-insensitively, so the two entries name one item."""
+    with pytest.raises(ConfigError, match="more than once"):
+        load_config(write(tmp_path, f"repos: [o/r]\n{entries}"))
+
+
+def test_child_absent_overrides_base_entry_of_different_case(tmp_path: Path) -> None:
+    """``gist_pat`` in a child is the base's ``GIST_PAT``, so it replaces it rather than adding."""
+    write(tmp_path, "secrets:\n  - {name: GIST_PAT, value_from_env: GIST_PAT}\n", name="base.yaml")
+    path = write(
+        tmp_path, "extends: base.yaml\nrepos: [o/r]\nsecrets:\n  - {name: gist_pat, absent: true}\n"
+    )
+
+    config = load_config(path)
+
+    assert [(s.name, s.absent) for s in config.secrets or []] == [("gist_pat", True)]
+    assert config.env_sources() == set()
+
+
+def test_misspelt_key_next_to_absent_is_still_rejected() -> None:
+    """Dropping ignored fields must not swallow a typo that ``extra="forbid"`` should catch."""
+    with pytest.raises(ValueError, match="not_a_field"):
+        Secret.model_validate({"name": "X", "absent": True, "not_a_field": "x"})
+
+
+@pytest.mark.parametrize("raw", ['"true"', "1"])
+def test_absent_must_be_a_real_boolean(tmp_path: Path, raw: str) -> None:
+    """A coercible stand-in for true would skip the ignored-field handling, so it's rejected."""
+    path = write(
+        tmp_path, f"repos: [o/r]\nsecrets:\n  - {{name: X, value_from_env: E, absent: {raw}}}\n"
+    )
+
+    with pytest.raises(ConfigError, match="absent"):
+        load_config(path)
+
+
+def test_switching_branch_policy_mode_through_extends_needs_the_other_flag_off(
+    tmp_path: Path,
+) -> None:
+    """Environments merge field by field, so a child switching modes turns the old one off."""
+    write(
+        tmp_path,
+        "environments:\n  - {name: prod, deployment_branch_policy: {protected_branches: true}}\n",
+        name="base.yaml",
+    )
+    switch = (
+        "extends: base.yaml\nrepos: [o/r]\nenvironments:\n"
+        "  - name: prod\n    deployment_branch_policy:\n"
+        "      {custom_branch_policies: true, patterns: [{name: main}]}\n"
+    )
+    with pytest.raises(ConfigError, match="protected_branches"):
+        load_config(write(tmp_path, switch, name="half.yaml"))
+
+    explicit = switch.replace(
+        "{custom_branch_policies: true", "{protected_branches: false, custom_branch_policies: true"
+    )
+    [env] = load_config(write(tmp_path, explicit, name="full.yaml")).environments or []
+    assert env.deployment_branch_policy is not None
+    assert env.deployment_branch_policy.custom_branch_policies
+
+
+def test_env_sources_include_environment_scoped_values(tmp_path: Path) -> None:
+    """Environment-scoped secrets and variables read env vars too, which workflows must export."""
+    config = load_config(
+        write(
+            tmp_path,
+            "repos: [o/r]\nenvironments:\n  - name: prod\n"
+            "    secrets: [{name: TOK, value_from_env: ENV_TOK}, {name: OLD, absent: true}]\n"
+            "    variables: [{name: REGION, value_from_env: ENV_REGION}]\n",
+        )
+    )
+
+    assert config.env_sources() == {"ENV_TOK", "ENV_REGION"}
+    assert config.variable_env_sources() == {"ENV_REGION"}
+
+
+def test_webhooks_share_a_url_when_their_events_do_not_overlap(tmp_path: Path) -> None:
+    """GitHub allows hooks on one URL with disjoint events, so the config allows them too."""
+    config = load_config(
+        write(
+            tmp_path,
+            "repos: [o/r]\nwebhooks:\n"
+            "  - {url: https://h, events: [push]}\n  - {url: https://h, events: [issues]}\n",
+        )
+    )
+
+    assert [hook.events for hook in config.webhooks or []] == [["push"], ["issues"]]
+
+
+@pytest.mark.parametrize("second", ["[push, issues]", "['*']"])
+def test_webhooks_on_one_url_with_overlapping_events_are_rejected(
+    tmp_path: Path, second: str
+) -> None:
+    """Overlapping events on one URL would name the same hook twice (``*`` overlaps everything)."""
+    path = write(
+        tmp_path,
+        f"repos: [o/r]\nwebhooks:\n  - {{url: https://h, events: [push]}}\n"
+        f"  - {{url: https://h, events: {second}}}\n",
+    )
+
+    with pytest.raises(ConfigError, match="more than once with overlapping events"):
+        load_config(path)
+
+
+def test_absent_webhook_must_name_its_events(tmp_path: Path) -> None:
+    """An absent webhook without events can't say which hook on its URL to delete."""
+    path = write(tmp_path, "repos: [o/r]\nwebhooks:\n  - {url: https://h, absent: true}\n")
+
+    with pytest.raises(ConfigError, match=r"must list the events.*\['\*'\]"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("flag", ["", ", absent: true"])
+def test_webhook_events_must_not_be_empty(tmp_path: Path, flag: str) -> None:
+    """An entry with no events overlaps no hook, so it could neither match nor delete one."""
+    path = write(tmp_path, f"repos: [o/r]\nwebhooks:\n  - {{url: https://h, events: []{flag}}}\n")
+
+    with pytest.raises(ConfigError, match="at least 1 item"):
+        load_config(path)
+
+
+def test_malformed_webhook_events_get_the_schema_error(tmp_path: Path) -> None:
+    """A non-list ``events`` is reported as a type error, not as a duplicate of a default entry."""
+    path = write(
+        tmp_path,
+        "repos: [o/r]\nwebhooks:\n  - {url: https://h}\n  - {url: https://h, events: issues}\n",
+    )
+
+    with pytest.raises(ConfigError, match="valid list") as excinfo:
+        load_config(path)
+    assert "more than once" not in str(excinfo.value)
+
+
+def test_extends_merges_webhooks_by_url_and_overlapping_events(tmp_path: Path) -> None:
+    """A child hook replaces the base hook its events overlap and keeps a disjoint one."""
+    write(
+        tmp_path,
+        "webhooks:\n  - {url: https://h, events: [push]}\n  - {url: https://h, events: [issues]}\n",
+        name="base.yaml",
+    )
+    config = load_config(
+        write(
+            tmp_path,
+            "extends: base.yaml\nrepos: [o/r]\n"
+            "webhooks:\n  - {url: https://h, events: [push, pull_request], active: false}\n",
+        )
+    )
+
+    assert [(hook.events, hook.active) for hook in config.webhooks or []] == [
+        (["push", "pull_request"], False),
+        (["issues"], True),
+    ]
+
+
+@pytest.mark.parametrize("absent_events", ['["*"]', "[push, issues]"])
+def test_extends_rejects_restoring_part_of_an_inherited_absent(
+    tmp_path: Path, absent_events: str
+) -> None:
+    """Deleting every listed hook and also keeping one of them is a contradiction, not a merge."""
+    write(tmp_path, "webhooks:\n  - {url: https://h, events: [push]}\n", name="grand.yaml")
+    write(
+        tmp_path,
+        f"extends: grand.yaml\nwebhooks:\n  - {{url: https://h, events: {absent_events}, "
+        "absent: true}\n",
+        name="parent.yaml",
+    )
+    child = write(
+        tmp_path,
+        "extends: parent.yaml\nrepos: [o/r]\nwebhooks:\n  - {url: https://h, events: [push]}\n",
+    )
+
+    with pytest.raises(ConfigError, match=r"restores only part of an inherited absent"):
+        load_config(child)
+
+
+@pytest.mark.parametrize("restored", ['["*"]', "[push, issues]", "[push, issues, release]"])
+def test_extends_allows_restoring_all_of_an_inherited_absent(tmp_path: Path, restored: str) -> None:
+    """A child whose events cover the inherited absent entry's replaces it whole."""
+    write(
+        tmp_path,
+        "webhooks:\n  - {url: https://h, events: [push, issues], absent: true}\n",
+        name="base.yaml",
+    )
+    config = load_config(
+        write(
+            tmp_path,
+            "extends: base.yaml\nrepos: [o/r]\n"
+            f"webhooks:\n  - {{url: https://h, events: {restored}}}\n",
+        )
+    )
+
+    assert [hook.absent for hook in config.webhooks or []] == [False]

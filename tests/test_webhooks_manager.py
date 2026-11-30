@@ -22,6 +22,12 @@ def test_no_webhooks_is_noop(repo: MagicMock) -> None:
     assert WebhooksManager().plan(repo, desired) == []
 
 
+def test_empty_webhooks_section_skips_the_api(repo: MagicMock) -> None:
+    """An empty list manages nothing, so the live hooks aren't even listed."""
+    assert WebhooksManager().plan(repo, SharedConfig(webhooks=[])) == []
+    repo.get_hooks.assert_not_called()
+
+
 def test_new_webhook_produces_create(repo: MagicMock) -> None:
     """A new webhook URL not present among existing hooks yields a CREATE change."""
     repo.get_hooks.return_value = []
@@ -34,7 +40,7 @@ def test_new_webhook_produces_create(repo: MagicMock) -> None:
     assert len(changes) == 1
     change = changes[0]
     assert change.action is Action.CREATE
-    assert change.target == "webhook:https://example.com"
+    assert change.target == "webhook:https://example.com [push]"
     assert change.before is None
     assert change.after == {
         "events": ["push"],
@@ -60,12 +66,12 @@ def test_matching_webhook_is_skipped(repo: MagicMock) -> None:
     assert WebhooksManager().plan(repo, desired) == []
 
 
-def test_different_events_produces_update(repo: MagicMock) -> None:
-    """An existing webhook with different events yields an UPDATE change."""
+def test_overlapping_events_change_produces_update(repo: MagicMock) -> None:
+    """Events that still overlap the live hook's are the same hook: an in-place UPDATE."""
     existing = make_hook("https://example.com", ["push"], active=True)
     repo.get_hooks.return_value = [existing]
     desired = SharedConfig(
-        webhooks=[Webhook(url="https://example.com", events=["pull_request"], active=True)],
+        webhooks=[Webhook(url="https://example.com", events=["push", "pull_request"], active=True)],
     )
 
     changes = WebhooksManager().plan(repo, desired)
@@ -80,7 +86,7 @@ def test_different_events_produces_update(repo: MagicMock) -> None:
         "insecure_ssl": False,
     }
     assert change.after == {
-        "events": ["pull_request"],
+        "events": ["pull_request", "push"],
         "active": True,
         "content_type": "json",
         "insecure_ssl": False,
@@ -89,9 +95,78 @@ def test_different_events_produces_update(repo: MagicMock) -> None:
     existing.edit.assert_called_once_with(
         "web",
         {"url": "https://example.com", "content_type": "json", "insecure_ssl": "0"},
-        events=["pull_request"],
+        events=["push", "pull_request"],
         active=True,
     )
+
+
+def test_disjoint_events_on_the_same_url_are_another_hook(repo: MagicMock) -> None:
+    """Disjoint events on one URL are another hook: create it, leave the old one alone."""
+    existing = make_hook("https://example.com", ["push"], active=True)
+    repo.get_hooks.return_value = [existing]
+    desired = SharedConfig(webhooks=[Webhook(url="https://example.com", events=["issues"])])
+
+    changes = WebhooksManager().plan(repo, desired)
+
+    assert [(c.target, c.action) for c in changes] == [
+        ("webhook:https://example.com [issues]", Action.CREATE)
+    ]
+    existing.edit.assert_not_called()
+
+
+def test_each_hook_on_a_shared_url_is_managed_separately(repo: MagicMock) -> None:
+    """Two entries on one URL each match only the live hook whose events overlap theirs."""
+    pushes = make_hook("https://example.com", ["push"], active=True)
+    issues = make_hook("https://example.com", ["issues"], active=False)
+    repo.get_hooks.return_value = [pushes, issues]
+    desired = SharedConfig(
+        webhooks=[
+            Webhook(url="https://example.com", events=["push"]),
+            Webhook(url="https://example.com", events=["issues"]),
+        ]
+    )
+
+    changes = WebhooksManager().plan(repo, desired)
+
+    assert [(c.target, c.action) for c in changes] == [
+        ("webhook:https://example.com [issues]", Action.UPDATE)
+    ]
+    changes[0].apply()
+    issues.edit.assert_called_once()
+    pushes.edit.assert_not_called()
+
+
+def test_entry_matching_several_live_hooks_is_a_problem(repo: MagicMock) -> None:
+    """An entry overlapping two live hooks can't pick one, so plan flags it, not guesses."""
+    repo.get_hooks.return_value = [
+        make_hook("https://example.com", ["push"], active=True, hook_id=11),
+        make_hook("https://example.com", ["issues"], active=True, hook_id=12),
+    ]
+    desired = SharedConfig(webhooks=[Webhook(url="https://example.com", events=["*"])])
+
+    [change] = WebhooksManager().plan(repo, desired)
+
+    assert change.unresolved
+    assert change.error is not None
+    assert "matches 2 live hooks [11, 12]" in change.error
+
+
+def test_live_hook_matched_by_two_entries_is_a_problem(repo: MagicMock) -> None:
+    """A live hook on push and issues can't serve a push entry and an issues entry at once."""
+    repo.get_hooks.return_value = [
+        make_hook("https://example.com", ["push", "issues"], active=True, hook_id=21)
+    ]
+    desired = SharedConfig(
+        webhooks=[
+            Webhook(url="https://example.com", events=["push"]),
+            Webhook(url="https://example.com", events=["issues"]),
+        ]
+    )
+
+    changes = WebhooksManager().plan(repo, desired)
+
+    assert [c.unresolved for c in changes] == [True, True]
+    assert all("[21] also match another entry" in (c.error or "") for c in changes)
 
 
 def test_webhook_with_secret_includes_secret_in_config(
@@ -206,44 +281,111 @@ def test_each_field_difference_triggers_update(repo: MagicMock, existing: MagicM
 
 
 def test_matches_correct_hook_among_many(repo: MagicMock) -> None:
-    """With several existing hooks, the URL-matching one is updated; the rest are pruned."""
+    """With several existing hooks, only the URL-matching one is touched."""
     other = make_hook("https://other.example/hook", ["push"], active=True)
     target = make_hook("https://example.com/hook", ["push"], active=True)
     repo.get_hooks.return_value = [other, target]
     desired = SharedConfig(
-        webhooks=[Webhook(url="https://example.com/hook", events=["pull_request"], active=True)],
+        webhooks=[Webhook(url="https://example.com/hook", events=["push"], active=False)],
     )
 
     changes = WebhooksManager().plan(repo, desired)
 
     actions = {change.target: change.action for change in changes}
-    assert actions == {
-        "webhook:https://example.com/hook": Action.UPDATE,
-        "webhook:https://other.example/hook": Action.DELETE,
-    }
+    assert actions == {"webhook:https://example.com/hook [push]": Action.UPDATE}
     for change in changes:
         change.apply()
     target.edit.assert_called_once()
     other.edit.assert_not_called()
-    other.delete.assert_called_once_with()
+    other.delete.assert_not_called()
 
 
-def test_unlisted_webhook_is_deleted(repo: MagicMock) -> None:
-    """A declared webhooks section is authoritative: a hook absent from it is deleted."""
-    stale = make_hook("https://stale.example/hook", ["push"], active=True)
+def test_unlisted_webhook_is_untouched(repo: MagicMock) -> None:
+    """Management is per item: a hook the config doesn't list is never deleted."""
+    repo.get_hooks.return_value = [make_hook("https://other.example/hook", ["push"], active=True)]
+    desired = SharedConfig(webhooks=[Webhook(url="https://example.com")])
+
+    changes = WebhooksManager().plan(repo, desired)
+
+    assert {change.target: change.action for change in changes} == {
+        "webhook:https://example.com [push]": Action.CREATE
+    }
+
+
+def test_absent_webhook_is_deleted_when_present(repo: MagicMock) -> None:
+    """``absent: true`` deletes the hook matching ``url`` + ``events``, ignoring other fields."""
+    stale = make_hook("https://stale.example/hook", ["push"], active=True, hook_id=7)
     repo.get_hooks.return_value = [stale]
+    with pytest.warns(UserWarning, match="absent: true"):
+        desired = SharedConfig(
+            webhooks=[
+                Webhook(
+                    url="https://stale.example/hook",
+                    events=["push"],
+                    secret_from_env="UNSET_VAR",
+                    absent=True,
+                )
+            ],
+        )
+
+    changes = WebhooksManager().plan(repo, desired)
+
+    assert [(change.target, change.action) for change in changes] == [
+        ("webhook:https://stale.example/hook [push] (id 7)", Action.DELETE)
+    ]
+    assert changes[0].after is None
+    assert changes[0].preflight is None  # no secret to resolve on the way out
+    changes[0].apply()
+    stale.delete.assert_called_once_with()
+    stale.edit.assert_not_called()
+
+
+def test_absent_webhook_missing_is_noop(repo: MagicMock) -> None:
+    """``absent: true`` on a hook that doesn't exist plans nothing."""
     desired = SharedConfig(
-        webhooks=[Webhook(url="https://example.com", events=["push"], active=True)],
+        webhooks=[Webhook(url="https://gone.example", events=["push"], absent=True)]
+    )
+
+    assert WebhooksManager().plan(repo, desired) == []
+
+
+def test_absent_webhook_deletes_only_hooks_its_events_overlap(repo: MagicMock) -> None:
+    """On a shared URL, ``absent`` deletes the hook its events overlap and leaves the other."""
+    pushes = make_hook("https://dup.example/hook", ["push"], active=True)
+    issues = make_hook("https://dup.example/hook", ["issues"], active=True, hook_id=8)
+    repo.get_hooks.return_value = [pushes, issues]
+    desired = SharedConfig(
+        webhooks=[Webhook(url="https://dup.example/hook", events=["issues"], absent=True)]
     )
 
     changes = WebhooksManager().plan(repo, desired)
 
-    actions = {change.target: change.action for change in changes}
-    assert actions == {
-        "webhook:https://example.com": Action.CREATE,
-        "webhook:https://stale.example/hook": Action.DELETE,
-    }
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    assert delete.after is None
-    delete.apply()
-    stale.delete.assert_called_once_with()
+    assert [(c.target, c.action) for c in changes] == [
+        ("webhook:https://dup.example/hook [issues] (id 8)", Action.DELETE)
+    ]
+    changes[0].apply()
+    issues.delete.assert_called_once_with()
+    pushes.delete.assert_not_called()
+
+
+def test_absent_webhook_with_star_deletes_every_hook_on_its_url(repo: MagicMock) -> None:
+    """``events: ["*"]`` overlaps every event, so it removes every hook on the URL."""
+    pushes = make_hook("https://dup.example/hook", ["push"], active=True)
+    issues = make_hook("https://dup.example/hook", ["issues"], active=True)
+    repo.get_hooks.return_value = [pushes, issues]
+    desired = SharedConfig(
+        webhooks=[Webhook(url="https://dup.example/hook", events=["*"], absent=True)]
+    )
+
+    changes = WebhooksManager().plan(repo, desired)
+
+    assert [c.action for c in changes] == [Action.DELETE, Action.DELETE]
+    assert len({c.target for c in changes}) == 2  # the hook id tells the two lines apart
+
+
+def test_repeated_event_is_not_a_difference(repo: MagicMock) -> None:
+    """GitHub stores an event once, so ``[push, push]`` matches a live push hook: no churn."""
+    repo.get_hooks.return_value = [make_hook("https://example.com", ["push"], active=True)]
+    desired = SharedConfig(webhooks=[Webhook(url="https://example.com", events=["push", "push"])])
+
+    assert WebhooksManager().plan(repo, desired) == []

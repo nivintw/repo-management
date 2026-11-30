@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Literal, cast
 from unittest.mock import MagicMock
 
 import pytest
+from conftest import make_environment, make_rule, make_secret, make_variable
 
 from repo_management.changes import Action
 from repo_management.config import (
@@ -33,48 +35,6 @@ def _reviewer_entry(type_: str, reviewer_id: int) -> MagicMock:
     entry.reviewer = MagicMock(name=f"Actor({reviewer_id})")
     entry.reviewer.id = reviewer_id
     return entry
-
-
-def _rule(rule_type: str, **attrs: object) -> MagicMock:
-    rule = MagicMock(name=f"ProtectionRule({rule_type})")
-    rule.type = rule_type
-    for key, value in attrs.items():
-        setattr(rule, key, value)
-    return rule
-
-
-def _make_environment(
-    name: str,
-    *,
-    wait_timer: int | None = None,
-    reviewers: list[MagicMock] | None = None,
-    prevent_self_review: bool | None = None,
-    branch_policy: dict[str, bool] | None = None,
-) -> MagicMock:
-    env = MagicMock(name=f"Environment({name})")
-    env.name = name
-    rules = []
-    if wait_timer is not None:
-        rules.append(_rule("wait_timer", wait_timer=wait_timer))
-    if reviewers is not None or prevent_self_review is not None:
-        rules.append(
-            _rule(
-                "required_reviewers",
-                prevent_self_review=prevent_self_review or False,
-                reviewers=reviewers or [],
-            )
-        )
-    env.protection_rules = rules
-    if branch_policy is not None:
-        policy = MagicMock(name="BranchPolicy")
-        policy.protected_branches = branch_policy["protected_branches"]
-        policy.custom_branch_policies = branch_policy["custom_branch_policies"]
-        env.deployment_branch_policy = policy
-    else:
-        env.deployment_branch_policy = None
-    env.get_secrets.return_value = []
-    env.get_variables.return_value = []
-    return env
 
 
 def test_no_environments_is_noop(repo: MagicMock) -> None:
@@ -170,7 +130,7 @@ def test_shared_reviewer_resolved_once_across_environments(repo: MagicMock) -> N
 def test_new_environment_pushes_secrets_and_variables(repo: MagicMock) -> None:
     """Creating an environment with secrets/variables pushes them after create_environment."""
     repo.get_environments.return_value = []
-    created_env = _make_environment("prod")
+    created_env = make_environment("prod")
     repo.create_environment.return_value = created_env
     desired = SharedConfig(
         environments=[
@@ -195,6 +155,8 @@ def test_new_environment_pushes_secrets_and_variables(repo: MagicMock) -> None:
         "variables": {"REGION": "us-east-1"},
     }
     assert change.secret is False  # only names/values of non-sensitive fields are shown
+    assert change.preflight is not None
+    change.preflight()  # resolves the declared secret's value before anything is created
     change.apply()
     created_env.create_secret.assert_called_once_with("API_KEY", "s3cr3t")
     created_env.create_variable.assert_called_once_with("REGION", "us-east-1")
@@ -211,7 +173,7 @@ def test_new_environment_unresolvable_variable_degrades_to_diagnostic(
     """
     monkeypatch.delenv("REGION_SRC", raising=False)
     repo.get_environments.return_value = []
-    repo.create_environment.return_value = _make_environment("prod")
+    repo.create_environment.return_value = make_environment("prod")
     desired = SharedConfig(
         environments=[
             Environment(
@@ -241,7 +203,7 @@ def test_new_environment_variable_vanishing_before_apply_is_a_clean_error(
     """
     monkeypatch.setenv("REGION_SRC", "us-east-1")
     repo.get_environments.return_value = []
-    repo.create_environment.return_value = _make_environment("prod")  # get_variables() -> []
+    repo.create_environment.return_value = make_environment("prod")  # get_variables() -> []
     desired = SharedConfig(
         environments=[
             Environment(
@@ -261,7 +223,7 @@ def test_new_environment_variable_vanishing_before_apply_is_a_clean_error(
 
 def test_existing_environment_in_sync_is_noop(repo: MagicMock) -> None:
     """An existing environment already matching produces no change."""
-    current = _make_environment("prod", wait_timer=30)
+    current = make_environment("prod", wait_timer=30)
     repo.get_environments.return_value = [current]
     desired = SharedConfig(environments=[Environment(name="prod", wait_timer=30)])
     assert EnvironmentsManager().plan(repo, desired) == []
@@ -275,8 +237,8 @@ def test_unknown_protection_rule_type_is_ignored(repo: MagicMock) -> None:
     policy is read separately via deployment_branch_policy -- so it must not cause a crash
     or a spurious diff.
     """
-    current = _make_environment("prod", wait_timer=30)
-    current.protection_rules.append(_rule("branch_policy"))
+    current = make_environment("prod", wait_timer=30)
+    current.protection_rules.append(make_rule("branch_policy"))
     repo.get_environments.return_value = [current]
     desired = SharedConfig(environments=[Environment(name="prod", wait_timer=30)])
     assert EnvironmentsManager().plan(repo, desired) == []
@@ -284,7 +246,7 @@ def test_unknown_protection_rule_type_is_ignored(repo: MagicMock) -> None:
 
 def test_existing_environment_wait_timer_change(repo: MagicMock) -> None:
     """A differing wait_timer yields an UPDATE that re-sends the same create_environment call."""
-    current = _make_environment("prod", wait_timer=30)
+    current = make_environment("prod", wait_timer=30)
     repo.get_environments.return_value = [current]
     desired = SharedConfig(environments=[Environment(name="prod", wait_timer=60)])
 
@@ -308,7 +270,7 @@ def test_existing_environment_wait_timer_change(repo: MagicMock) -> None:
 
 def test_unset_fields_preserve_current_value(repo: MagicMock) -> None:
     """Leaving prevent_self_review/reviewers/branch_policy unset preserves their live values."""
-    current = _make_environment(
+    current = make_environment(
         "prod",
         wait_timer=30,
         reviewers=[_reviewer_entry("User", 99)],
@@ -331,7 +293,7 @@ def test_unset_fields_preserve_current_value(repo: MagicMock) -> None:
 
 def test_existing_environment_reviewer_order_is_insensitive(repo: MagicMock) -> None:
     """Reviewers differing only in order are not treated as a change."""
-    current = _make_environment(
+    current = make_environment(
         "prod", reviewers=[_reviewer_entry("User", 1), _reviewer_entry("Team", 2)]
     )
     repo.get_environments.return_value = [current]
@@ -349,7 +311,7 @@ def test_existing_environment_reviewer_order_is_insensitive(repo: MagicMock) -> 
 
 def test_existing_environment_secrets_diff(repo: MagicMock) -> None:
     """Existing-environment secrets/variables reuse the shared diff helpers with a prefix."""
-    current = _make_environment("prod")
+    current = make_environment("prod")
     current.get_secrets.return_value = []
     repo.get_environments.return_value = [current]
     desired = SharedConfig(
@@ -366,9 +328,78 @@ def test_existing_environment_secrets_diff(repo: MagicMock) -> None:
     current.create_secret.assert_called_once_with("NEW", "v")
 
 
+def test_existing_environment_absent_items_are_deleted(repo: MagicMock) -> None:
+    """Per-item rules hold inside an environment: unlisted is untouched, ``absent`` deletes."""
+    current = make_environment("prod")
+    current.get_secrets.return_value = [make_secret("RETIRED"), make_secret("OTHER")]
+    retired_var = make_variable("OLD", "x")
+    current.get_variables.return_value = [retired_var, make_variable("KEEP", "y")]
+    repo.get_environments.return_value = [current]
+    desired = SharedConfig(
+        environments=[
+            Environment(
+                name="prod",
+                secrets=[Secret(name="RETIRED", absent=True)],
+                variables=[Variable(name="OLD", absent=True)],
+            )
+        ]
+    )
+
+    changes = EnvironmentsManager().plan(repo, desired)
+
+    assert sorted((change.target, change.action) for change in changes) == [
+        ("environment:prod:secret:RETIRED", Action.DELETE),
+        ("environment:prod:variable:OLD", Action.DELETE),
+    ]
+    for change in changes:
+        change.apply()
+    current.delete_secret.assert_called_once_with("RETIRED")
+    retired_var.delete.assert_called_once_with()
+
+
+def test_existing_environment_empty_lists_skip_the_api(repo: MagicMock) -> None:
+    """Empty ``secrets``/``variables`` inside an environment manage nothing and list nothing."""
+    current = make_environment("prod")
+    repo.get_environments.return_value = [current]
+    desired = SharedConfig(environments=[Environment(name="prod", secrets=[], variables=[])])
+
+    assert EnvironmentsManager().plan(repo, desired) == []
+    current.get_secrets.assert_not_called()
+    current.get_variables.assert_not_called()
+
+
+def test_new_environment_skips_absent_items(
+    repo: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A brand-new environment has nothing to delete: ``absent`` items are omitted entirely."""
+    monkeypatch.delenv("UNSET_VAR", raising=False)
+    repo.get_environments.return_value = []
+    repo.create_environment.return_value = created_env = make_environment("prod")
+    with pytest.warns(UserWarning, match="absent: true"):
+        desired = SharedConfig(
+            environments=[
+                Environment(
+                    name="prod",
+                    secrets=[Secret(name="GONE", value_from_env="UNSET_VAR", absent=True)],
+                    variables=[Variable(name="GONE_VAR", value_from_env="UNSET_VAR", absent=True)],
+                )
+            ]
+        )
+
+    [change] = EnvironmentsManager().plan(repo, desired)
+
+    after = cast("dict[str, object]", change.after)
+    assert (after["secrets"], after["variables"]) == ([], {})
+    assert change.preflight is not None
+    change.preflight()  # must not try to resolve the absent secret's env var
+    change.apply()
+    created_env.create_secret.assert_not_called()
+    created_env.create_variable.assert_not_called()
+
+
 def test_existing_environment_variables_diff(repo: MagicMock) -> None:
     """Existing-environment variables also reuse the shared diff helper with a prefix."""
-    current = _make_environment("prod")
+    current = make_environment("prod")
     repo.get_environments.return_value = [current]
     desired = SharedConfig(
         environments=[Environment(name="prod", variables=[Variable(name="REGION", value="eu")])]
@@ -385,7 +416,7 @@ def test_existing_environment_variables_diff(repo: MagicMock) -> None:
 
 def test_existing_environment_prevent_self_review_change(repo: MagicMock) -> None:
     """Explicitly setting prevent_self_review on an existing environment yields an UPDATE."""
-    current = _make_environment("prod", prevent_self_review=False)
+    current = make_environment("prod", prevent_self_review=False)
     repo.get_environments.return_value = [current]
     desired = SharedConfig(environments=[Environment(name="prod", prevent_self_review=True)])
 
@@ -398,7 +429,7 @@ def test_existing_environment_prevent_self_review_change(repo: MagicMock) -> Non
 
 def test_unlisted_environment_is_deleted(repo: MagicMock) -> None:
     """A declared environments section is authoritative: an absent environment is deleted."""
-    stale = _make_environment("staging")
+    stale = make_environment("staging")
     repo.get_environments.return_value = [stale]
     desired = SharedConfig(environments=[])
 
@@ -414,7 +445,7 @@ def test_unlisted_environment_is_deleted(repo: MagicMock) -> None:
 
 def test_deployment_branch_policy_change(repo: MagicMock) -> None:
     """A differing deployment_branch_policy yields an UPDATE."""
-    current = _make_environment(
+    current = make_environment(
         "prod", branch_policy={"protected_branches": False, "custom_branch_policies": False}
     )
     repo.get_environments.return_value = [current]
@@ -449,7 +480,7 @@ def test_new_environment_pushes_declared_patterns(repo: MagicMock) -> None:
     """Creating an environment with custom patterns POSTs each after create_environment."""
     repo.url = URL
     repo.get_environments.return_value = []
-    repo.create_environment.return_value = _make_environment("prod")
+    repo.create_environment.return_value = make_environment("prod")
     desired = SharedConfig(
         environments=[
             Environment(name="prod", deployment_branch_policy=_policy_with_patterns(("v*", "tag")))
@@ -472,7 +503,7 @@ def test_new_environment_pushes_declared_patterns(repo: MagicMock) -> None:
 def test_existing_environment_adds_pattern(repo: MagicMock) -> None:
     """A declared pattern absent from the environment's live set yields a pattern CREATE."""
     repo.url = URL
-    current = _make_environment(
+    current = make_environment(
         "prod", branch_policy={"protected_branches": False, "custom_branch_policies": True}
     )
     repo.get_environments.return_value = [current]
@@ -498,7 +529,7 @@ def test_existing_environment_adds_pattern(repo: MagicMock) -> None:
 def test_existing_environment_removes_undeclared_pattern(repo: MagicMock) -> None:
     """A live pattern absent from the authoritative declared set yields a pattern DELETE."""
     repo.url = URL
-    current = _make_environment(
+    current = make_environment(
         "prod", branch_policy={"protected_branches": False, "custom_branch_policies": True}
     )
     repo.get_environments.return_value = [current]
@@ -530,7 +561,7 @@ def test_existing_environment_removes_undeclared_pattern(repo: MagicMock) -> Non
 def test_existing_environment_patterns_in_sync(repo: MagicMock) -> None:
     """A declared pattern set matching the live one yields no change."""
     repo.url = URL
-    current = _make_environment(
+    current = make_environment(
         "prod", branch_policy={"protected_branches": False, "custom_branch_policies": True}
     )
     repo.get_environments.return_value = [current]
@@ -551,7 +582,7 @@ def test_pattern_list_404_treated_as_empty(repo: MagicMock) -> None:
     from github import GithubException  # noqa: PLC0415 — local to this narrow-scope test
 
     repo.url = URL
-    current = _make_environment(
+    current = make_environment(
         "prod", branch_policy={"protected_branches": False, "custom_branch_policies": True}
     )
     repo.get_environments.return_value = [current]
@@ -572,7 +603,7 @@ def test_pattern_list_non_404_propagates(repo: MagicMock) -> None:
     from github import GithubException  # noqa: PLC0415 — local to this narrow-scope test
 
     repo.url = URL
-    current = _make_environment(
+    current = make_environment(
         "prod", branch_policy={"protected_branches": False, "custom_branch_policies": True}
     )
     repo.get_environments.return_value = [current]
@@ -585,3 +616,69 @@ def test_pattern_list_non_404_propagates(repo: MagicMock) -> None:
 
     with pytest.raises(GithubException):
         EnvironmentsManager().plan(repo, desired)
+
+
+def test_environment_names_match_case_insensitively(repo: MagicMock) -> None:
+    """A config's ``prod`` is the live ``Prod``: neither created again nor deleted as unlisted."""
+    current = make_environment("Prod")
+    repo.get_environments.return_value = [current]
+
+    changes = EnvironmentsManager().plan(
+        repo, SharedConfig(environments=[Environment(name="prod")])
+    )
+
+    assert not [c for c in changes if c.action in (Action.CREATE, Action.DELETE)]
+
+
+def test_existing_environment_secret_follows_force(repo: MagicMock) -> None:
+    """--force-secrets re-pushes an existing environment secret, like a repo-level one."""
+    current = make_environment("prod")
+    current.get_secrets.return_value = [make_secret("TOK")]
+    repo.get_environments.return_value = [current]
+    desired = SharedConfig(
+        environments=[Environment(name="prod", secrets=[Secret(name="TOK", value="v")])]
+    )
+
+    assert EnvironmentsManager().plan(repo, desired) == []
+    changes = EnvironmentsManager(force=True).plan(repo, desired)
+
+    assert [(c.action, c.target) for c in changes] == [
+        (Action.UPDATE, "environment:prod:secret:TOK")
+    ]
+
+
+def test_existing_environment_secret_follows_source_timestamps(
+    repo: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source rotated after the environment's copy is re-pushed, as for repo-level secrets."""
+    monkeypatch.setenv("TOK_SRC", "v")
+    current = make_environment("prod")
+    current.get_secrets.return_value = [make_secret("TOK", datetime(2026, 1, 1, tzinfo=UTC))]
+    repo.get_environments.return_value = [current]
+    desired = SharedConfig(
+        environments=[
+            Environment(name="prod", secrets=[Secret(name="TOK", value_from_env="TOK_SRC")])
+        ]
+    )
+    newer = {"TOK_SRC": datetime(2026, 6, 1, tzinfo=UTC)}
+
+    changes = EnvironmentsManager(source_secrets=newer).plan(repo, desired)
+
+    assert [c.action for c in changes] == [Action.UPDATE]
+
+
+def test_existing_environment_uses_its_live_name(repo: MagicMock) -> None:
+    """Config ``prod`` against live ``Prod``: changes target and address ``Prod``."""
+    current = make_environment("Prod", wait_timer=0)
+    repo.get_environments.return_value = [current]
+    desired = SharedConfig(
+        environments=[
+            Environment(name="prod", wait_timer=5, secrets=[Secret(name="NEW", value="v")])
+        ]
+    )
+
+    changes = EnvironmentsManager().plan(repo, desired)
+
+    assert sorted(c.target for c in changes) == ["environment:Prod", "environment:Prod:secret:NEW"]
+    next(c for c in changes if c.target == "environment:Prod").apply()
+    assert repo.create_environment.call_args.args[0] == "Prod"

@@ -92,8 +92,9 @@ _ForceSecretsOpt = Annotated[
     bool,
     typer.Option(
         "--force-secrets",
-        help="Re-push existing secret values (for rotation). By default secrets already "
-        "present on the repo are left untouched.",
+        help="Re-push existing secret values (for rotation). By default an existing secret "
+        "is re-pushed only when its value_from_env source secret is newer (under GitHub "
+        "Actions); otherwise it's left untouched.",
     ),
 ]
 
