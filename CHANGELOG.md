@@ -7,6 +7,23 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [4.0.0](https://github.com/nivintw/repo-management/compare/v3.0.0...v4.0.0) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* unlisted labels, autolinks and rulesets are no longer deleted. Set labels_mode, autolinks_mode or rulesets_mode to authoritative to keep deleting them, or mark individual items
+
+### Features
+
+* Drop the add-only note from plan and apply ([f38c1a1](https://github.com/nivintw/repo-management/commit/f38c1a18901360d8507e6a7108661353ab0df98e)), closes [#282](https://github.com/nivintw/repo-management/issues/282)
+* Manage labels, autolinks and rulesets per item ([8276852](https://github.com/nivintw/repo-management/commit/827685263fa03079e3fb09ced054c8651017d922)), closes [#282](https://github.com/nivintw/repo-management/issues/282)
+
+
+### Bug Fixes
+
+* Show the name when a label's case changes ([d956d77](https://github.com/nivintw/repo-management/commit/d956d778cb3f3dfc7e245c72241585b4d73f0ee3)), closes [#282](https://github.com/nivintw/repo-management/issues/282)
+
 ## [3.0.0](https://github.com/nivintw/repo-management/compare/v2.2.1...v3.0.0) (2026-11-30)
 
 
