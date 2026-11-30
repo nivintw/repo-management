@@ -67,14 +67,84 @@ rulesets:
 ## Section authority
 
 !!! warning "Most declared sections are the complete desired set"
-    Anything present on the repo but absent from the section is removed on apply: labels,
-    webhooks, secrets, and variables not listed are deleted; repo rulesets not listed are
-    deleted. There's no partial-update mode — declaring three labels when the repo has five
-    means the other two go away.
+    Anything present on the repo but absent from the section is removed on apply: labels not
+    listed are deleted; repo rulesets not listed are deleted. There's no partial-update mode —
+    declaring three labels when the repo has five means the other two go away. Three groups are
+    exceptions, covered next: per-item sections, `environments` (a hybrid), and the add-only
+    access sections.
 
     An **omitted** section is the opposite: leave it out entirely and that whole domain is
     left unmanaged, untouched by apply. Whether you declare a section at all matters just as
     much as what you put in it.
+
+### Secrets, variables and webhooks are managed per item
+
+**`secrets`**, **`variables`** and **`webhooks`** (and an environment's `secrets`/`variables`)
+have no section-level authority at all: only the items you list are managed. An item the
+config doesn't list is never touched, so a secret, variable or webhook created by another tool
+or by hand survives every apply. The plan says nothing about unlisted items.
+
+To remove one, list it with **`absent: true`**. That always means *make sure this does not
+exist*: the item is deleted if it's there and nothing happens if it isn't. Every other field
+on the entry is ignored (a webhook keeps its `events`, which say which of the hooks on its URL
+to delete), so you can flip an existing entry to `absent: true` without deleting
+its other lines, and its `value_from_env` no longer needs to be set. Loading such a config
+prints a warning naming each ignored field, so it's never ambiguous what the entry will do.
+Through `extends:`, a child's `absent: true` replaces the inherited entry whole, so the base's
+values for that key are ignored too.
+
+```yaml
+secrets:
+  - name: DEPLOY_TOKEN
+    value_from_env: DEPLOY_TOKEN
+  - name: TWINE_TOKEN        # retired: delete it wherever it still exists
+    absent: true
+
+webhooks:
+  - url: https://old.example/hook
+    events: ["*"]            # every hook on this URL
+    absent: true
+```
+
+Items merge by key through [`extends:`](#composing-with-extends), so an `absent: true` in a
+shared base retires an item across every repo that inherits it, and a child can override it
+back to a real entry (or the reverse): the nearest layer wins.
+
+Listing the same key twice within one list in one file is a config error, since the two entries
+would fight over the item on every apply. That covers `secrets`, `variables` (by `name`),
+`webhooks` (by `url` plus overlapping `events`), `environments` (by `name`), an environment's
+own `secrets`/`variables`,
+and `collaborators`, `teams` and `deploy_keys`. Secret and variable names compare
+case-insensitively, since GitHub stores them uppercase: `TOKEN` and `token` are one secret, and
+a config `gist_pat` matches the live `GIST_PAT` when planning. Environment names compare
+case-insensitively too.
+
+!!! note "`environments` is a hybrid"
+    The `environments` list itself is authoritative: a live environment the config doesn't list
+    is deleted, along with its secrets. Inside each listed environment, though, `secrets` and
+    `variables` are per item, exactly as above.
+
+### An empty list manages nothing
+
+An empty list, such as `secrets: []`, `variables: []` or `webhooks: []`, manages nothing: the
+plan reports `✓ in sync` whatever the repo holds. To remove items, list each one with
+`absent: true`. The exception is `environments: []`: that list is authoritative, so it
+deletes **every** environment on the repo, with its secrets and variables.
+
+!!! warning "Upgrading from 2.x"
+    Before 3.0, a declared `secrets`, `variables` or `webhooks` section was the complete set:
+    an apply deleted every unlisted item, and an empty list deleted them all. From 3.0 those
+    items are kept, and neither `plan` nor `apply` mentions them. If you relied on that pruning:
+
+    1. Before upgrading, run `plan` with 2.x and note every `-` line for a secret, variable or
+       webhook.
+    2. Add an entry with `absent: true` for each one you still want removed.
+    3. Upgrade, then run `plan`: the same `-` lines should reappear, now from the `absent`
+       entries.
+
+    `environments: []` still deletes every environment. See the
+    [changelog](https://github.com/nivintw/repo-management/blob/main/CHANGELOG.md) for the
+    full list of changes.
 
 ### Access-granting sections are add-only by default
 
@@ -105,9 +175,15 @@ through the GitHub UI is no longer undone at the next apply.
 !!! warning "Under add-only, removing a line doesn't revoke access"
     Deleting someone from `collaborators:` or a team from `teams:` leaves their access in place,
     and the plan says nothing about them. Rotating a deploy key adds the new key and leaves the
-    **old key live**, so a compromised key stays usable until you delete it. To revoke access,
-    remove it in GitHub or set the section's `*_mode` to `authoritative`, which removes everything
-    unlisted on every repo in that config.
+    **old key live**, so a compromised key stays usable until you delete it.
+
+**How do I revoke a collaborator, team grant or deploy key?**
+
+1. Drop its line from `collaborators:`, `teams:` or `deploy_keys:`. Under add-only that alone
+   revokes nothing; it only stops the config from granting it again.
+2. Then either remove the access in GitHub (repo settings, or the API), or set the section's
+   `*_mode: authoritative`. With `authoritative`, `plan` shows `-` lines for every unlisted
+   principal and `apply` removes them **on every repo in that config**, so read the plan first.
 
 !!! warning "An escalation inherited from a team or org role can't be walked back this way"
     GitHub reports a collaborator's **effective** permission — the highest of their direct,
@@ -115,19 +191,17 @@ through the GitHub UI is no longer undone at the next apply.
     in a team holding `admin`, this section will keep planning `admin → pull` on every run: the
     direct grant it writes never lowers the effective one. The plan never converges.
 
-    Under 1.x a declared `teams:` section would have revoked the team grant and closed the
-    loop. With `teams_mode: add-only` it won't, so the two defaults compose into a
-    never-converging plan. If you hit this, either set `teams_mode: authoritative`, or fix the
-    escalation at its source (the team or org role) rather than here.
+    Under `teams_mode: authoritative`, the escalating team's grant is revoked only if that team
+    isn't listed in `teams:`; a listed team is reasserted at its declared permission, and an
+    org-owner role is out of reach entirely. Under the `add-only` default nothing is revoked, so
+    the two compose into a never-converging plan. Fix the escalation at its source (the team's
+    permission or the org role), or drop the unlisted team with `teams_mode: authoritative`.
 
-### `[]` no longer means "nobody"
+### Asserting "nobody" needs `authoritative`
 
-Declaring a section **empty** used to be the strongest statement in a config — `collaborators:
-[]` asserted *this repo has no direct collaborators*. Under `add-only` an empty list manages
-nothing, so it is now a **no-op**, and a plan over a repo full of unlisted collaborators will
-report `✓ in sync`.
-
-The "assert nobody" idiom still exists, but it needs the mode:
+Under `add-only`, an empty list such as `collaborators: []` manages nothing: a plan over a repo
+full of unlisted collaborators reports `✓ in sync`. To assert *this repo has no direct
+collaborators*, pair the empty list with the mode:
 
 ```yaml
 collaborators: []
@@ -283,8 +357,10 @@ its case, and listing one person twice is a load error.
 Team → repository permission grants, matched by team `slug`. Each entry grants one team a
 permission on the repo.
 
-Org-only: teams exist only in an organization, so a `teams:` section on a personal-account
-repo is a config error.
+Org-only: teams exist only in an organization. `validate` can't tell which repos are personal,
+so a `teams:` section on a personal-account repo is caught at `plan` time, and it **aborts the
+whole run** with one `error:` line rather than reporting a `!` line for that repo. Keep `teams:`
+out of shared bases that configs listing personal repos inherit.
 
 Add-only by default: a team grant present on the repo but absent from config is left alone.
 Set `teams_mode: authoritative` to revoke it — under which `teams: []` revokes every managed
@@ -292,7 +368,7 @@ team grant. Omitting the section entirely leaves team access unmanaged either wa
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `slug` | string | **required** | Match key (the team's URL slug) |
+| `slug` | string | **required** | Match key (the team's URL slug); letters, digits, `-`, `_` and `.`, not starting with `.` |
 | `permission` | `pull` \| `triage` \| `push` \| `maintain` \| `admin` | `push` | |
 
 ```yaml
@@ -302,6 +378,11 @@ teams:
   - slug: security
     permission: admin
 ```
+
+Slugs match case-insensitively, as on GitHub, and listing one team twice is a load error. A slug
+containing `_` or `.` is valid here, but an environment `Team` reviewer uses the stricter login
+charset (letters, digits, internal hyphens), so such a team can be granted access but can't be
+named as a [reviewer](config/environments.md).
 
 ## CODEOWNERS
 
@@ -318,6 +399,9 @@ validates them).
 `codeowners_header` sits alongside `codeowners` (not inside an entry): it's the header comment
 text, given without a leading `#` (rendered as a `# `-prefixed line). It only appears when
 `codeowners` writes a file, so it's inert when the section is unset or authoritative-empty.
+
+The file is written as a direct commit to the default branch. A ruleset that requires pull
+requests on that branch rejects the write unless the token's actor can bypass it.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -336,16 +420,36 @@ codeowners:
 
 ## Webhooks
 
-Repository webhooks, matched by `url`.
+Repository webhooks. GitHub allows several hooks on one URL as long as their events don't
+overlap, so a hook is identified by its `url` plus its `events`:
+
+- **Several entries may share a URL** if their events don't overlap. `*` (every event)
+  overlaps everything. Overlapping entries on one URL are a load error.
+- **An entry matches the live hook on its URL whose events overlap its own.** Adding or
+  removing an event while some overlap remains updates that hook in place. Changing to events
+  that don't overlap the live hook's is a different hook: it's created, and the old one is
+  left alone.
+- **An `absent: true` entry deletes the live hooks on its URL whose events overlap its
+  `events`**, and leaves the others. It must list `events`; use `["*"]` to delete every hook
+  on the URL.
+- **Ambiguity is a problem, not a guess.** An entry whose events overlap two live hooks, or a
+  live hook that two entries both overlap, plans a `!` line and blocks `plan` and `apply`
+  until the hooks' events are split so each entry matches one hook.
+
+The URL match is on the exact string, with no normalisation: a trailing slash or a different
+host case is a different URL. Copy it from the live hook, especially for an `absent: true`
+entry, which otherwise matches nothing and leaves the hook in place without a plan line. To
+retire a hook across the fleet, see the [recipe](config/secrets-and-variables.md#recipes).
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `url` | string | **required** | Match key |
-| `events` | list[string] | `[push]` | |
+| `url` | string | **required** | Identifies the hook, together with `events` |
+| `events` | list[string] | `[push]` | Required on an `absent` entry; `["*"]` is every event |
 | `active` | bool | `true` | |
 | `content_type` | `json` \| `form` | `json` | |
 | `insecure_ssl` | bool | `false` | |
 | `secret_from_env` | string | unset | Env var holding the webhook secret |
+| `absent` | bool | `false` | `true` deletes the live hooks on `url` whose events overlap `events`; other fields are ignored |
 
 ```yaml
 webhooks:
@@ -354,15 +458,24 @@ webhooks:
     secret_from_env: CI_WEBHOOK_SECRET
 ```
 
+Hooks are [managed per item](#secrets-variables-and-webhooks-are-managed-per-item): a hook
+that no entry matches is never touched. Changing a listed hook's `url`, or changing its
+`events` to ones that don't overlap the old, therefore creates a new hook and leaves the old one
+in place; list the old one with `absent: true` (and its events) to remove it.
+
 !!! note
     A webhook with a secret is re-sent on *every* apply, whether or not anything else
     changed — the GitHub API never returns a webhook's existing secret, so there's no value
-    to diff against. Plans show it as `(set)` rather than printing it.
+    to diff against. Plans show it as `(set)` rather than printing it. So a repo with such a
+    hook always plans a `~` line for it and never reports `✓ in sync`, and every `apply`
+    needs its `secret_from_env` variable set.
 
 ## GitHub Pages
 
 GitHub Pages configuration. Omitting `pages:` entirely leaves it unmanaged; declaring it
-with `enabled: false` disables Pages if it's currently on.
+with `enabled: false` disables Pages if it's currently on. If the token lacks the Pages
+permission, the read returns 403: Pages is skipped for that repo with a warning, and every
+other section still reconciles.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -412,22 +525,81 @@ order, and the extending file's own content merges on top of all of them last.
 
 Merge rules:
 
+- **Nearest layer wins.** For every key, the layer closest to the final file takes precedence,
+  and it may override anything, including restoring an item a base marked `absent: true`.
 - **Scalars** (strings, bools, individual `settings`/`actions` fields): the override wins
   outright.
+- **Mappings merge key by key** (`settings`, `actions`, `security`, `pages`, and the mappings
+  nested in them, such as `pages.source` or `actions.selected_actions`). An inherited key
+  survives unless the child sets it, so to drop one, set it to `null`. Switching `pages` from
+  `legacy` to `workflow` needs `source: null`, and switching from `private` to `visibility`
+  needs `private: null`; otherwise the merged mapping fails validation.
 - **Keyed lists** — `rulesets`, `labels`, `secrets`, `variables`, and `environments` by
   `name`; `collaborators` by `username`; `teams` by `slug`; `codeowners` by `pattern`;
-  `webhooks` by `url`; `deploy_keys` by `key`; `autolinks` by `key_prefix` — merge
+  `webhooks` by `url` plus overlapping `events`; `deploy_keys` by `key`; `autolinks` by
+  `key_prefix` — merge
   item-by-item: an override item sharing a base item's
   key *replaces* that item in place (keeping its position), and an override item with a new
-  key is appended.
+  key is appended. A webhook entry whose events overlap several base entries on its URL
+  replaces all of them: it takes the first one's place and the others are dropped. A present
+  webhook entry that brings back only some of an inherited `absent` entry's events (a child
+  restoring `[push]` under a base's `absent` `["*"]`) is a load error, since the base asks for
+  all of them gone; list the events to delete explicitly in the absent entry instead. Keys
+  compare the way GitHub does: secret and variable names ignoring case,
+  collaborator logins, team slugs and environment names ignoring case, deploy keys ignoring
+  their comment.
+- **`environments` merge field by field**, not whole. A child that sets only `wait_timer` keeps
+  the base's reviewers, branch policy and the rest, and an environment's `secrets`/`variables`
+  merge per item by name, like the top-level ones.
+- **Other lists are replaced whole** by an override: `topics`, a webhook's `events`, an
+  environment's `reviewers` and `deployment_branch_policy.patterns`, and
+  `selected_actions.patterns_allowed`.
+- **An override can't empty or trim a list it inherits.** Lists merge by key, so a child's
+  `labels: []` or `codeowners: []` keeps every inherited entry. Sections without `absent`
+  (`labels`, `rulesets`, `autolinks`, `codeowners`, `collaborators`, `teams`, `deploy_keys`,
+  `environments`) can't drop a single inherited item. The only opt-out is `<section>: null`, which un-manages the
+  whole section for that config. `secrets`, `variables` and `webhooks` (and an environment's own
+  secrets/variables) can drop one inherited item with `absent: true`.
+- **Duplicates are checked within each file's own list**, not across layers: the same key in a
+  base and a child is an override. Twice in one list is an error for `secrets`, `variables`,
+  `webhooks`, `environments` (and each environment's secrets and variables), `collaborators`,
+  `teams` and `deploy_keys`. Other sections don't check: under `extends:` the later duplicate
+  silently wins. In a standalone file both entries reach GitHub: for `labels`, `rulesets` and
+  `autolinks`, the second create fails at `apply` if the item doesn't exist yet, and if it does,
+  it's updated twice and the plan never converges; for `codeowners`, both lines are written to
+  the file.
+
+With `extends: [A, B]`, the layers stack like this, and the nearest one wins for each key:
+
+```text
+child.yaml   secrets: gist_pat  absent: true     <- nearest, wins
+B.yaml       (merged over A, in list order)
+A.yaml       secrets: GIST_PAT  value_from_env   <- furthest
+result       GIST_PAT is absent (deleted wherever it exists)
+```
+
+To opt a child out of an item its base declares:
+
+- **A secret, variable or webhook:** list the same key in the child with `absent: true` (for a
+  webhook, its `url` and overlapping `events`). It replaces the inherited entry whole, so that
+  repo's apply deletes the item if it exists.
+- **Anything else** (a label, ruleset, CODEOWNERS entry and so on): there is no per-item
+  opt-out. Either set `<section>: null` in the child, which leaves the entire section
+  unmanaged for that config, or move the item out of the shared base into the configs that
+  want it.
+
+!!! note "Known limitation: diamonds"
+    With `extends: [A, B]` where both extend `C`, `C` is applied again after `A`, so `C`'s
+    values can override `A`'s.
 
 A circular `extends` chain (A extends B extends A) is detected and rejected as a config
 error rather than looping forever.
 
 By convention, in this repo's own `config/` directory, `*.yml` files are the *applied*
 configs — each with its own `repos:` list, picked up by the CLI's config-dir glob — while
-`*.yaml` files are pure base layers that only exist to be pulled in via `extends:` and list
-no repos of their own. Neither extension is enforced by the schema; it's a naming convention
+`*.yaml` files are not applied: most are pure base layers that only exist to be pulled in via
+`extends:` and list no repos of their own. The exception is `config/projects.yaml`, the
+separate board config read by the [`projects`](projects.md) commands. Neither extension is enforced by the schema; it's a naming convention
 this repo relies on to tell the two apart at a glance. `config/base.yaml` is the shared
 baseline that `config/gha-public.yml` and `config/gha-private.yml` extend. `config/package.yml`
 is `ddns`'s applied config: it builds on `gha-public.yml` (rather than `base.yaml` directly,
@@ -443,7 +615,9 @@ repos:
 ```
 
 ```yaml
-# config/repo-management.yml — the control-plane repo; extends gha-public.yml directly.
+# config/repo-management.yml (excerpt) — the control-plane repo; extends gha-public.yml
+# directly and adds ROADMAP_PROJECT_TOKEN, a secret scoped to this repo only (the fleet-wide
+# secrets come from base.yaml).
 extends: gha-public.yml
 
 repos:

@@ -16,9 +16,9 @@ What is *not* managed: **board membership** (which issues are on the board) and 
 
 ## Authentication
 
-A user-level Projects v2 board can't be read or written by the default `GITHUB_TOKEN`. Every `projects` command needs a token with Projects access, from `--token` or `$GITHUB_TOKEN`.
+A user-level Projects v2 board can't be read or written by the default `GITHUB_TOKEN`. Every `projects` command except `validate` needs a token with Projects access, from `--token` or `$GITHUB_TOKEN`.
 
-For a **user-owned** board (the common case), that means a **classic PAT with the `project` scope** — `read:project` alone suffices for the read-only commands (`plan`, `insights`, `status --dry-run`), and full `project` for the writes (`apply`, `reconcile`, `status`). Fine-grained PATs expose a Projects permission only for **org-owned** boards — [there is no user-account Projects permission](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) — so a fine-grained PAT with `Projects: Read and write` is an option **only if this board is org-owned**. (A classic `project` PAT can't be scoped to a single project; that breadth is the trade-off for a user-owned board until GitHub adds a fine-grained equivalent.)
+For a **user-owned** board (the common case), that means a **classic PAT with the `project` scope** — `read:project` alone suffices for the read-only commands (`plan`, `insights`, `status --dry-run`, `reconcile --dry-run`), and full `project` for the writes (`apply`, `reconcile`, `status`). Fine-grained PATs expose a Projects permission only for **org-owned** boards — [there is no user-account Projects permission](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) — so a fine-grained PAT with `Projects: Read and write` is an option **only if this board is org-owned**. (A classic `project` PAT can't be scoped to a single project; that breadth is the trade-off for a user-owned board until GitHub adds a fine-grained equivalent.)
 
 `project` is the only scope needed to manage the board's schema and post status updates. The **one** case that needs more: `status`/`reconcile`/`insights` read each item's linked issue/PR (title, state, `status:*` labels), and reading that content for an item in a **private** repo requires the `repo` scope too — without it, private-repo items are invisible to the token and silently drop out of the board snapshot. A board that only tracks public-repo issues (like the Fleet Roadmap today) needs `project` alone; add `repo` if you put private-repo issues on it.
 
@@ -60,21 +60,23 @@ fields:
 | `title` | The board's exact title. Adopts a matching board, or **creates** it. Mutually exclusive with `number`. |
 | `fields` | The custom fields to manage (at least one). |
 
-Each **field** has a `name` and a `data_type` — `single_select`, `date`, `text`, or `number`. Only a `single_select` field carries `options` (and it must have at least one); the others must omit them. A field the manager doesn't recognize on the board is created.
+Each **field** has a `name` and a `data_type` — `single_select` (the default if omitted), `date`, `text`, or `number`. Field names must be non-empty and unique within `fields`, and option names likewise. Only a `single_select` field carries `options` (and it must have at least one); the others must omit them. A field the manager doesn't recognize on the board is created.
 
 A field already present with a *different* `data_type` **can't be reconciled at all** — GitHub exposes no field-type mutation — so it's reported as an unresolved value (a `!` line) and **blocks the run**: `plan` exits non-zero and `apply` writes nothing. Rename or recreate the field by hand, or drop it from config. This is deliberately loud rather than a skipped field, because the alternative is `plan` reporting `✓ in sync` forever over a board that can never reach its declared state.
 
 !!! warning "GitHub's built-in fields have types you can't declare"
-    A board comes with built-ins — `Title`, `Assignees`, `Labels`, `Milestone`, `Repository` — whose types have no `data_type` counterpart here. Declaring one of those names hits the mismatch above. `Status` is the exception: it's an ordinary `single_select`, which is exactly why it's reconcilable (see [One status field](#one-status-field)). On a **newly created** board these built-ins only become visible once the board exists, so that mismatch surfaces during `apply` rather than in the plan — the board is created, then the run fails with the `!` reason.
+    A board comes with built-ins — `Title`, `Assignees`, `Labels`, `Milestone`, `Repository` — whose types have no `data_type` counterpart here. Declaring one of those names hits the mismatch above. `Status` is the exception: it's an ordinary `single_select`, which is exactly why it's reconcilable (see [One status field](#one-status-field)).
 
-Each single-select **option** has a `name`, a `color` (one of `GRAY`, `BLUE`, `GREEN`, `YELLOW`, `ORANGE`, `RED`, `PINK`, `PURPLE`; default `GRAY`), and an optional `description`. Options are **ordered** — that's their display order — and matched against the live board **by name**, so a same-named option keeps its id and the board items already assigned to it.
+    **On a newly created board, `apply` fails.** The built-ins only become visible once the board exists, so the plan can't warn you: the board is created and left in place, then the run fails with `error: board #N exists, but its schema can't be reconciled — …`. A field write that fails partway prints `error: board #N exists, but applying {target} failed: …`; re-run to finish reconciling it.
+
+Each single-select **option** has a `name`, a `color` (one of `GRAY`, `BLUE`, `GREEN`, `YELLOW`, `ORANGE`, `RED`, `PINK`, `PURPLE`; default `GRAY`), and an optional `description` (default empty). The description is managed like the rest of the option, so omitting it **clears** any description already on the board. Options are **ordered** — that's their display order — and matched against the live board **by name**, so a same-named option keeps its id and the board items already assigned to it.
 
 !!! warning "Declared options are authoritative"
     Within a single-select field you declare, the `options` list is the complete desired set: an option present on the board but absent from the list is **removed**, which drops it from every item that had it. A `plan` surfaces that as a destructive change before you apply — read it before confirming. A field you *don't* declare is left entirely alone.
 
 ### Addressing the board
 
-A board is addressed by **exactly one** of `number` or `title` — declaring both, or neither, is a config error. The choice isn't cosmetic: it selects what an `apply` is allowed to do.
+A board is addressed by **exactly one** of `number` or `title` — declaring both, or neither, is a config error. A `title` is stripped of surrounding whitespace and can't be empty. The choice isn't cosmetic: it selects what an `apply` is allowed to do.
 
 === "`number` — adopt"
 
@@ -144,7 +146,7 @@ Read-only. Prints the changes needed to reconcile the board, in the same `+`/`~`
 repo-management projects apply -c CONFIG [--token TOKEN] [--yes]
 ```
 
-Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. This is the only command that creates a board — every other one reads a board that already exists, and fails if a `title`-addressed board is missing.
+Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
 
 ### status
 
@@ -157,11 +159,18 @@ Posts a **status update** to the board: a deterministic health label — `COMPLE
 | Label | When |
 | --- | --- |
 | `COMPLETE` | Nothing open. |
-| `OFF_TRACK` | A `P1`/Safety-phase item is open past its target. |
+| `OFF_TRACK` | An open item whose `Phase` value starts with `P1` is past its `Target` date. |
 | `AT_RISK` | Any phase overdue, three or more blocked items, or stalled (Ready work but nothing closed this window). |
 | `ON_TRACK` | Otherwise. |
 
-It **dedupes** within a 6-day window (a cron can double-fire), so a second run the same week is a no-op unless `--force`. `--dry-run` prints the computed update without posting.
+This command, `reconcile`, and `insights` depend on field names the board must carry: `Phase` (a single-select; its option order is the phase order), `Start` and `Target` (dates), and `Status`. They're read from the board whether or not `fields` declares them; what matters is that they exist with exactly those names and types, or the matching parts are empty.
+
+- **This week** means since the board's last status update, or the past 7 days if there has never been one.
+- The body lists at most 8 shipped items, and an **Up next** list of at most 5 `Ready` items from the earliest phase that has any.
+- The update's start and target dates are the earliest `Start` and the latest `Target` on the board.
+- It refuses to post (even with `--force` or `--dry-run`) when the board has no issue or PR items, since an empty board would read as a finished roadmap.
+
+It **dedupes** within a 6-day window (a cron can double-fire), so a second run the same week is a no-op unless `--force`. `--dry-run` prints the computed update without posting, and skips the dedupe check.
 
 ### reconcile
 
@@ -180,8 +189,9 @@ Brings the board's `Status` current from the source of truth — **issue state a
 | Open + `status:ready` | `Ready` |
 | Open + `status:triage` | `Todo` |
 | Open, no `status:*` label | *left untouched* |
+| Open, more than one distinct `status:*` label | *left untouched* |
 
-A change is emitted only when an item's desired `Status` differs from its current value **and** that option exists on the board. Items closed longer ago than `--archive-after-days` (default 14; negative disables) are archived, keeping recently shipped work visible. Like `apply`, it prints the plan and prompts unless `--yes`; `--dry-run` skips the write.
+The board must have a `Status` field, or the command fails; run `apply` first. Archived items are ignored by `status`, `reconcile`, and `insights` alike. A change is emitted only when an item's desired `Status` differs from its current value **and** that option exists on the board. Items closed longer ago than `--archive-after-days` (default 14; negative disables) are archived, keeping recently shipped work visible. Like `apply`, it prints the plan and prompts unless `--yes`; `--dry-run` skips the write.
 
 !!! note "Labels own `Status`"
     Because the reconcile derives `Status` from state and labels, a manual `Status` edit in the Projects UI is reverted on the next run — but only on a *definitive* signal (an item with no `status:*` label is left alone, so a hand-set value survives where labels can't override it).
@@ -202,7 +212,7 @@ Three workflows wire the commands to schedules and events. Each is gated behind 
 | --- | --- | --- |
 | `project-status.yml` | Mondays 14:00 UTC + dispatch | `projects status` |
 | `project-reconcile.yml` | every 6 h + this repo's issue events + dispatch | `projects reconcile` |
-| `project-insights.yml` | daily 06:00 UTC + dispatch | `projects insights`, then commits the SVG |
+| `project-insights.yml` | daily 06:00 UTC + dispatch | `projects insights`, rendering the SVG. It is meant to commit it, but currently doesn't ([#276](https://github.com/nivintw/repo-management/issues/276)) |
 
 The reconcile has **two triggers, one operation**. A workflow only sees its own repo's issue events, but the PAT can read every fleet repo, so the **6-hourly sweep is the fleet-wide net** that actually retires the built-in Workflows tab. The issue-event triggers add low-latency updates for this repo's own items — and there's deliberately *no* `pull_request` trigger, because a merged PR that closes an issue via `Closes #N` fires an `issues: closed` event, covering "PR merged → Done" without running any PR-head code against the PAT.
 

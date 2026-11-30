@@ -13,7 +13,11 @@ It is **declarative and idempotent**: re-running when nothing has changed does n
 A section you don't mention is left unmanaged; a section you *do* declare is the complete
 desired set, so anything on the repo not listed in it is removed. The exceptions are the
 access-granting sections — `collaborators`, `teams`, `deploy_keys` — which are **add-only** by
-default and never revoke access they didn't grant.
+default: they never revoke an unlisted grant, even one this tool added; `secrets`, `variables` and `webhooks`,
+which are managed **per item**: unlisted items are never touched, and `absent: true` deletes one;
+and `environments`, whose list is authoritative while each environment's secrets and variables
+are per item. Upgrading from 2.x, where `secrets`, `variables` and `webhooks` deleted unlisted
+items? See [Upgrading from 2.x][docs-upgrade].
 
 Full documentation lives at **[nivintw.github.io/repo-management][docs]**; the source code,
 issue tracker, and annotated example configs live in the
@@ -26,8 +30,8 @@ uv tool install repo-management    # or: pip install repo-management
 ```
 
 Requires Python 3.14+. Authentication uses a GitHub token, read from `$GITHUB_TOKEN` (or
-`--token`). The token needs the scopes for whatever you manage (repo administration,
-Actions secrets, etc.).
+`--token`). The token needs the permissions for whatever you manage; the docs list
+[permissions by section][docs-permissions].
 
 ## Usage
 
@@ -51,12 +55,15 @@ roadmap board and its automations. The repository's `examples/` has a fully-work
 
 Beyond the CLI, the [nivintw/repo-management repository][repo] — the tool's home — is
 itself a working deployment: a control plane that manages its author's repositories with
-scheduled GitHub Actions, reconciling them to `config/*.yml` on every push and running a
-central [Renovate] instance scoped to exactly that fleet via
-`repo-management list-repos --format names`. See
-[Fleet automation in the docs][docs-fleet-automation] for how the pieces fit together, and
-`.github/workflows/docs.yml`'s own header comment for the reusable docs-build workflow
-other fleet repos call.
+GitHub Actions, applying `config/*.yml` whenever a config change lands on `main` (or on a
+manual run). Managed repos are moving to running [Renovate] themselves by calling the
+reusable `reusable-renovate.yml` workflow (scoped to that repo); a transitional central
+runner, scoped via `repo-management list-repos --format names`, covers repos that haven't
+adopted that yet. See
+[Fleet automation in the docs][docs-fleet-automation] for how the pieces fit together.
+The repo also ships reusable (`workflow_call`) workflows: `ci.yml` (the lint/format/test
+gate), `docs.yml` (the Astro + Starlight docs build fleet repos call) and
+`reusable-renovate.yml`; each file documents its inputs in its header comment and `inputs:` descriptions.
 
 ## Development
 
@@ -64,12 +71,12 @@ Clone [the repository][repo], then:
 
 ```bash
 uv sync                      # create the venv + install everything
-uv run pytest                # tests + coverage (gate: 90%; currently 100%)
+uv run pytest                # tests + coverage (coverage gate: 90%)
 uvx prek@0.5.12 run --all-files     # the full quality gate (ruff, format, REUSE, typos, …)
 ```
 
 Quality checks run identically locally and in CI via prek hooks: git hygiene, gitleaks,
-typos, rumdl, SPDX/REUSE headers, and ruff. Conventional Commits (gitmoji) are enforced at
+typos, rumdl, SPDX/REUSE headers, and ruff. Conventional Commits (plain, no gitmoji) are enforced at
 commit-msg time. A few hooks shell out to **system tools** prek can't bootstrap — install
 them locally too (most are in Homebrew): `hawkeye`, `taplo`, `osv-scanner`.
 
@@ -93,6 +100,8 @@ environment/Trusted-Publisher setup.
 [example-projects]: https://github.com/nivintw/repo-management/blob/main/examples/projects.yaml
 [license]: https://github.com/nivintw/repo-management/blob/main/LICENSE
 [docs-cli]: https://nivintw.github.io/repo-management/cli/
+[docs-upgrade]: https://nivintw.github.io/repo-management/config/#an-empty-list-manages-nothing
+[docs-permissions]: https://nivintw.github.io/repo-management/cli/#permissions-by-section
 [docs-config]: https://nivintw.github.io/repo-management/config/
 [docs-rulesets]: https://nivintw.github.io/repo-management/rulesets/
 [docs-projects]: https://nivintw.github.io/repo-management/projects/

@@ -30,3 +30,8 @@ exclude = [
   # boundary after `pages.github.io` keeps a spoof host like `evil-pages.github.io.attacker.com` out.
   "^https?://[^/@]+\\.pages\\.github\\.io([:/]|$)",
 ]
+
+# A pymdownx.snippets fragment's relative links resolve against the page that includes it
+# (docs/index.md), not docs/includes/, so lychee reads them as missing files. The docs
+# validator checks them on the rendered pages instead (same reason as rumdl's MD057 ignore).
+exclude_path = ["docs/includes"]

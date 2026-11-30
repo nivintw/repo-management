@@ -15,7 +15,7 @@ Repository rulesets — branch, tag, or push protection rules — are declared u
 | `target` | `branch` \| `tag` \| `push` | `branch` | |
 | `enforcement` | `active` \| `evaluate` \| `disabled` | `active` | |
 | `bypass_actors` | list | `[]` | See [Bypass actors](#bypass-actors) |
-| `conditions` | object | empty `ref_name` | See [Conditions](#conditions) |
+| `conditions` | object | empty `ref_name` | See [Conditions](#conditions). On a branch or tag ruleset, an empty `include` matches no ref, so the ruleset is created but enforces nothing |
 | `rules` | list | `[]` | See [Rule types](#rule-types) |
 
 ```yaml
@@ -54,7 +54,7 @@ rulesets:
     enforcement: active
     conditions:
       ref_name:
-        include: ["v*"]
+        include: ["refs/tags/v*"]
         exclude: []
     rules:
       - type: creation
@@ -95,18 +95,19 @@ rulesets:
 
 ## Matching and drift
 
-!!! note
-    A ruleset is matched to a live one by `name`. Once matched, every declared list — `rules`, `bypass_actors`, and the ref-name include/exclude patterns in `conditions` — must equal the live list exactly, not just be a subset. A rule someone added by hand in the GitHub UI counts as drift and triggers an update that removes it, same as any other mismatch.
+A ruleset is matched to a live one by `name`. Once matched, every declared list — `rules`, `bypass_actors`, and the ref-name include/exclude patterns in `conditions` — must hold the same items as the live list, not just a subset. Order doesn't matter: reordering `rules` or `bypass_actors` isn't drift. A rule someone added by hand in the GitHub UI counts as drift and triggers an update that removes it, same as any other mismatch.
 
-    Server-supplied metadata that the config never sets — a check's `integration_id`, a bypass actor's resolved `actor_id`, timestamps — is ignored when comparing, so values GitHub fills in on its own can't cause spurious churn on every plan. One setting you do declare counts as `false` when GitHub doesn't report it: [`update_allows_fetch_and_merge`](#update).
+Only what the config sends is compared. A parameter whose default below is *unset* — `allowed_merge_methods`, a status check's `integration_id`, a workflow's `ref`/`sha` — is left out when you don't declare it, so a value set for it in the GitHub UI isn't drift; server-supplied metadata, such as the `actor_id` GitHub attaches to an `OrganizationAdmin` bypass actor, is ignored the same way. That's why values GitHub fills in on its own can't cause spurious churn on every plan. Every other parameter is sent at its listed default even when you don't declare it, so a UI change to it (say `dismiss_stale_reviews_on_push`) *is* drift and the next `apply` reverts it. One setting you do declare counts as `false` when GitHub doesn't report it: [`update_allows_fetch_and_merge`](#update).
 
-    An update line in `plan` shows only what differs, as `live -> config`. Rules are keyed by type, so a changed rule shows just its changed fields, and a rule being added or removed shows whole, with `None` on the side it's absent from. A list that differs shows whole on both sides, such as `bypass_actors`, or the `include` patterns in `conditions`:
+A ruleset that doesn't exist yet is created, and its `plan` line is a short preview: just the `target`, the `enforcement`, and the sorted list of rule types — not the full parameters.
 
-    ```text
-    ~ [rulesets] ruleset:protect tags: {'conditions': {'ref_name': {'include': ['refs/tags/v*']}}, 'rules': {'deletion': {'type': 'deletion'}}} -> {'conditions': {'ref_name': {'include': ['refs/tags/x*']}}, 'rules': {'deletion': None}}
-    ```
+An update line in `plan` shows only what differs, as `live -> config`. Rules are keyed by type, so a changed rule shows just its changed fields, and a rule being added or removed shows whole, with `None` on the side it's absent from. A list that differs shows whole on both sides, such as `bypass_actors`, or the `include` patterns in `conditions`:
 
-    Rulesets inherited from an organization or enterprise are never matched or deleted: the listing call uses `includes_parents=false`, so only rulesets defined directly on the repo are ever in scope.
+```text
+~ [rulesets] ruleset:protect tags: {'conditions': {'ref_name': {'include': ['refs/tags/v*']}}, 'rules': {'deletion': {'type': 'deletion'}}} -> {'conditions': {'ref_name': {'include': ['refs/tags/x*']}}, 'rules': {'deletion': None}}
+```
+
+Rulesets inherited from an organization or enterprise are never matched or deleted: the listing call uses `includes_parents=false`, so only rulesets defined directly on the repo are ever in scope.
 
 !!! warning
     A declared `rulesets:` section is authoritative for the repo's *own* rulesets: any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Omitting the `rulesets:` key entirely, by contrast, leaves existing rulesets untouched — `None` and `[]` are not the same thing here.
@@ -117,7 +118,7 @@ Conditions select which refs a ruleset applies to, via `ref_name.include` and `r
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `ref_name.include` | list[string] | `[]` | Two special tokens: `~DEFAULT_BRANCH`, `~ALL` |
+| `ref_name.include` | list[string] | `[]` | Full ref patterns (`refs/heads/main`, `refs/tags/v*`), or one of two special tokens: `~DEFAULT_BRANCH`, `~ALL`. A bare `v*` matches no ref |
 | `ref_name.exclude` | list[string] | `[]` | |
 
 ```yaml
@@ -146,7 +147,12 @@ conditions:
       built-in base roles (read/triage/write/maintain/admin) have no name→id endpoint, so those
       still need a literal `actor_id`.
 
-    A slug that doesn't resolve fails the plan loudly — it's never silently dropped.
+    A slug that doesn't resolve fails the plan loudly — it's never silently dropped. A custom-role
+    name that matches more than one role once case is ignored is also an error, rather than a guess.
+
+    A slug must be non-empty, can't contain `/` or a line break, and can't be `.` or `..`; any of
+    those is rejected when the config loads. (This keeps a slug from steering the lookup to a
+    different path.)
 
 !!! note
     The `actor_type`/`actor_id` coherence is validated at config load, following GitHub's own
@@ -160,15 +166,6 @@ conditions:
 Each entry in `rules:` uses the [GitHub REST API's](https://docs.github.com/en/rest/repos/rules) shape: a `type`, plus that type's fields nested under `parameters`. The tables below list the fields inside `parameters`. You can omit `parameters` when every field in a rule's table has a default, so `- type: update` is valid; a rule with a required field needs it. A field placed directly on the rule is rejected at load.
 
 The groups below cover every supported type.
-
-!!! note "Not supported yet"
-    A few settings in GitHub's API aren't modelled yet, and a config using one fails to load:
-
-    - the `code_quality`, `code_coverage`, and `license_compliance_scanning` rule types
-    - the `pull_request` parameters `required_reviewers`, `dismissal_restriction`, and
-      `require_extra_approval_for_unattributed_changes`
-    - the `ignored_file_paths` parameter on `file_path_restriction` and `max_file_size`
-    - the `exempt` bypass mode and the `User` bypass actor type
 
 ### Parameterless
 
@@ -238,7 +235,7 @@ tag rulesets on forks weren't tested.
 | `require_code_owner_review` | bool | `false` | |
 | `require_last_push_approval` | bool | `false` | |
 | `required_review_thread_resolution` | bool | `false` | |
-| `allowed_merge_methods` | list of `merge` \| `squash` \| `rebase` | unset | Unset allows all methods |
+| `allowed_merge_methods` | list of `merge` \| `squash` \| `rebase` | unset | Unset leaves it unmanaged: whatever is live stays, and isn't drift |
 
 ### required_status_checks
 
@@ -276,7 +273,7 @@ rules:
 
 ### File restrictions
 
-Four separate rule types, each gating one kind of file-level change. These are valid *only* on a `push` ruleset (see [Push rulesets](#push-rulesets) above):
+Four separate rule types, each gating one kind of file-level change. They're valid only on a `push` ruleset; [Push rulesets](#push-rulesets) explains the restriction.
 
 | Rule type | Field | Default | Notes |
 | --- | --- | --- | --- |
@@ -316,3 +313,12 @@ A branch-target rule that requests an automatic Copilot review on the PR flow. I
 | --- | --- | --- | --- |
 | `review_on_push` | bool | `false` | Re-review when new commits are pushed |
 | `review_draft_pull_requests` | bool | `false` | Also review draft PRs |
+
+!!! note "Not supported yet"
+    A few settings in GitHub's API aren't modelled yet, and a config using one fails to load:
+
+    - the `code_quality`, `code_coverage`, and `license_compliance_scanning` rule types
+    - the `pull_request` parameters `required_reviewers`, `dismissal_restriction`, and
+      `require_extra_approval_for_unattributed_changes`
+    - the `ignored_file_paths` parameter on `file_path_restriction` and `max_file_size`
+    - the `exempt` bypass mode and the `User` bypass actor type

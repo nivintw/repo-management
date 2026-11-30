@@ -33,7 +33,7 @@ left unmanaged on the repo (not reset to a default). All the set fields batch in
 | `merge_commit_message` | `PR_BODY` \| `PR_TITLE` \| `BLANK` | unmanaged | |
 | `web_commit_signoff_required` | bool | unmanaged | |
 | `is_template` | bool | unmanaged | |
-| `archived` | bool | unmanaged | |
+| `archived` | bool | unmanaged | Settings apply before every other section, and GitHub rejects writes to an archived repo, so archive in a run with no other changes |
 
 ```yaml
 settings:
