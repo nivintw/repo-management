@@ -1021,3 +1021,37 @@ def test_plan_rollup_escapes_a_repo_name_carrying_markup(
 
     assert result.exit_code == 1
     assert name in result.stderr  # the whole name, brackets intact
+
+
+def test_apply_reports_abandoned_changes_and_keeps_a_traceback_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A domain's abandoned writes are named and counted, and a traceback prints unwrapped.
+
+    Abandoning the rest of a domain after its first failure is what stops a CREATE+DELETE
+    replacement from deleting without replacing; the operator has to see which writes were
+    skipped for that reason, or a partial domain reads as fully applied.
+    """
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(
+        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [_change()])]
+    )
+    create = Change("rulesets", Action.CREATE, "ruleset:new", None, "new", lambda: None)
+    delete = Change("rulesets", Action.DELETE, "ruleset:old", "old", None, lambda: None)
+    frame = '  File "/a/very/long/path/' + "x" * 120 + '/reconciler.py", line 1, in apply'
+    monkeypatch.setattr(
+        cli,
+        "apply_plan",
+        lambda plan: ApplyReport(
+            plan.repo_name,
+            failed=[(create, f"ValueError: boom\nTraceback (most recent call last):\n{frame}")],
+            abandoned=[(delete, "not attempted: an earlier rulesets write failed")],
+        ),
+    )
+
+    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+
+    assert result.exit_code == 1
+    assert "not attempted owner/alpha ruleset:old" in result.stderr
+    assert "1 change(s) not attempted" in result.stderr
+    assert frame in result.stderr.splitlines()  # one unbroken line, still greppable
