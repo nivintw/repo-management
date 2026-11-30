@@ -25,6 +25,7 @@ from urllib.parse import quote
 from github import GithubException
 
 from repo_management.changes import Action, Change
+from repo_management.config import ConfigError
 from repo_management.ruleset import UpdateRule
 
 if TYPE_CHECKING:
@@ -237,7 +238,7 @@ class _BypassActorResolver:
                 f"custom repository role slug {slug!r} is ambiguous in organization "
                 f"{self._org!r} — more than one role matches case-insensitively"
             )
-            raise ValueError(msg)
+            raise ConfigError(msg)
         if matches:
             return matches[0]
         msg = (
@@ -245,14 +246,14 @@ class _BypassActorResolver:
             f"(found: {sorted(self._custom_roles)}). "
             "Built-in base roles have no slug — use a numeric actor_id."
         )
-        raise ValueError(msg)
+        raise ConfigError(msg)
 
     def _get(self, path: str, *, missing: str) -> dict[str, Any]:
         try:
             _, data = self._repo.requester.requestJsonAndCheck("GET", path)
         except GithubException as exc:
             if exc.status == HTTPStatus.NOT_FOUND:
-                raise ValueError(missing) from exc
+                raise ConfigError(missing) from exc
             raise
         return data
 
