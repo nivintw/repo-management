@@ -19,7 +19,10 @@ if TYPE_CHECKING:
 
 
 class LabelsManager:
-    """Reconcile labels: a declared ``labels`` section is the authoritative, complete set."""
+    """Reconcile listed labels; unlisted ones are deleted only under ``labels_mode: authoritative``.
+
+    Labels match by name ignoring case, as GitHub does. ``absent: true`` deletes a listed label.
+    """
 
     domain = "labels"
 
@@ -28,21 +31,25 @@ class LabelsManager:
         if desired.labels is None:
             return []
 
-        existing = {label.name: label for label in repo.get_labels()}
+        existing = {label.name.casefold(): label for label in repo.get_labels()}
         wanted = desired.labels
         changes: list[Change] = []
 
         for item in wanted:
-            current = existing.get(item.name)
-            if current is None:
+            current = existing.get(item.name.casefold())
+            if item.absent:
+                if current is not None:
+                    changes.append(self._delete(current))
+            elif current is None:
                 changes.append(self._create(repo, item))
             elif _label_differs(current, item):
                 changes.append(self._update(current, item))
 
-        wanted_names = {item.name for item in wanted}
-        changes.extend(
-            self._delete(label) for name, label in existing.items() if name not in wanted_names
-        )
+        if desired.labels_mode == "authoritative":
+            listed = {item.name.casefold() for item in wanted}
+            changes.extend(
+                self._delete(label) for key, label in existing.items() if key not in listed
+            )
 
         return changes
 
@@ -96,8 +103,9 @@ class LabelsManager:
 
 def _label_differs(current: GhLabel, item: Label) -> bool:
     """Whether a label needs updating. An unset description is left unmanaged."""
-    # Hex colors are case-insensitive, and GitHub returns the case a label was created with.
-    if current.color.lower() != item.color:
+    # Hex colors are case-insensitive, and GitHub returns the case a label was created with. A
+    # name differing only by case is the same label, renamed to the configured case.
+    if current.name != item.name or current.color.lower() != item.color:
         return True
     return item.description is not None and current.description != item.description
 

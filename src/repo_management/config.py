@@ -10,13 +10,13 @@ each item's natural key (so a same-key item in the override replaces the base's 
 new items are appended).
 
 Most declared sections are *authoritative*: the section is the complete desired set, so items
-present on the repo but absent from it are removed. Two groups are exceptions. The
-access-granting sections (``collaborators``, ``teams``, ``deploy_keys``) default to *add-only*
-via their ``*_mode`` keys and never remove what they don't list (see ``SectionMode``).
-``secrets``, ``variables`` (repo-level and per-environment) and ``webhooks`` are managed *per
-item*: only a listed item is managed, an unlisted one is never touched, and a listed item marked
-``absent: true`` is deleted. A section left unset is *unmanaged* — the reconciler leaves that
-whole domain untouched.
+present on the repo but absent from it are removed. Two groups are exceptions.
+``collaborators``, ``teams``, ``deploy_keys``, ``labels``, ``autolinks`` and ``rulesets`` default
+to *add-only* via their ``*_mode`` keys and never remove what they don't list unless that key
+is ``authoritative`` (see ``SectionMode``). ``secrets``, ``variables`` (repo-level and
+per-environment) and ``webhooks`` are managed *per item*. In both groups, apart from the
+access-granting three, a listed item marked ``absent: true`` is deleted. A section left unset
+is *unmanaged* — the reconciler leaves that whole domain untouched.
 """
 
 from __future__ import annotations
@@ -24,13 +24,12 @@ from __future__ import annotations
 import copy
 import os
 import re
-import warnings
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import yaml
 from pydantic import Field, StrictBool, ValidationError, field_validator, model_validator
 
-from repo_management.base import Strict
+from repo_management.base import Strict, strip_absent_fields
 from repo_management.ruleset import Ruleset
 
 if TYPE_CHECKING:
@@ -47,8 +46,10 @@ Permission = Literal["pull", "triage", "push", "maintain", "admin"]
 #
 # The distinction is about *who*, not *what*: a listed entity is reconciled to exactly its
 # declared state under both modes, including reducing a permission that drifted upward
-# out-of-band. Add-only is the default because granting access in the GitHub UI is legitimate,
-# and shouldn't be revoked at the next apply.
+# out-of-band. Add-only is the default because granting access in the GitHub UI, or a tool
+# adding its own labels or rulesets, is legitimate and shouldn't be undone at the next apply.
+# In ``labels``, ``autolinks`` and ``rulesets``, ``absent: true`` deletes one listed item in
+# either mode.
 SectionMode = Literal["add-only", "authoritative"]
 
 # GitHub login charset (also still applied to Reviewer.slug): alphanumeric and hyphens, no
@@ -108,14 +109,14 @@ class _KeySpec(NamedTuple):
 _DEFAULT_WEBHOOK_EVENTS = ("push",)
 
 
-# Section path -> how its items are keyed. GitHub logins, team slugs and environment names are
-# case-insensitive; Actions secret and variable names are stored and matched uppercase; a
+# Section path -> how its items are keyed. GitHub logins, team slugs, label names and environment
+# names are case-insensitive; Actions secret and variable names are stored and matched uppercase; a
 # deploy key's identity ignores its comment. An environment bundles several independent
 # settings plus its own per-item secrets/variables, so a child that sets only `wait_timer`
 # must not drop the base's secrets.
 _KEYED_LISTS: dict[tuple[str, ...], _KeySpec] = {
-    ("rulesets",): _KeySpec("name"),
-    ("labels",): _KeySpec("name"),
+    ("rulesets",): _KeySpec("name", unique=True),
+    ("labels",): _KeySpec("name", str.casefold, unique=True),
     ("collaborators",): _KeySpec("username", str.casefold, unique=True),
     ("teams",): _KeySpec("slug", str.casefold, unique=True),
     ("codeowners",): _KeySpec("pattern"),
@@ -125,7 +126,7 @@ _KEYED_LISTS: dict[tuple[str, ...], _KeySpec] = {
     ("secrets",): _KeySpec("name", str.upper, unique=True),
     ("variables",): _KeySpec("name", str.upper, unique=True),
     ("deploy_keys",): _KeySpec("key", normalize_deploy_key, unique=True),
-    ("autolinks",): _KeySpec("key_prefix"),
+    ("autolinks",): _KeySpec("key_prefix", unique=True),
     ("environments",): _KeySpec("name", str.casefold, unique=True, merge_fields=True),
     ("environments", "secrets"): _KeySpec("name", str.upper, unique=True),
     ("environments", "variables"): _KeySpec("name", str.upper, unique=True),
@@ -220,14 +221,21 @@ class Settings(Strict):
 
 
 class Label(Strict):
-    """A repository issue/PR label.
+    """A repository issue/PR label, matched by name ignoring case as GitHub does.
 
     ``description`` is unmanaged when omitted (left as-is on GitHub); set it to manage it.
+    ``absent: true`` deletes the label if it exists; every other field is then ignored.
     """
 
     name: str
     color: str = "ededed"
     description: str | None = None
+    absent: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _absent_ignores_other_fields(cls, data: object) -> object:
+        return strip_absent_fields(cls, data, ("name",))
 
     @field_validator("color")
     @classmethod
@@ -269,7 +277,7 @@ class Webhook(Strict):
                 "delete; use events: ['*'] for every hook on the URL"
             )
             raise ValueError(msg)
-        return _strip_absent_fields(cls, data, ("url", "events"))
+        return strip_absent_fields(cls, data, ("url", "events"))
 
     def resolve_secret(self) -> str | None:
         """Return the webhook secret from the environment, or ``None`` if unset."""
@@ -295,19 +303,33 @@ class Autolink(Strict):
 
     GitHub's autolinks API has no update endpoint: a changed ``url_template``/
     ``is_alphanumeric`` for an existing ``key_prefix`` is deleted and recreated.
+    ``absent: true`` deletes the autolink if it exists; every other field is then ignored.
     """
 
     key_prefix: str
-    url_template: str
+    url_template: str | None = None
     is_alphanumeric: bool = True
+    absent: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _absent_ignores_other_fields(cls, data: object) -> object:
+        return strip_absent_fields(cls, data, ("key_prefix",))
 
     @field_validator("url_template")
     @classmethod
-    def _requires_num_placeholder(cls, value: str) -> str:
-        if "<num>" not in value:
+    def _requires_num_placeholder(cls, value: str | None) -> str | None:
+        if value is not None and "<num>" not in value:
             msg = f"{value!r} must contain the '<num>' placeholder for GitHub's reference number"
             raise ValueError(msg)
         return value
+
+    @model_validator(mode="after")
+    def _url_template_unless_absent(self) -> Autolink:
+        if not self.absent and self.url_template is None:
+            msg = f"autolink {self.key_prefix!r}: set 'url_template', or 'absent: true'"
+            raise ValueError(msg)
+        return self
 
 
 class CodeownersEntry(Strict):
@@ -337,35 +359,6 @@ class TeamAccess(Strict):
         return value
 
 
-def _strip_absent_fields(model: type[Strict], data: object, key_fields: tuple[str, ...]) -> object:
-    """Drop an ``absent: true`` entry's other fields from the raw input, warning if any were set.
-
-    ``absent`` means "make sure this does not exist", so every other field is ignored. Dropping
-    them before validation means nothing downstream, such as ``env_sources()``, ever sees an
-    absent item's ``value_from_env``. Leaving them in the config is allowed — flipping an entry
-    to absent shouldn't mean deleting its lines — but the warning keeps anyone from reading
-    ``value_from_env: X`` next to ``absent: true`` and thinking X is still pushed.
-
-    ``key_fields`` identify the item and are kept. Only the model's own fields are dropped, so a
-    misspelt key still fails ``extra="forbid"``.
-    Anything that isn't a raw mapping (an already-built model) passes through untouched.
-    """
-    if not isinstance(data, dict) or data.get("absent") is not True:
-        return data
-    ignored = sorted(
-        k for k in data if k in model.model_fields and k not in {*key_fields, "absent"}
-    )
-    if ignored:
-        warnings.warn(
-            f"{model.__name__.lower()} {data.get(key_fields[0])!r} has 'absent: true', so "
-            f"{ignored} "
-            f"{'is' if len(ignored) == 1 else 'are'} ignored: it will only be deleted if it "
-            "exists, never created or updated",
-            stacklevel=2,
-        )
-    return {k: v for k, v in data.items() if k not in ignored}
-
-
 class _EnvValued(Strict):
     """A named value sourced either literally or from the environment.
 
@@ -382,7 +375,7 @@ class _EnvValued(Strict):
     @model_validator(mode="before")
     @classmethod
     def _absent_ignores_other_fields(cls, data: object) -> object:
-        return _strip_absent_fields(cls, data, ("name",))
+        return strip_absent_fields(cls, data, ("name",))
 
     @model_validator(mode="after")
     def _exactly_one_source(self) -> _EnvValued:
@@ -696,7 +689,9 @@ class SharedConfig(Strict):
     actions: ActionsConfig | None = None
     security: Security | None = None
     rulesets: list[Ruleset] | None = None
+    rulesets_mode: SectionMode = "add-only"
     labels: list[Label] | None = None
+    labels_mode: SectionMode = "add-only"
     collaborators: list[Collaborator] | None = None
     collaborators_mode: SectionMode = "add-only"
     teams: list[TeamAccess] | None = None
@@ -713,6 +708,7 @@ class SharedConfig(Strict):
     # Machine access, so same default as human access.
     deploy_keys_mode: SectionMode = "add-only"
     autolinks: list[Autolink] | None = None
+    autolinks_mode: SectionMode = "add-only"
     environments: list[Environment] | None = None
     pages: Pages | None = None
 
@@ -747,6 +743,9 @@ class SharedConfig(Strict):
         _reject_repeated("secrets", ("secrets",), self.secrets)
         _reject_repeated("variables", ("variables",), self.variables)
         _reject_repeated("webhooks", ("webhooks",), self.webhooks)
+        _reject_repeated("labels", ("labels",), self.labels)
+        _reject_repeated("autolinks", ("autolinks",), self.autolinks)
+        _reject_repeated("rulesets", ("rulesets",), self.rulesets)
         # Each environment entry reconciles its own secrets/variables, so two entries for one
         # environment would fight the same way two entries for one secret do.
         _reject_repeated("environments", ("environments",), self.environments)

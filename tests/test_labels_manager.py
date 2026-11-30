@@ -77,10 +77,10 @@ def test_existing_label_matches_exactly(repo: MagicMock) -> None:
     assert LabelsManager().plan(repo, desired) == []
 
 
-def test_extra_label_is_deleted(repo: MagicMock) -> None:
-    """A declared labels section is authoritative: a label absent from it is deleted."""
+def test_authoritative_mode_deletes_unlisted_label(repo: MagicMock) -> None:
+    """Under ``labels_mode: authoritative`` a label the section doesn't list is deleted."""
     existing = make_label(name="stale", color="d73a49", description=None)
-    desired = SharedConfig(labels=[Label(name="bug", color="d73a49")])
+    desired = SharedConfig(labels=[Label(name="bug", color="d73a49")], labels_mode="authoritative")
     repo.get_labels.return_value = [existing]
 
     changes = LabelsManager().plan(repo, desired)
@@ -132,3 +132,45 @@ def test_color_differing_only_by_case_is_in_sync(repo: MagicMock) -> None:
     desired = SharedConfig(labels=[Label(name="bug", color="8B4513", description="d")])
 
     assert LabelsManager().plan(repo, desired) == []
+
+
+def test_unlisted_label_is_left_alone(repo: MagicMock) -> None:
+    """By default a label the section doesn't list, such as one a tool added, is never touched."""
+    repo.get_labels.return_value = [make_label(name="tool-added", color="ffffff", description=None)]
+
+    changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="bug", color="d73a49")]))
+
+    assert [(change.action, change.target) for change in changes] == [(Action.CREATE, "label:bug")]
+
+
+def test_absent_label_is_deleted_matching_case_insensitively(repo: MagicMock) -> None:
+    """``absent: true`` deletes the label, whose live name may differ in case."""
+    existing = make_label(name="WontFix", color="ffffff", description=None)
+    repo.get_labels.return_value = [existing]
+
+    changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="wontfix", absent=True)]))
+
+    assert [(change.action, change.target) for change in changes] == [
+        (Action.DELETE, "label:WontFix")
+    ]
+    changes[0].apply()
+    existing.delete.assert_called_once_with()
+
+
+def test_absent_label_that_does_not_exist_is_a_noop(repo: MagicMock) -> None:
+    """Nothing to delete means no change."""
+    repo.get_labels.return_value = []
+
+    assert LabelsManager().plan(repo, SharedConfig(labels=[Label(name="gone", absent=True)])) == []
+
+
+def test_label_differing_only_by_case_is_renamed(repo: MagicMock) -> None:
+    """GitHub matches label names ignoring case, so a case change is an update, not a create."""
+    existing = make_label(name="Bug", color="d73a49", description=None)
+    repo.get_labels.return_value = [existing]
+
+    changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="bug", color="d73a49")]))
+
+    assert [(change.action, change.target) for change in changes] == [(Action.UPDATE, "label:bug")]
+    changes[0].apply()
+    existing.edit.assert_called_once_with("bug", "d73a49", description=GithubObject.NotSet)

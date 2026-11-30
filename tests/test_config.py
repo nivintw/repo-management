@@ -30,6 +30,7 @@ from repo_management.config import (
     Webhook,
     load_config,
 )
+from repo_management.ruleset import Ruleset
 
 
 def write(tmp_path: Path, text: str, name: str = "config.yaml") -> Path:
@@ -837,11 +838,11 @@ def test_merge_rejects_a_base_duplicate_the_child_section_would_collapse(tmp_pat
 
 def test_merge_only_rejects_duplicates_the_schema_rejects(tmp_path: Path) -> None:
     """A section that tolerates duplicates standalone mustn't start rejecting them via extends."""
-    write(tmp_path, "labels:\n  - {name: base, color: ffffff}\n", name="base.yaml")
-    labels = "labels:\n  - {name: x, color: ffffff}\n  - {name: x, color: aaaaaa}\n"
+    write(tmp_path, "codeowners:\n  - {pattern: base, owners: ['@a']}\n", name="base.yaml")
+    owners = "codeowners:\n  - {pattern: x, owners: ['@a']}\n  - {pattern: x, owners: ['@b']}\n"
 
-    load_config(write(tmp_path, f"repos: [o/r]\n{labels}", name="solo.yaml"))
-    load_config(write(tmp_path, f"extends: base.yaml\nrepos: [o/r]\n{labels}"))
+    load_config(write(tmp_path, f"repos: [o/r]\n{owners}", name="solo.yaml"))
+    load_config(write(tmp_path, f"extends: base.yaml\nrepos: [o/r]\n{owners}"))
 
 
 def test_deploy_keys_differing_only_by_comment_are_rejected(tmp_path: Path) -> None:
@@ -1130,3 +1131,68 @@ def test_extends_allows_restoring_all_of_an_inherited_absent(tmp_path: Path, res
     )
 
     assert [hook.absent for hook in config.webhooks or []] == [False]
+
+
+@pytest.mark.parametrize(
+    ("section", "first", "second"),
+    [
+        ("labels", "{name: Bug}", "{name: bug, absent: true}"),
+        (
+            "autolinks",
+            "{key_prefix: T-, url_template: 'https://x/<num>'}",
+            "{key_prefix: T-, absent: true}",
+        ),
+        ("rulesets", "{name: main}", "{name: main, absent: true}"),
+    ],
+)
+def test_per_item_sections_reject_an_item_listed_twice(
+    tmp_path: Path, section: str, first: str, second: str
+) -> None:
+    """Present and absent entries for one item would undo each other on every apply."""
+    path = write(tmp_path, f"repos: [o/r]\n{section}:\n  - {first}\n  - {second}\n")
+
+    with pytest.raises(ConfigError, match="more than once"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("section", ["labels", "autolinks", "rulesets"])
+def test_per_item_sections_default_to_add_only(section: str) -> None:
+    """Unlisted labels, autolinks and rulesets are left alone unless the mode says otherwise."""
+    assert getattr(SharedConfig(), f"{section}_mode") == "add-only"
+
+
+def test_absent_ruleset_ignores_its_other_fields() -> None:
+    """An absent ruleset keeps only its name, warning about the fields it ignores."""
+    with pytest.warns(UserWarning, match=r"\['rules'\] is ignored"):
+        ruleset = Ruleset.model_validate(
+            {"name": "old", "absent": True, "rules": [{"type": "deletion"}]}
+        )
+
+    assert ruleset.rules == []
+
+
+@pytest.mark.parametrize(
+    ("section", "present", "child_absent"),
+    [
+        ("labels", "{name: Bug, color: ffffff}", "{name: bug, absent: true}"),
+        (
+            "autolinks",
+            "{key_prefix: T-, url_template: 'https://x/<num>'}",
+            "{key_prefix: T-, absent: true}",
+        ),
+        ("rulesets", "{name: main}", "{name: main, absent: true}"),
+    ],
+    ids=["labels", "autolinks", "rulesets"],
+)
+def test_child_can_retire_an_inherited_item(
+    tmp_path: Path, section: str, present: str, child_absent: str
+) -> None:
+    """A child's ``absent`` entry replaces the base's item with the same key."""
+    write(tmp_path, f"{section}:\n  - {present}\n", name="base.yaml")
+
+    config = load_config(
+        write(tmp_path, f"extends: base.yaml\nrepos: [o/r]\n{section}:\n  - {child_absent}\n")
+    )
+
+    [item] = getattr(config, section)
+    assert item.absent

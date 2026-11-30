@@ -24,7 +24,10 @@ if TYPE_CHECKING:
 
 
 class AutolinksManager:
-    """Reconcile autolinks: a declared ``autolinks`` section is the authoritative, complete set."""
+    """Reconcile listed autolinks; ``absent: true`` deletes one.
+
+    Unlisted autolinks are deleted only under ``autolinks_mode: authoritative``.
+    """
 
     domain = "autolinks"
 
@@ -39,25 +42,30 @@ class AutolinksManager:
 
         for item in wanted:
             current = existing.get(item.key_prefix)
-            if current is None:
-                changes.append(self._create(repo, item))
-            elif _autolink_differs(current, item):
+            # The model requires url_template unless the item is absent.
+            if item.url_template is None:
+                if current is not None:
+                    changes.append(self._delete(repo, current))
+            elif current is None:
+                changes.append(self._create(repo, item, item.url_template))
+            elif _autolink_differs(current, item, item.url_template):
                 changes.append(self._delete(repo, current))
-                changes.append(self._create(repo, item))
+                changes.append(self._create(repo, item, item.url_template))
 
-        wanted_prefixes = {item.key_prefix for item in wanted}
-        changes.extend(
-            self._delete(repo, autolink)
-            for prefix, autolink in existing.items()
-            if prefix not in wanted_prefixes
-        )
+        if desired.autolinks_mode == "authoritative":
+            listed = {item.key_prefix for item in wanted}
+            changes.extend(
+                self._delete(repo, autolink)
+                for prefix, autolink in existing.items()
+                if prefix not in listed
+            )
 
         return changes
 
-    def _create(self, repo: Repository, item: Autolink) -> Change:
+    def _create(self, repo: Repository, item: Autolink, url_template: str) -> Change:
         def apply() -> None:
             repo.create_autolink(
-                item.key_prefix, item.url_template, is_alphanumeric=item.is_alphanumeric
+                item.key_prefix, url_template, is_alphanumeric=item.is_alphanumeric
             )
 
         return Change(
@@ -65,7 +73,7 @@ class AutolinksManager:
             action=Action.CREATE,
             target=f"autolink:{item.key_prefix}",
             before=None,
-            after=_summary(item.url_template, is_alphanumeric=item.is_alphanumeric),
+            after=_summary(url_template, is_alphanumeric=item.is_alphanumeric),
             apply=apply,
         )
 
@@ -83,9 +91,9 @@ class AutolinksManager:
         )
 
 
-def _autolink_differs(current: GhAutolink, item: Autolink) -> bool:
+def _autolink_differs(current: GhAutolink, item: Autolink, url_template: str) -> bool:
     """Whether an autolink needs replacing, since there is no in-place update."""
-    if current.url_template != item.url_template:
+    if current.url_template != url_template:
         return True
     return current.is_alphanumeric != item.is_alphanumeric
 

@@ -192,13 +192,15 @@ def test_no_rules_against_a_live_ruleset_reporting_no_rules_is_in_sync() -> None
     assert RulesetsManager().plan(repo, SharedConfig(rulesets=[desired])) == []
 
 
-def test_unlisted_ruleset_is_deleted() -> None:
-    """A declared rulesets section is authoritative: a repo ruleset absent from it is deleted."""
+def test_authoritative_mode_deletes_unlisted_ruleset() -> None:
+    """Under ``rulesets_mode: authoritative`` a repo ruleset the section doesn't list is deleted."""
     desired = ruleset()
     current = {"id": 1, **desired.to_api()}
     repo = make_repo([{"id": 1, "name": "main"}, {"id": 2, "name": "legacy"}], current)
 
-    changes = RulesetsManager().plan(repo, SharedConfig(rulesets=[desired]))
+    changes = RulesetsManager().plan(
+        repo, SharedConfig(rulesets=[desired], rulesets_mode="authoritative")
+    )
 
     assert len(changes) == 1  # main is in sync; legacy is pruned
     change = changes[0]
@@ -237,7 +239,7 @@ def test_list_paginates_beyond_one_page() -> None:
 
     # An authoritative empty config deletes every listed ruleset — one DELETE per ruleset
     # proves all 101 (across both pages) were seen, not just the first page's 100.
-    changes = RulesetsManager().plan(repo, SharedConfig(rulesets=[]))
+    changes = RulesetsManager().plan(repo, SharedConfig(rulesets=[], rulesets_mode="authoritative"))
     assert len(changes) == 101
     assert all(change.action is Action.DELETE for change in changes)
 
@@ -843,3 +845,28 @@ def test_update_line_shows_a_declared_true_a_fork_does_not_report() -> None:
     assert changes[0].after == {
         "rules": {"update": {"parameters": {"update_allows_fetch_and_merge": True}}}
     }
+
+
+def test_unlisted_ruleset_is_left_alone() -> None:
+    """By default a repo ruleset the section doesn't list is never touched."""
+    desired = ruleset()
+    current = {"id": 1, **desired.to_api()}
+    repo = make_repo([{"id": 1, "name": "main"}, {"id": 2, "name": "legacy"}], current)
+
+    assert RulesetsManager().plan(repo, SharedConfig(rulesets=[desired])) == []
+
+
+def test_absent_ruleset_is_deleted() -> None:
+    """``absent: true`` deletes the ruleset with that name, if it exists."""
+    repo = make_repo([{"id": 2, "name": "legacy"}])
+    desired = SharedConfig(
+        rulesets=[Ruleset(name="legacy", absent=True), Ruleset(name="never-existed", absent=True)]
+    )
+
+    changes = RulesetsManager().plan(repo, desired)
+
+    assert [(change.action, change.target) for change in changes] == [
+        (Action.DELETE, "ruleset:legacy")
+    ]
+    changes[0].apply()
+    repo.requester.requestJsonAndCheck.assert_any_call("DELETE", f"{URL}/rulesets/2")

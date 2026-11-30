@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
 from conftest import make_autolink
+from pydantic import ValidationError
 
 from repo_management.changes import Action
 from repo_management.config import Autolink, SharedConfig
@@ -55,11 +57,12 @@ def test_existing_autolink_matches_exactly(repo: MagicMock) -> None:
     assert AutolinksManager().plan(repo, desired) == []
 
 
-def test_extra_autolink_is_deleted(repo: MagicMock) -> None:
-    """A declared autolinks section is authoritative: an autolink absent from it is deleted."""
+def test_authoritative_mode_deletes_unlisted_autolink(repo: MagicMock) -> None:
+    """Under ``autolinks_mode: authoritative`` an autolink the section doesn't list is deleted."""
     existing = make_autolink("STALE-", "https://example.com/STALE-<num>", autolink_id=42)
     desired = SharedConfig(
         autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")],
+        autolinks_mode="authoritative",
     )
     repo.get_autolinks.return_value = [existing]
 
@@ -118,3 +121,42 @@ def test_changed_autolink_is_delete_and_create_not_update(repo: MagicMock) -> No
     repo.create_autolink.assert_called_once_with(
         "TICKET-", "https://new.example.com/TICKET-<num>", is_alphanumeric=True
     )
+
+
+def test_unlisted_autolink_is_left_alone(repo: MagicMock) -> None:
+    """By default an autolink the section doesn't list is never touched."""
+    repo.get_autolinks.return_value = [
+        make_autolink("OTHER-", "https://example.com/OTHER-<num>", autolink_id=7)
+    ]
+    desired = SharedConfig(
+        autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")]
+    )
+
+    changes = AutolinksManager().plan(repo, desired)
+
+    assert [(change.action, change.target) for change in changes] == [
+        (Action.CREATE, "autolink:TICKET-")
+    ]
+
+
+def test_absent_autolink_is_deleted(repo: MagicMock) -> None:
+    """``absent: true`` deletes the autolink with that prefix, and needs no url_template."""
+    repo.get_autolinks.return_value = [
+        make_autolink("OLD-", "https://example.com/OLD-<num>", autolink_id=9)
+    ]
+
+    changes = AutolinksManager().plan(
+        repo, SharedConfig(autolinks=[Autolink(key_prefix="OLD-", absent=True)])
+    )
+
+    assert [(change.action, change.target) for change in changes] == [
+        (Action.DELETE, "autolink:OLD-")
+    ]
+    changes[0].apply()
+    repo.remove_autolink.assert_called_once_with(9)
+
+
+def test_autolink_needs_url_template_unless_absent() -> None:
+    """A present autolink without a url_template is a config error."""
+    with pytest.raises(ValidationError, match="set 'url_template', or 'absent: true'"):
+        Autolink(key_prefix="X-")

@@ -24,9 +24,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, StrictBool, field_validator, model_validator
 
-from repo_management.base import Strict
+from repo_management.base import Strict, strip_absent_fields
 
 
 class _ApiModel(Strict):
@@ -422,7 +422,10 @@ class Conditions(_ApiModel):
 
 
 class Ruleset(Strict):
-    """A repository ruleset, matched against existing rulesets by ``name``."""
+    """A repository ruleset, matched against existing rulesets by ``name``.
+
+    ``absent: true`` deletes the ruleset if it exists; every other field is then ignored.
+    """
 
     name: str
     target: Literal["branch", "tag", "push"] = "branch"
@@ -430,6 +433,12 @@ class Ruleset(Strict):
     bypass_actors: list[BypassActor] = Field(default_factory=list)
     conditions: Conditions = Field(default_factory=Conditions)
     rules: list[Rule] = Field(default_factory=list)
+    absent: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _absent_ignores_other_fields(cls, data: object) -> object:
+        return strip_absent_fields(cls, data, ("name",))
 
     @model_validator(mode="after")
     def _target_rule_partition(self) -> Ruleset:
