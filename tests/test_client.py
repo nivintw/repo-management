@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import make_secret
-from github import GithubException
+from github import Auth, GithubException
 
 from repo_management.client import get_client, get_repo, source_secret_timestamps
 from repo_management.config import ConfigError
@@ -32,6 +32,25 @@ def test_get_client_no_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     with pytest.raises(ConfigError, match="no GitHub token"):
         get_client()
+
+
+def test_get_client_strips_a_trailing_newline() -> None:
+    """A token read from a file carries a newline; that's not part of the credential."""
+    auth = get_client("tok\n").requester.auth
+    assert isinstance(auth, Auth.Token)
+    assert auth.token == "tok"
+
+
+@pytest.mark.parametrize("token", ["to k", "tok\x00en", "tok\nen"])
+def test_get_client_rejects_a_token_that_cannot_be_a_header(token: str) -> None:
+    """An unsendable token fails here, without its value in the message.
+
+    Left to `requests`, the error would quote the whole Authorization header, and isolating
+    failures per repository would then print the token once per repo.
+    """
+    with pytest.raises(ConfigError, match="can't be sent as an HTTP header") as caught:
+        get_client(token)
+    assert token not in str(caught.value)
 
 
 def test_get_repo_success() -> None:
