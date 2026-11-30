@@ -4,16 +4,18 @@
 # Shared baseline config for nivintw repos. Pulled in via `extends:` from every applied
 # config (gha-public.yml, gha-private.yml, and further layers like package.yml built on top
 # of them) and merged underneath each. A base file lists no repos of its own. A child can override
-# a section — e.g. set `labels: null` — to opt that repo out of an authoritative section.
+# a section — e.g. set `labels: null` — to leave that section unmanaged on its repos.
 #
 # EDIT ME. These are safe defaults — tighten/loosen to taste. Reminder on semantics:
 #   - A section you DECLARE is authoritative: anything on the repo not listed here is
 #     removed. A section you OMIT is left entirely unmanaged.
-#   - EXCEPT collaborators / teams / deploy_keys, which are add-only by default: they manage
-#     only what they list and never revoke anything else. Set `<section>_mode: authoritative`
-#     to opt one back into pruning.
+#   - EXCEPT collaborators / teams / deploy_keys / labels / autolinks / rulesets, which are
+#     add-only by default: they manage only what they list and never remove anything else.
+#     Set `<section>_mode: authoritative` to opt one into removing what it doesn't list.
 #   - AND secrets / variables / webhooks, which are managed per item: only listed items are
-#     managed, unlisted ones are never touched, and `absent: true` deletes one.
+#     managed, unlisted ones are never touched.
+#   - In every one of those except collaborators / teams / deploy_keys, `absent: true` deletes
+#     a listed item.
 #   - `~DEFAULT_BRANCH` resolves per-repo (main here, master on cxxserv/cxxtests).
 
 settings:
@@ -48,8 +50,7 @@ security:
   # copier template can't express — it's this repo's config-as-code job.
   #
   # Only these two fields are set; the rest of the Security section's fields stay unset and so
-  # remain individually unmanaged (each maps to its own endpoint — unset ≠ removed here, unlike
-  # the list-authoritative sections below).
+  # remain individually unmanaged (each maps to its own endpoint — unset ≠ removed here).
   vulnerability_alerts: true # Dependabot vulnerability alerts
   automated_security_fixes: true # Dependabot security updates
 
@@ -164,8 +165,8 @@ secrets:
   - {name: RENOVATE_APP_PRIVATE_KEY, value_from_env: RENOVATE_APP_PRIVATE_KEY}
 
 labels:
-  # ⚠️ AUTHORITATIVE: declaring `labels` deletes every label NOT listed here, on every
-  # managed repo. Comment this whole section out to leave labels unmanaged instead.
+  # Add-only: these labels are created and kept to this color/description; labels added by
+  # people or other tools are left alone. Mark one `absent: true` to delete it fleet-wide.
   #
   # The dev-kit task-tracking taxonomy — three orthogonal axes. An issue carries one
   # `status:` progression label (with `status:blocked` layered on as an orthogonal flag),
@@ -199,8 +200,8 @@ labels:
   - {name: hash-pin, color: d93f0b, description: Bare commit-hash pin update — needs a human review}
 
   # release-please's release-state labels. It creates these on repos where its release
-  # workflow runs (the scaffold's main.yml); listed here so this authoritative set doesn't
-  # prune them out from under it. Fleet-wide per epic #11 (every repo is moving onto the
-  # scaffold). `color` matches what release-please sets; description left unmanaged.
+  # workflow runs (the scaffold's main.yml); listed here so every repo has them before its
+  # first release. Fleet-wide per epic #11 (every repo is moving onto the scaffold). `color`
+  # matches what release-please sets; description left unmanaged.
   - {name: "autorelease: pending", color: ededed}
   - {name: "autorelease: tagged", color: ededed}

@@ -7,8 +7,9 @@ PyGithub has no ruleset support, so this manager drives the REST API directly th
 authenticated requester. Rulesets are matched against existing ones by ``name``. The list
 endpoint omits rules/conditions, so each candidate match is fetched in full before diffing.
 
-A declared ``rulesets`` section is authoritative: rulesets are created and updated to match
-the config, and repo-level rulesets absent from the config are deleted. Listing passes
+Listed rulesets are created and updated to match the config, and one marked ``absent: true``
+is deleted. Unlisted repo-level rulesets are left alone unless ``rulesets_mode`` is
+``authoritative``. Listing passes
 ``includes_parents=false`` so inherited org/enterprise rulesets are never matched or
 deleted through the repo.
 
@@ -39,7 +40,10 @@ _PER_PAGE = 100
 
 
 class RulesetsManager:
-    """Create and update repository rulesets, matched by name."""
+    """Reconcile listed rulesets, matched by name; ``absent: true`` deletes one.
+
+    Unlisted repo-level rulesets are deleted only under ``rulesets_mode: authoritative``.
+    """
 
     domain = "rulesets"
 
@@ -52,6 +56,11 @@ class RulesetsManager:
         resolve_slug = _BypassActorResolver(repo)
         changes: list[Change] = []
         for ruleset in desired.rulesets:
+            if ruleset.absent:
+                absent_id = existing.get(ruleset.name)
+                if absent_id is not None:
+                    changes.append(self._delete(repo, absent_id, ruleset.name))
+                continue
             if _declares_fork_sync(ruleset) and not repo.fork:
                 changes.append(
                     Change.diagnostic(
@@ -72,12 +81,13 @@ class RulesetsManager:
                 if not _matches(body, current):
                     changes.append(self._update(repo, ruleset_id, ruleset.name, body, current))
 
-        wanted = {ruleset.name for ruleset in desired.rulesets}
-        changes.extend(
-            self._delete(repo, ruleset_id, name)
-            for name, ruleset_id in existing.items()
-            if name not in wanted
-        )
+        if desired.rulesets_mode == "authoritative":
+            listed = {ruleset.name for ruleset in desired.rulesets}
+            changes.extend(
+                self._delete(repo, ruleset_id, name)
+                for name, ruleset_id in existing.items()
+                if name not in listed
+            )
         return changes
 
     def _list(self, repo: Repository) -> list[dict[str, Any]]:
