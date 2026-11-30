@@ -57,7 +57,7 @@ or it lists the pending changes, one indented line per change (`, {p} problem(s)
   - [domain] target (was value)
 ```
 
-`+` marks a create, `~` an update, `-` a delete. Secrets, variables and webhooks are [managed per item](config.md#deleting-one-item-with-absent-true), and so are labels, autolinks and rulesets under their add-only default, so a `-` line for one of those appears only for an entry marked `absent: true` that exists on the repo, or, under `*_mode: authoritative`, for an item the config doesn't list. The run ends with a summary line:
+`+` marks a create, `~` an update, `-` a delete. Secrets, variables and webhooks are [managed per item](config.md#deleting-one-item-with-absent-true), and so are labels, autolinks and rulesets under their add-only default, so a `-` line for one of those appears only for an entry marked `absent: true` that exists on the repo, or, under `*_mode: authoritative`, for an item the config doesn't list. A listed autolink whose `url_template` or `is_alphanumeric` changed also shows a `-` and a `+`, because GitHub can't update one in place. The run ends with a summary line:
 
 ```text
 {total} change(s) across {n} repo(s).

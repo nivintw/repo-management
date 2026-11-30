@@ -20,8 +20,9 @@ def strip_absent_fields(model: type[Strict], data: object, key_fields: tuple[str
     """Drop an ``absent: true`` entry's other fields from the raw input, warning if any were set.
 
     ``absent`` means "make sure this does not exist", so every other field is ignored. Dropping
-    them before validation means nothing downstream, such as ``env_sources()``, ever sees an
-    absent item's ``value_from_env``. Leaving them in the config is allowed — flipping an entry
+    them before validation means no other validator (a label's color, a ruleset's rules) runs on
+    them, and nothing downstream, such as ``env_sources()``, ever sees an absent secret's
+    ``value_from_env``. Leaving them in the config is allowed — flipping an entry
     to absent shouldn't mean deleting its lines — but the warning keeps anyone from reading
     ``value_from_env: X`` next to ``absent: true`` and thinking X is still pushed.
 

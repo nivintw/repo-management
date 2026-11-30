@@ -622,7 +622,8 @@ def test_diagnosed_ruleset_is_not_deleted_and_others_still_plan() -> None:
     """A diagnosed ruleset stays declared, so it isn't deleted, and other rulesets still plan."""
     repo = make_repo([{"id": 1, "name": "main"}])
     desired = SharedConfig(
-        rulesets=[ruleset(rules=[_update_rule(allows=True)]), ruleset(name="other")]
+        rulesets=[ruleset(rules=[_update_rule(allows=True)]), ruleset(name="other")],
+        rulesets_mode="authoritative",
     )
 
     changes = RulesetsManager().plan(repo, desired)
@@ -870,3 +871,17 @@ def test_absent_ruleset_is_deleted() -> None:
     ]
     changes[0].apply()
     repo.requester.requestJsonAndCheck.assert_any_call("DELETE", f"{URL}/rulesets/2")
+
+
+def test_authoritative_mode_deletes_an_absent_ruleset_once() -> None:
+    """An absent ruleset counts as listed, so authoritative mode doesn't delete it twice."""
+    repo = make_repo([{"id": 2, "name": "legacy"}])
+
+    changes = RulesetsManager().plan(
+        repo,
+        SharedConfig(rulesets=[Ruleset(name="legacy", absent=True)], rulesets_mode="authoritative"),
+    )
+
+    assert [(change.action, change.target) for change in changes] == [
+        (Action.DELETE, "ruleset:legacy")
+    ]

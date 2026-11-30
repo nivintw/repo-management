@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
 from conftest import make_label
 from github import GithubObject
 
@@ -176,3 +177,33 @@ def test_label_differing_only_by_case_is_renamed(repo: MagicMock) -> None:
     assert changes[0].after == {"name": "bug", "color": "d73a49", "description": None}
     changes[0].apply()
     existing.edit.assert_called_once_with("bug", "d73a49", description=GithubObject.NotSet)
+
+
+def test_authoritative_mode_keeps_a_label_differing_only_by_case(repo: MagicMock) -> None:
+    """A case-only difference is the same label: renamed, never also deleted as unlisted."""
+    repo.get_labels.return_value = [make_label(name="Bug", color="d73a49", description=None)]
+
+    changes = LabelsManager().plan(
+        repo, SharedConfig(labels=[Label(name="bug", color="d73a49")], labels_mode="authoritative")
+    )
+
+    assert [(change.action, change.target) for change in changes] == [(Action.UPDATE, "label:bug")]
+
+
+def test_authoritative_mode_deletes_an_absent_label_once(repo: MagicMock) -> None:
+    """An absent label counts as listed, so authoritative mode doesn't delete it twice."""
+    repo.get_labels.return_value = [make_label(name="old", color="ffffff", description=None)]
+
+    changes = LabelsManager().plan(
+        repo, SharedConfig(labels=[Label(name="old", absent=True)], labels_mode="authoritative")
+    )
+
+    assert [(change.action, change.target) for change in changes] == [(Action.DELETE, "label:old")]
+
+
+def test_absent_label_ignores_an_invalid_color() -> None:
+    """An absent label's other fields are dropped before validation, with a warning."""
+    with pytest.warns(UserWarning, match=r"\['color'\] is ignored"):
+        label = Label.model_validate({"name": "x", "absent": True, "color": 123})
+
+    assert label.absent
