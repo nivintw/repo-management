@@ -76,8 +76,6 @@ and makes `plan` exit non-zero — without hiding the rest of the diff:
 The same line reports declared config that can never take effect on that repository, such as a
 ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) — see the ! line(s) above.`
 
-Before the diff, `plan` and `apply` print a `note:` line naming any declared `collaborators`, `teams` or `deploy_keys` section that is add-only, because those report `✓ in sync` over unlisted access. Set the matching `*_mode` to `authoritative` to manage it. `labels`, `autolinks` and `rulesets` are add-only by default too, but the note names only those three access-granting sections.
-
 !!! note
     Secret values are always redacted in output as `***`, regardless of `--force-secrets` — the redaction is unconditional on the change itself, not a function of the flag. `--force-secrets` only controls whether an already-present secret is re-planned for rotation in the first place; it never controls whether a secret's value is printed. Variable values, by contrast, are shown in plaintext, so don't put anything sensitive in a `variables:` entry — use a secret instead.
 
