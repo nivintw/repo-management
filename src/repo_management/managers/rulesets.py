@@ -9,9 +9,8 @@ endpoint omits rules/conditions, so each candidate match is fetched in full befo
 
 Listed rulesets are created and updated to match the config, and one marked ``absent: true``
 is deleted. Unlisted repo-level rulesets are left alone unless ``rulesets_mode`` is
-``authoritative``. Listing passes
-``includes_parents=false`` so inherited org/enterprise rulesets are never matched or
-deleted through the repo.
+``authoritative``. Listing passes ``includes_parents=false`` so inherited org/enterprise
+rulesets are never matched or deleted through the repo.
 
 ``update_allows_fetch_and_merge`` only exists on forks: GitHub stores, returns, and enforces it
 there, but on any other repository it accepts the value and discards it.

@@ -14,9 +14,10 @@ present on the repo but absent from it are removed. Two groups are exceptions.
 ``collaborators``, ``teams``, ``deploy_keys``, ``labels``, ``autolinks`` and ``rulesets`` default
 to *add-only* via their ``*_mode`` keys and never remove what they don't list unless that key
 is ``authoritative`` (see ``SectionMode``). ``secrets``, ``variables`` (repo-level and
-per-environment) and ``webhooks`` are managed *per item*. In both groups, apart from the
-access-granting three, a listed item marked ``absent: true`` is deleted. A section left unset
-is *unmanaged* — the reconciler leaves that whole domain untouched.
+per-environment) and ``webhooks`` are managed *per item*. A listed item marked
+``absent: true`` is deleted in every one of these sections except ``collaborators``, ``teams``
+and ``deploy_keys``. A section left unset is *unmanaged* — the reconciler leaves that whole
+domain untouched.
 """
 
 from __future__ import annotations
