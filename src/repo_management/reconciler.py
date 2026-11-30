@@ -21,10 +21,10 @@ import traceback
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from github import BadCredentialsException, GithubException, RateLimitExceededException
+from github import GithubException
 
 from repo_management.changes import Change
-from repo_management.client import api_message, get_repo, source_secret_timestamps
+from repo_management.client import FLEET_FATAL, api_message, get_repo, source_secret_timestamps
 from repo_management.config import ConfigError
 from repo_management.managers import build_managers
 
@@ -50,9 +50,6 @@ _PLAN_TARGET = "plan"
 # bury the run in thousands of lines. Kept in step with the CLI boundary's `_api_errors`, which
 # recognizes the same three plus `ProjectError` for the projects sub-app this never reaches.
 _EXPECTED_FAILURES = (GithubException, ConfigError, OSError)
-# Conditions that doom the whole run, so isolating them per repository would report one problem
-# N times and stall on retry backoff. These stay fatal and surface once, at the CLI boundary.
-_FLEET_FATAL = (BadCredentialsException, RateLimitExceededException)
 
 
 def _describe_failure(exc: Exception) -> str:
@@ -130,8 +127,8 @@ def plan_repo(
     for manager in build_managers(force_secrets=force_secrets, source_secrets=source_secrets):
         try:
             changes.extend(manager.plan(repo, desired))
-        except _FLEET_FATAL:
-            raise  # dooms the run, not this domain — see the constant's comment
+        except FLEET_FATAL:
+            raise  # dooms the run, not this domain — see client.FLEET_FATAL
         except Exception as exc:  # noqa: BLE001 - fault isolation; see the module docstring
             changes.append(Change.diagnostic(manager.domain, _PLAN_TARGET, _describe_failure(exc)))
     return changes
@@ -161,7 +158,7 @@ def plan_config(client: Github, config: Config, *, force_secrets: bool = False) 
             changes = plan_repo(
                 repo, config, force_secrets=force_secrets, source_secrets=source_secrets
             )
-        except _FLEET_FATAL:
+        except FLEET_FATAL:
             # A dead token or an exhausted rate limit is a fact about the *run*, not this repo.
             # Isolating it would repeat the same failure for every repository — and, because
             # PyGithub retries rate-limit responses with backoff, would turn one fast failure
@@ -204,8 +201,8 @@ def preflight_plan(plan: RepoPlan) -> str | None:
         for change in plan.actionable:
             if change.preflight is not None:
                 change.preflight()
-    except _FLEET_FATAL:
-        raise  # dooms the run, not this repo — see the constant's comment
+    except FLEET_FATAL:
+        raise  # dooms the run, not this repo — see client.FLEET_FATAL
     except Exception as exc:  # noqa: BLE001 - fault isolation; see the module docstring
         return _describe_failure(exc)
     return None
@@ -238,8 +235,8 @@ def apply_plan(plan: RepoPlan) -> ApplyReport:
             continue
         try:
             change.apply()
-        except _FLEET_FATAL:
-            raise  # dooms the run, not this domain — see the constant's comment
+        except FLEET_FATAL:
+            raise  # dooms the run, not this domain — see client.FLEET_FATAL
         except Exception as exc:  # noqa: BLE001 - fault isolation; see the module docstring
             broken.add(change.domain)
             report.failed.append((change, _describe_failure(exc)))
