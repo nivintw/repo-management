@@ -9,7 +9,9 @@ Actions enablement, policy, workflow permissions, and the fork-PR / access / ret
 settings — seven separate GitHub API endpoints under `/actions/permissions`. Every field is
 optional; a field left unset is left unmanaged, and an unmanaged field that shares an endpoint
 with a managed one (e.g. `enabled` vs. `allowed_actions`) is written back with its live value
-on apply so the PUT doesn't clear it.
+on apply so the PUT doesn't clear it. The exception is `selected_actions`: once declared, all
+three of its sub-fields are managed, and any you omit are sent with the defaults in the table
+below, not their live values.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |

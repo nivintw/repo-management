@@ -5,8 +5,7 @@ SPDX-License-Identifier: MIT
 
 <!-- Shared content fragment, included via pymdownx.snippets (`--8<-- "install.md"`) from
      any docs page that needs install instructions, so they can't drift between copies
-     (nivintw/repo-management#96). This starter file is a mechanism placeholder — real
-     content is authored per repo by the generate-docs skill, not here.
+     (nivintw/repo-management#96).
 
      No inline SPDX header when markdown is frontmatter-first: markdown is then licensed via
      REUSE.toml's `**/*.md` annotation (see .config/licenserc.toml), and a line-1 header here
@@ -14,4 +13,10 @@ SPDX-License-Identifier: MIT
      inject the comment wherever it's included. When markdown is not frontmatter-first, hawkeye
      headers markdown inline, so the header above is present to satisfy that. -->
 
-Install instructions go here — replace with this project's real install steps.
+```bash
+uv tool install repo-management    # or: pip install repo-management
+```
+
+Requires Python 3.14+. Commands that talk to GitHub need a token, read from `$GITHUB_TOKEN`
+(or `--token`) and scoped for whatever you manage; see
+[permissions by section](cli.md#permissions-by-section). `validate` and `list-repos` need none.

@@ -9,8 +9,11 @@
 # merge by each item's natural key (a same-key item here replaces the base's, new items are
 # appended). Most declared sections are authoritative — items not listed are removed from the
 # repo — while an unset section is left entirely unmanaged. The access-granting sections
-# (collaborators, teams, deploy_keys) are the exception: they default to add-only and never
-# revoke access they didn't grant. See their `*_mode` keys.
+# (collaborators, teams, deploy_keys) are the exception: they default to add-only, so an
+# unlisted grant is never revoked, even one this tool added (removing an entry doesn't remove
+# the access). `authoritative` in their `*_mode` keys removes unlisted ones. `secrets`,
+# `variables` (repo-level and per-environment) and `webhooks` are managed per item: unlisted
+# items are never touched, and `absent: true` deletes one.
 #
 #   repo-management validate -c examples/repos.yaml
 #   repo-management plan     -c examples/repos.yaml
@@ -64,8 +67,7 @@ secrets:
 
 variables:
   # Actions variables. Unlike secrets, values are readable, shown in plans, and updated
-  # only when they differ. Authoritative: a variable not listed here is deleted — so if a
-  # workflow authenticates with a variable (e.g. an App client ID), declare it here or an
-  # apply will remove it.
+  # only when they differ. Managed per item: only the variables listed here are managed;
+  # anything else on the repo is left alone, and `absent: true` deletes one.
   - {name: DEFAULT_REGION, value: us-east-1}
   - {name: BUILD_PROFILE, value_from_env: BUILD_PROFILE}

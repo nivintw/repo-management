@@ -5,9 +5,19 @@ SPDX-License-Identifier: MIT
 
 # Environments
 
-Deployment environments, matched by `name`: protection rules plus environment-scoped
-`secrets`/`variables` (same shape as the top-level [secrets and variables](secrets-and-variables.md)
-sections, but scoped to the environment).
+Deployment environments, matched by `name` (case-insensitively): protection rules plus
+environment-scoped `secrets`/`variables`.
+
+!!! warning "The environment list is authoritative; its secrets and variables are not"
+    A live environment the config doesn't list is **deleted**, along with its secrets. Within a
+    listed environment, `secrets` and `variables` have the same shape and the same per-item rule
+    as the top-level [secrets and variables](secrets-and-variables.md): an unlisted one is never
+    touched, `absent: true` deletes one, and `secrets: []` manages nothing. But
+    `environments: []` deletes **every** environment on the repo.
+
+Listing one environment twice, or one secret/variable twice within an environment (names ignore
+case), is a load error. Through [`extends:`](../config.md#composing-with-extends) environments
+merge field by field, and their secrets/variables merge per item by name.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -15,8 +25,8 @@ sections, but scoped to the environment).
 | `wait_timer` | int | unmanaged | Minutes to wait before allowing deployment |
 | `reviewers` | list[reviewer] | unmanaged | Required reviewers; see below |
 | `prevent_self_review` | bool | unmanaged | |
-| `deployment_branch_policy.protected_branches` | bool | unmanaged | Mutually exclusive with `custom_branch_policies` |
-| `deployment_branch_policy.custom_branch_policies` | bool | unmanaged | Mutually exclusive with `protected_branches` |
+| `deployment_branch_policy.protected_branches` | bool | `false` | Mutually exclusive with `custom_branch_policies`; the whole policy is unmanaged while `deployment_branch_policy` is unset |
+| `deployment_branch_policy.custom_branch_policies` | bool | `false` | Mutually exclusive with `protected_branches` |
 | `deployment_branch_policy.patterns` | list of `{name, type}` | unmanaged | The custom branch/tag patterns allowed to deploy; requires `custom_branch_policies: true` |
 | `secrets` | list[secret] | unmanaged | Same shape as the top-level `secrets` section |
 | `variables` | list[variable] | unmanaged | Same shape as the top-level `variables` section |
@@ -25,8 +35,23 @@ Setting both `protected_branches: true` and `custom_branch_policies: true` is a 
 at load time — GitHub's API rejects that combination too, but with an opaque error, so it's
 caught earlier here.
 
+Because environments merge field by field through `extends:`, a child that switches a base's
+policy mode must also turn the base's mode off, or the merged policy has both set:
+
+```yaml
+# base sets protected_branches: true; the child switches to custom patterns
+deployment_branch_policy:
+  protected_branches: false
+  custom_branch_policies: true
+  patterns: [{name: main}]
+```
+
+Switching the other way, from custom patterns to protected branches, also needs
+`patterns: null`, because patterns are only allowed with `custom_branch_policies: true`.
+
 Each entry in `patterns` has a `name` (required, non-empty — a branch/tag name or glob like
-`v*` or `releases/*`) and a `type` (`branch` \| `tag`, default `branch`).
+`v*` or `releases/*`) and a `type` (`branch` \| `tag`, default `branch`). The same
+`(name, type)` pair listed twice is a load error.
 
 !!! note
     `custom_branch_policies: true` alone enables custom policies but registers no patterns, so
@@ -48,8 +73,11 @@ environments:
 
 Each reviewer is a `User` (by `login`) or a `Team` (by `slug`), resolved to the numeric ID
 GitHub's API requires when the plan runs — a `Team` reviewer requires an org-owned
-repository. `login`/`slug` must be a valid GitHub identifier (letters, digits, and internal
-hyphens only — no `/`), since the value is used directly in the resolution request.
+repository; on a personal repo it's a config error that stops the whole run, not a per-repo
+problem line. `login`/`slug` must be a valid GitHub identifier (letters, digits, and internal
+hyphens only — no `/`), since the value is used directly in the resolution request. That is
+stricter than the `teams:` section's slug rule, so a team slug containing `_` or `.` can't be a
+reviewer.
 
 ```yaml
 environments:

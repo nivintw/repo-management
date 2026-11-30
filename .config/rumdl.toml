@@ -35,4 +35,7 @@ style = "fenced"
 # MD041 (first line must be a level-1 heading): a pymdownx.snippets fragment isn't a
 # standalone page — it's spliced into whatever page includes it via `--8<--`, so forcing
 # an H1 here would inject a duplicate/wrong-level heading wherever it's included.
-"docs/includes/*.md" = ["MD041"]
+# MD057 (relative link target exists): for the same reason, a fragment's relative links resolve
+# against the including page (docs/index.md), not docs/includes/, so they look broken here.
+# The docs validator checks them on the rendered pages instead.
+"docs/includes/*.md" = ["MD041", "MD057"]

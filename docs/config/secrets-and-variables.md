@@ -16,8 +16,14 @@ values, which changes how each is diffed.
 | `name` | string | **required** | Match key |
 | `value` | string | unset | Literal value; exactly one of `value`/`value_from_env` |
 | `value_from_env` | string | unset | Env var to read the value from |
+| `absent` | bool | `false` | `true` deletes the item if it exists; every other field is ignored |
 
-Providing both `value` and `value_from_env`, or neither, is a validation error.
+Providing both `value` and `value_from_env`, or neither, is a validation error unless
+`absent: true` is set.
+
+Names match case-insensitively, because GitHub stores them uppercase: a config `gist_pat` is the
+live `GIST_PAT`, in plans, duplicate checks and `extends:` merging alike. Listing one name twice
+in a list (say `token` and `TOKEN`) is a load error, and so is a repeat within one environment.
 
 ```yaml
 secrets:
@@ -29,8 +35,43 @@ variables:
     value: production
 ```
 
-Both sections are authoritative: a `secrets`/`variables` entry absent from the config is
-deleted from the repo.
+Both sections are [managed per item](../config.md#secrets-variables-and-webhooks-are-managed-per-item):
+a secret or variable the config doesn't list is never touched, and one listed with
+`absent: true` is deleted if it exists.
+
+```yaml
+secrets:
+  - name: OLD_TOKEN
+    absent: true
+```
+
+`absent` entries are never re-pushed by `--force-secrets` or source timestamps, and their
+`value_from_env` doesn't need to be set. If an `absent` entry still carries `value` or
+`value_from_env`, loading the config warns that those fields are ignored. An empty list
+(`secrets: []`) manages nothing; to remove secrets, list each one with `absent: true`.
+
+## Recipes
+
+**How do I retire a secret or webhook across the fleet?**
+
+1. In the shared base, set `absent: true` on the item's existing entry, or add an entry with
+   `absent: true` if it isn't listed (a webhook by its `url` and `events`). Don't add a second entry for an
+   item already listed: the same name twice in one list is a load error. Its other fields can
+   stay; they're ignored, and loading warns about them.
+2. Check that no config extending the base lists the same name (for a webhook, the same `url`
+   with overlapping `events`).
+   A child's entry replaces the base's whole, so it would keep the item on that child's repos.
+3. Run `plan`: `-` lines appear only on repos where the item still exists.
+4. `apply`. Leaving the entry in the base stops the item coming back from that file, but a
+   child that lists it again still overrides it. Removing the entry just stops deleting.
+
+**How do I rotate a secret?**
+
+1. Update the value at its source (the repo secret behind `value_from_env`).
+2. Under GitHub Actions, the next `apply` re-pushes it automatically, because the source's
+   timestamp is newer. Rotating the source doesn't start an apply by itself: in the reference
+   deployment, dispatch the `apply-config` workflow (or wait for the next config change). To
+   be certain, run `apply --force-secrets` (see the [CLI flags](../cli.md#apply)).
 
 ## secrets
 
@@ -48,12 +89,14 @@ Two things override that skip-if-exists default for an existing secret:
 - **`--force-secrets`** (on both `plan` and `apply`) re-pushes *every* declared secret
   unconditionally — the blunt rotation lever.
 - **Source timestamps (automatic under Actions).** GitHub does expose each secret's
-  `updated_at`, even though it hides the value. When `apply` runs inside GitHub Actions, the
+  `updated_at`, even though it hides the value. When `plan` or `apply` runs inside GitHub Actions, the
   tool reads the `updated_at` of its *own* repo's Actions secrets — the ones backing the
   `value_from_env` sources — and re-pushes a target secret only when its source changed more
   recently than the target's own `updated_at`. So rotating a secret at the source propagates
   to the fleet on the next apply, while an unchanged secret (or one a target already holds a
-  newer copy of) is skipped — no `--force-secrets`, no fleet-wide churn.
+  newer copy of) is skipped — no `--force-secrets`, no fleet-wide churn. A local `plan` (no
+  `GITHUB_REPOSITORY`) skips this read, so it can show fewer secret updates than the same plan
+  run in CI.
 
   For a secret to be timestamp-propagated, two conditions must hold — and both **degrade
   quietly to skip-if-exists** (never a wrong overwrite):
@@ -66,8 +109,10 @@ Two things override that skip-if-exists default for an existing secret:
     by the repo aren't returned by the read.
 
     An inline `value:` secret and a local run (no `GITHUB_REPOSITORY`) likewise keep the plain
-    default, and environment-scoped secrets ([environments](environments.md)) always do — the
-    source-timestamp comparison is scoped to repo-level secrets.
+    default.
+
+Both overrides apply the same way to environment-scoped secrets
+([environments](environments.md)).
 
 !!! warning "Uncertainty leaves the old value in place"
     Every path the comparison can't resolve — a source it can't read (a permission error logs

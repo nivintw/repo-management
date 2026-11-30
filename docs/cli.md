@@ -38,7 +38,7 @@ Read-only. Computes the diff between the config and each repo's current state on
 | `--config` / `-c` | Path to the YAML config file. Required. |
 | `--repo` / `-r` | Limit the run to a single `owner/name` repo from the config. Errors if the repo isn't in the config. |
 | `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. |
-| `--force-secrets` | Re-push existing secret values, as if rotating them. By default, secrets already present on the repo are left untouched. |
+| `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
 
 ### Output
 
@@ -48,7 +48,7 @@ For each repo, either it's already in sync:
 ✓ {repo}: in sync
 ```
 
-or it lists the pending changes, one indented line per change:
+or it lists the pending changes, one indented line per change (`, {p} problem(s)` is appended to the header when there are `!` lines, described below):
 
 ```text
 {repo} — {n} change(s):
@@ -57,7 +57,7 @@ or it lists the pending changes, one indented line per change:
   - [domain] target (was value)
 ```
 
-`+` marks a create, `~` an update, `-` a delete. The run ends with a summary line:
+`+` marks a create, `~` an update, `-` a delete. Secrets, variables and webhooks are [managed per item](config.md#secrets-variables-and-webhooks-are-managed-per-item), so a `-` line for one appears only for an entry marked `absent: true` that exists on the repo. The run ends with a summary line:
 
 ```text
 {total} change(s) across {n} repo(s).
@@ -74,7 +74,9 @@ and makes `plan` exit non-zero — without hiding the rest of the diff:
 ```
 
 The same line reports declared config that can never take effect on that repository, such as a
-ruleset [setting fork sync on a non-fork](rulesets.md#update).
+ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) — see the ! line(s) above.`
+
+Before the diff, `plan` and `apply` print a `note:` line naming any declared `collaborators`, `teams` or `deploy_keys` section that is add-only, because those report `✓ in sync` over unlisted access. Set the matching `*_mode` to `authoritative` to manage it.
 
 !!! note
     Secret values are always redacted in output as `***`, regardless of `--force-secrets` — the redaction is unconditional on the change itself, not a function of the flag. `--force-secrets` only controls whether an already-present secret is re-planned for rotation in the first place; it never controls whether a secret's value is printed. Variable values, by contrast, are shown in plaintext, so don't put anything sensitive in a `variables:` entry — use a secret instead.
@@ -92,7 +94,7 @@ Applies the same diff [`plan`](#plan) would show. Prints the plan first, then wr
 | `--config` / `-c` | Path to the YAML config file. Required. |
 | `--repo` / `-r` | Limit the run to a single `owner/name` repo from the config. Errors if the repo isn't in the config. |
 | `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. |
-| `--force-secrets` | Re-push existing secret values, as if rotating them. By default, secrets already present on the repo are left untouched. |
+| `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
 | `--yes` / `-y` | Skip the confirmation prompt. |
 
 If every repo is already in sync, it prints `nothing to do` and exits without prompting. Otherwise, unless `--yes` is given, it asks:
@@ -103,6 +105,13 @@ Apply {total} change(s)?
 
 !!! warning
     Declining the prompt exits with `error: aborted` and applies nothing.
+
+Before prompting or writing anything, `apply` checks two things:
+
+- **Problems.** If the plan contains any `!` line, `apply` exits 1 with `error: {p} problem(s) — fix them and re-run; nothing was applied.`
+- **Secret values.** Every secret value that will be written is resolved up front. A missing or empty `value_from_env` variable aborts with an error before any write, so a run never half-applies for that reason.
+
+If a write fails partway through (GitHub rejects it, or a secret value vanished since the check), the run stops at that repo with `error: applying {repo}: {detail}`; repos already applied stay applied.
 
 On success:
 
@@ -135,7 +144,7 @@ Lists the managed-repo fleet: the union of the `repos:` lists across every appli
 ## projects
 
 ```console
-repo-management projects {validate|plan|apply|status|reconcile|insights} -c CONFIG
+repo-management projects {validate|plan|apply|status|reconcile|insights} [-c CONFIG]
 ```
 
 Manages a GitHub Projects v2 board — its field schema (`plan`/`apply`), a weekly status update (`status`), each item's `Status` (`reconcile`), and a committed insights chart (`insights`). A board is a single owner-level entity, not a repo, so these commands take their own config file and a token with Projects access — a classic PAT with the `project` scope for a user-owned board (fine-grained tokens only cover org-owned boards). See **[Projects board](projects.md)** for the full reference and auth details.
@@ -144,11 +153,64 @@ Manages a GitHub Projects v2 board — its field schema (`plan`/`apply`), a week
 
 ### Authentication
 
-Commands that talk to GitHub ([`plan`](#plan), [`apply`](#apply)) need a token, from `--token` or the `$GITHUB_TOKEN` environment variable. The token needs scopes covering whatever the config manages on the target repos. [`validate`](#validate) and [`list-repos`](#list-repos) never contact GitHub and don't need a token.
+Commands that talk to GitHub ([`plan`](#plan), [`apply`](#apply), and every [`projects`](#projects) subcommand except `validate`) need a token, from `--token` or the `$GITHUB_TOKEN` environment variable. The token needs scopes covering whatever the config manages on the target repos. [`validate`](#validate), [`projects validate`](projects.md) and [`list-repos`](#list-repos) never contact GitHub and don't need a token.
+
+#### Permissions by section
+
+A token only needs the permissions for the sections your config declares. With a classic PAT,
+`repo` covers every repository section. With a fine-grained PAT or GitHub App, grant the
+permissions below: **read** is enough for `plan`, `apply` needs **write**. The exception is
+Administration, which `plan` needs at **write** too: GitHub returns the `allow_*` merge settings
+and ruleset bypass actors only to write-level tokens, so a read-only `plan` reports false drift
+on `settings` and `rulesets`. Every section also needs **Metadata: read**, which fine-grained
+tokens always include.
+
+| Section | Fine-grained permission | Classic scope |
+| --- | --- | --- |
+| `settings` | Administration (write); topics too | `repo` |
+| `actions` | Administration | `repo` |
+| `security` | Administration | `repo` |
+| `labels` | Issues *or* Pull requests | `repo` |
+| `collaborators` | Administration to change; listing needs only Metadata | `repo` |
+| `teams` | Administration, plus organization **Members: read** | `repo` + `read:org` |
+| `codeowners` | Contents | `repo` |
+| `webhooks` | Webhooks | `repo` (or the narrower `admin:repo_hook`) |
+| `deploy_keys` | Administration | `repo` |
+| `autolinks` | Administration | `repo` |
+| `secrets` | Secrets | `repo` |
+| `variables` | Variables | `repo` |
+| `environments` | Actions (read), Administration (write) and Environments; organization **Members: read** for `Team` reviewers | `repo` (+ `read:org` for team reviewers) |
+| `rulesets` | Administration; organization **Members: read** to resolve `Team` bypass actors | `repo` (+ `read:org` for `Team` bypass actors) |
+| `pages` | Pages, plus Administration to change. Without Pages, the read returns 403 and Pages is skipped for that repo with a warning; every other section still reconciles | `repo` |
+
+Two more reads happen outside a section:
+
+- **Source-secret timestamps.** Under GitHub Actions, `plan` and `apply` read the Actions
+  secrets of the repo they run in (`$GITHUB_REPOSITORY`), which needs **Secrets: read** there.
+  If the read fails, they warn and leave existing secrets alone.
+- **Custom-role bypass actors.** Resolving a `RepositoryRole` bypass actor by `actor_slug` lists
+  the organization's custom repository roles. GitHub's fine-grained permission tables don't
+  cover that endpoint; its own docs require an organization admin, or an admin of one of the
+  organization's repositories, and `admin:org` or `repo` on a classic token.
+
+The `projects` commands use a separate token; see [Projects board](projects.md) for its scopes.
+Sources: GitHub's
+[fine-grained token permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
+and [GitHub App permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)
+tables.
 
 ### Errors
 
-All errors print to stderr as `error: {message}` and exit with status 1. Errors returned by the GitHub API surface as:
+Errors print to stderr as `error: {message}` and exit with status 1 (a command-line usage
+error, such as an unknown flag, exits 2). A few carry more context: a repository the token
+can't read prints `error: cannot access repository '{repo}': …`, and a write that fails during
+`apply` prints `error: applying {repo}: {detail}`.
+
+`plan` and `apply` build every repository's plan before printing any of them, so one error
+while reading a repository (or resolving a reviewer or bypass actor) stops the whole run with
+no per-repo output.
+
+Errors returned by the GitHub API surface as:
 
 ```text
 error: GitHub API error: {detail}

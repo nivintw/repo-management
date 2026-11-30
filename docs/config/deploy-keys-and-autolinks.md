@@ -60,7 +60,7 @@ deploy_keys_mode: authoritative   # default: add-only
     permanently unable to reach its declared state, with no error to tell you.
 
 **Note that `autolinks`, on the same page, is not add-only** — it stays authoritative, like
-labels and webhooks. Only the three access-granting sections changed.
+labels. Only the three access-granting sections are add-only.
 
 ## autolinks
 

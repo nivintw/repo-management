@@ -11,8 +11,15 @@ the diff, and reconciles it through the GitHub API.
 
 It is **declarative and idempotent**: re-running when nothing has changed does nothing. A
 section you don't mention is left unmanaged; a section you *do* declare is the complete
-desired set, so anything on the repo not listed in it is removed — except the access-granting
-sections (`collaborators`, `teams`, `deploy_keys`), which are **add-only** by default.
+desired set, so anything on the repo not listed in it is removed. There are three exceptions,
+detailed in [Section authority](config.md#section-authority):
+
+- the access-granting sections (`collaborators`, `teams`, `deploy_keys`) are **add-only** by
+  default;
+- `secrets`, `variables` and `webhooks` are managed **per item**: unlisted items are never
+  touched, and `absent: true` deletes one;
+- `environments` is a hybrid: the list itself is authoritative, but each environment's secrets
+  and variables are per item.
 
 ## Install
 
@@ -54,13 +61,20 @@ flag.
     make them the complete set. See
     [Section authority](config.md#access-granting-sections-are-add-only-by-default).
 
+    `secrets`, `variables` and `webhooks` (and an environment's own secrets and variables) are
+    managed [per item](config.md#secrets-variables-and-webhooks-are-managed-per-item): listing
+    one never removes another, and `absent: true` deletes the one it names. Upgrading from 2.x,
+    where these sections deleted unlisted items? See
+    [Upgrading from 2.x](config.md#an-empty-list-manages-nothing).
+
 ## Reference
 
 <div class="grid cards" markdown>
 
 -   **[CLI](cli.md)**
 
-    `validate`, `plan`, `apply`, `list-repos` — flags, output formats, and errors.
+    `validate`, `plan`, `apply`, `list-repos`, and the `projects` group — flags, output
+    formats, and errors.
 
 -   **[Config files](config.md)**
 
@@ -70,12 +84,18 @@ flag.
 
     Branch, tag, and push rulesets: rule types, conditions, and bypass actors.
 
+-   **[Projects board](projects.md)**
+
+    Declaratively manage a GitHub Projects v2 roadmap board: fields, status updates, and
+    automations.
+
 </div>
 
 ## What it manages
 
 Each section below is independent — declare only the ones you want managed — and most
-declared sections are authoritative (see the warning above). Full field-by-field detail for
+declared sections are authoritative (see the warning above); `secrets`, `variables` and
+`webhooks` are the per-item exceptions. Full field-by-field detail for
 every section lives in the [config reference](config.md).
 
 <div class="grid cards" markdown>
@@ -111,7 +131,19 @@ every section lives in the [config reference](config.md).
 
 -   **`webhooks`**
 
-    Create/update/delete webhooks, matched by URL.
+    Create/update webhooks, identified by URL plus events (GitHub allows several hooks per
+    URL); managed per item, `absent: true` deletes one.
+
+-   **`teams`**
+
+    Grant organization teams a permission on the repo, matched by slug; leave unlisted ones
+    alone (add-only by default). Org repos only.
+
+-   **`codeowners`**
+
+    The `.github/CODEOWNERS` file, rendered from the listed patterns and owners. In a
+    standalone config `codeowners: []` deletes it; under `extends:` an empty list inherits the
+    base's entries (see [composing](config.md#composing-with-extends)).
 
 -   **`deploy_keys`**
 
@@ -128,11 +160,11 @@ every section lives in the [config reference](config.md).
 
 -   **`secrets`**
 
-    Actions secrets (write-only); delete those not listed.
+    Actions secrets (write-only); managed per item, `absent: true` deletes one.
 
 -   **`variables`**
 
-    Actions repository variables; delete those not listed.
+    Actions repository variables; managed per item, `absent: true` deletes one.
 
 -   **`environments`**
 
@@ -145,10 +177,29 @@ every section lives in the [config reference](config.md).
 
 Beyond the CLI, the [nivintw/repo-management repository](https://github.com/nivintw/repo-management) —
 the tool's home — is itself a working deployment: a control plane that manages its
-author's repositories with scheduled GitHub Actions, reconciling them to `config/*.yml` on
-every push and running a central [Renovate](https://docs.renovatebot.com) instance scoped
-to exactly that fleet via `repo-management list-repos --format names`. It doubles as a
-reference for running the tool this way.
+author's repositories with GitHub Actions, applying `config/*.yml` whenever a config change
+lands on `main` (or on a manual run). A pull request that touches `config/` gets a read-only
+`plan` in its job summary first (skipped on fork PRs, which get no secrets). Dependency updates run per repo: each managed repo calls the reusable
+`reusable-renovate.yml` workflow, which runs [Renovate](https://docs.renovatebot.com) in that
+repo, scoped to itself. A transitional central Renovate runner (scoped to the fleet via
+`repo-management list-repos --format names`) still covers repos that haven't adopted the
+per-repo model. It doubles as a reference for running the tool this way.
+
+### Reusable workflows
+
+Three workflows in `.github/workflows/` are `workflow_call`, so a fleet repo can call them
+instead of copying their logic:
+
+| Workflow | Purpose | Inputs and secrets |
+| --- | --- | --- |
+| `ci.yml` | The shared lint, format and test gate | `skip-quality-gate` (boolean, default `false`) |
+| `docs.yml` | Build and deploy an Astro + Starlight docs site to GitHub Pages | `docs-dir` (default `.`); the caller must grant `contents: read`, `pages: write`, `id-token: write` |
+| `reusable-renovate.yml` | Run Renovate in the calling repo, scoped to itself | `client-id` (required), `dry-run`, `log-level`; secret `RENOVATE_APP_PRIVATE_KEY` (required) |
+
+Pin the `uses:` reference by SHA. For configs to copy, see the repository's
+[`examples/`](https://github.com/nivintw/repo-management/tree/main/examples): `base.yaml`
+(a shared base), `repos.yaml` (a config that extends it) and `projects.yaml` (a Projects v2
+board).
 
 ## Development
 
@@ -156,6 +207,6 @@ Clone [the repository](https://github.com/nivintw/repo-management), then:
 
 ```bash
 uv sync                      # create the venv + install everything
-uv run pytest                # tests + coverage (gate: 90%; currently 100%)
+uv run pytest                # tests + coverage (coverage gate: 90%)
 uvx prek@0.5.12 run --all-files     # the full quality gate (ruff, format, REUSE, typos, …)
 ```
