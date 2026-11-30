@@ -407,9 +407,9 @@ Team → repository permission grants, matched by team `slug`. Each entry grants
 permission on the repo.
 
 Org-only: teams exist only in an organization. `validate` can't tell which repos are personal,
-so a `teams:` section on a personal-account repo is caught at `plan` time, and it **aborts the
-whole run** with one `error:` line rather than reporting a `!` line for that repo. Keep `teams:`
-out of shared bases that configs listing personal repos inherit.
+so a `teams:` section on a personal-account repo is caught at `plan` time as a `! [teams]` line
+for that repo: `plan` exits non-zero and `apply` skips that repo, while every other repo still
+applies. Keep `teams:` out of shared bases that configs listing personal repos inherit.
 
 Add-only by default: a team grant present on the repo but absent from config is left alone.
 Set `teams_mode: authoritative` to revoke it — under which `teams: []` revokes every managed
@@ -482,8 +482,8 @@ overlap, so a hook is identified by its `url` plus its `events`:
   `events`**, and leaves the others. It must list `events`; use `["*"]` to delete every hook
   on the URL.
 - **Ambiguity is a problem, not a guess.** An entry whose events overlap two live hooks, or a
-  live hook that two entries both overlap, plans a `!` line and blocks `plan` and `apply`
-  until the hooks' events are split so each entry matches one hook.
+  live hook that two entries both overlap, plans a `!` line: `plan` exits non-zero and `apply`
+  skips that repo until the hooks' events are split so each entry matches one hook.
 
 The URL match is on the exact string, with no normalisation: a trailing slash or a different
 host case is a different URL. Copy it from the live hook, especially for an `absent: true`

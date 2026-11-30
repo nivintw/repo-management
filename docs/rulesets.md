@@ -215,7 +215,8 @@ it accepts the value and discards it. GitHub's documentation doesn't mention thi
 handles it for you:
 
 - Setting it on a non-fork, to either value, is reported as an error, because it does nothing
-  there. `plan` exits non-zero and `apply` skips that repo. Remove it, or move that repo to a config that doesn't set it.
+  there. `plan` exits non-zero and `apply` skips that repo. Remove it, or move that repo to a
+  config that doesn't set it.
 - A bare `- type: update` doesn't set it, so it's allowed on any repository. On a fork it means
   `false`, which is also how GitHub reads an omitted value, so the fork can't sync and an apply
   changes a live `true` back to `false`. To let a fork sync, set `true`.
