@@ -74,7 +74,7 @@ and makes `plan` exit non-zero — without hiding the rest of the diff:
 ```
 
 The same line reports declared config that can never take effect on that repository, such as a
-ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) — see the ! line(s) above.`
+ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) across {n} repo(s) ({names}) — see the ! line(s) above.`
 
 ### Every repo is independent
 
@@ -130,12 +130,17 @@ Apply {total} change(s)?
 !!! warning
     Declining the prompt exits with `error: aborted` and applies nothing.
 
-Before prompting or writing anything, `apply` checks two things:
+Before prompting or writing anything, `apply` checks each repo for two things, and holds back
+only the repo that fails — every other repo still applies:
 
-- **Problems.** If the plan contains any `!` line, `apply` exits 1 with `error: {p} problem(s) — fix them and re-run; nothing was applied.`
-- **Secret values.** Every secret value that will be written is resolved up front. A missing or empty `value_from_env` variable aborts with an error before any write, so a run never half-applies for that reason.
+- **Problems.** A repo whose plan contains any `!` line is skipped.
+- **Secret values.** Every secret value that repo will write is resolved up front. A missing or
+  empty `value_from_env` variable skips that repo before any of its writes, so it never
+  half-applies for that reason.
 
-If a write fails partway through (GitHub rejects it, or a secret value vanished since the check), the run stops at that repo with `error: applying {repo}: {detail}`; repos already applied stay applied.
+Skipped repos are named on stderr before the prompt, and the prompt's count covers only the
+repos that will actually be written. What happens when a write itself fails is covered
+[below](#a-failure-costs-one-repo-not-the-fleet).
 
 On success:
 
@@ -263,12 +268,15 @@ tables.
 
 Errors print to stderr as `error: {message}` and exit with status 1 (a command-line usage
 error, such as an unknown flag, exits 2). A few carry more context: a repository the token
-can't read prints `error: cannot access repository '{repo}': …`, and a write that fails during
-`apply` prints `error: applying {repo}: {detail}`.
+can't read is reported against that repo as a `! [repo]` line, and `apply`'s roll-up names
+every repo it skipped or that had a write fail (see
+[`apply`](#a-failure-costs-one-repo-not-the-fleet)).
 
-`plan` and `apply` build every repository's plan before printing any of them, so one error
-while reading a repository (or resolving a reviewer or bypass actor) stops the whole run with
-no per-repo output.
+An error while reading one repository (or resolving a reviewer or bypass actor) costs that
+repository's diff, or that one domain of it, and nothing else — see
+[Every repo is independent](#every-repo-is-independent). Two conditions still stop the whole
+run with a single `error:` line, because they would fail identically for every repository: a
+token GitHub rejects as invalid, and an exhausted rate limit.
 
 Errors returned by the GitHub API surface as:
 
