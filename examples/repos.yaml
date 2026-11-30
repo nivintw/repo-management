@@ -7,13 +7,15 @@
 # applied to each of them. `extends:` pulls in one or more base files (relative paths,
 # resolved recursively) and merges this file on top: scalars here win, and list sections
 # merge by each item's natural key (a same-key item here replaces the base's, new items are
-# appended). Most declared sections are authoritative — items not listed are removed from the
-# repo — while an unset section is left entirely unmanaged. The access-granting sections
-# (collaborators, teams, deploy_keys) are the exception: they default to add-only, so an
-# unlisted grant is never revoked, even one this tool added (removing an entry doesn't remove
-# the access). `authoritative` in their `*_mode` keys removes unlisted ones. `secrets`,
-# `variables` (repo-level and per-environment) and `webhooks` are managed per item: unlisted
-# items are never touched, and `absent: true` deletes one.
+# appended). An unset section is left entirely unmanaged. A declared section manages what it
+# lists; what happens to an item on the repo that it doesn't list depends on the section:
+#   - labels, autolinks, rulesets, collaborators, teams, deploy_keys: left alone by default
+#     (add-only), even one this tool added, so removing an entry doesn't remove the item or
+#     revoke the access. `authoritative` in their `*_mode` keys removes unlisted ones.
+#   - secrets, variables (repo-level and per-environment), webhooks: managed per item, so
+#     unlisted ones are never touched.
+#   - environments, codeowners: the section is the complete set; unlisted ones are removed.
+# `absent: true` deletes a listed label, autolink, ruleset, secret, variable or webhook.
 #
 #   repo-management validate -c examples/repos.yaml
 #   repo-management plan     -c examples/repos.yaml
