@@ -160,3 +160,21 @@ def test_autolink_needs_url_template_unless_absent() -> None:
     """A present autolink without a url_template is a config error."""
     with pytest.raises(ValidationError, match="set 'url_template', or 'absent: true'"):
         Autolink(key_prefix="X-")
+
+
+def test_authoritative_mode_deletes_an_absent_autolink_once(repo: MagicMock) -> None:
+    """An absent autolink counts as listed, so authoritative mode doesn't delete it twice."""
+    repo.get_autolinks.return_value = [
+        make_autolink("OLD-", "https://example.com/OLD-<num>", autolink_id=9)
+    ]
+
+    changes = AutolinksManager().plan(
+        repo,
+        SharedConfig(
+            autolinks=[Autolink(key_prefix="OLD-", absent=True)], autolinks_mode="authoritative"
+        ),
+    )
+
+    assert [(change.action, change.target) for change in changes] == [
+        (Action.DELETE, "autolink:OLD-")
+    ]

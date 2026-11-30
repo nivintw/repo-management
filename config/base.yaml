@@ -7,13 +7,13 @@
 # a section — e.g. set `labels: null` — to leave that section unmanaged on its repos.
 #
 # EDIT ME. These are safe defaults — tighten/loosen to taste. Reminder on semantics:
-#   - A section you DECLARE is authoritative: anything on the repo not listed here is
-#     removed. A section you OMIT is left entirely unmanaged.
-#   - EXCEPT collaborators / teams / deploy_keys / labels / autolinks / rulesets, which are
-#     add-only by default: they manage only what they list and never remove anything else.
+#   - A section you OMIT is left entirely unmanaged. A section you DECLARE manages what it
+#     lists; environments and codeowners are the complete set, so anything unlisted is removed.
+#   - collaborators / teams / deploy_keys / labels / autolinks / rulesets are add-only by
+#     default: they manage only what they list and never remove anything else.
 #     Set `<section>_mode: authoritative` to opt one into removing what it doesn't list.
-#   - AND secrets / variables / webhooks, which are managed per item: only listed items are
-#     managed, unlisted ones are never touched.
+#   - secrets / variables / webhooks are managed per item: only listed items are managed,
+#     unlisted ones are never touched.
 #   - In every one of those except collaborators / teams / deploy_keys, `absent: true` deletes
 #     a listed item.
 #   - `~DEFAULT_BRANCH` resolves per-repo (main here, master on cxxserv/cxxtests).

@@ -9,15 +9,15 @@ that are merged underneath it: scalars from the override win, and list sections 
 each item's natural key (so a same-key item in the override replaces the base's item and
 new items are appended).
 
-Most declared sections are *authoritative*: the section is the complete desired set, so items
-present on the repo but absent from it are removed. Two groups are exceptions.
-``collaborators``, ``teams``, ``deploy_keys``, ``labels``, ``autolinks`` and ``rulesets`` default
-to *add-only* via their ``*_mode`` keys and never remove what they don't list unless that key
-is ``authoritative`` (see ``SectionMode``). ``secrets``, ``variables`` (repo-level and
-per-environment) and ``webhooks`` are managed *per item*. A listed item marked
-``absent: true`` is deleted in every one of these sections except ``collaborators``, ``teams``
-and ``deploy_keys``. A section left unset is *unmanaged* — the reconciler leaves that whole
-domain untouched.
+A declared section manages what it lists; list sections differ in what they do with an item the
+config doesn't list. ``environments`` and ``codeowners`` are the complete desired set, so
+unlisted items are removed. ``collaborators``, ``teams``, ``deploy_keys``, ``labels``,
+``autolinks`` and ``rulesets`` default to *add-only* via their ``*_mode`` keys and never remove
+what they don't list unless that key is ``authoritative`` (see ``SectionMode``). ``secrets``,
+``variables`` (repo-level and per-environment) and ``webhooks`` are managed *per item*. A listed
+item marked ``absent: true`` is deleted in every one of these sections except ``collaborators``,
+``teams`` and ``deploy_keys``. A section left unset is *unmanaged* — the reconciler leaves that
+whole domain untouched.
 """
 
 from __future__ import annotations
@@ -45,10 +45,11 @@ Permission = Literal["pull", "triage", "push", "maintain", "admin"]
 # is left completely alone. ``authoritative`` additionally removes anything unlisted, making the
 # section the complete desired set.
 #
-# The distinction is about *who*, not *what*: a listed entity is reconciled to exactly its
-# declared state under both modes, including reducing a permission that drifted upward
-# out-of-band. Add-only is the default because granting access in the GitHub UI, or a tool
-# adding its own labels or rulesets, is legitimate and shouldn't be undone at the next apply.
+# The mode governs what a section doesn't list, never what it does: a listed entity is
+# reconciled to exactly its declared state under both modes, including reducing a permission
+# that drifted upward out-of-band. Add-only is the default because granting access in the GitHub
+# UI, or a tool adding its own labels or rulesets, is legitimate and shouldn't be undone at the
+# next apply.
 # In ``labels``, ``autolinks`` and ``rulesets``, ``absent: true`` deletes one listed item in
 # either mode.
 SectionMode = Literal["add-only", "authoritative"]

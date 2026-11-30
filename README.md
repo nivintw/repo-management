@@ -14,8 +14,8 @@ A section you don't mention is left unmanaged; a section you *do* declare manage
 lists. `labels`, `autolinks`, `rulesets`, `collaborators`, `teams` and `deploy_keys` are
 **add-only** by default — unlisted items are left alone, even ones this tool added — unless
 their `*_mode` is `authoritative`. `secrets`, `variables` and `webhooks` are managed **per
-item**: unlisted items are never touched. Outside the three access-granting sections,
-`absent: true` deletes a listed item. `environments` and `codeowners` are the complete desired
+item**: unlisted items are never touched. `absent: true` deletes a listed label, autolink,
+ruleset, secret, variable or webhook. `environments` and `codeowners` are the complete desired
 set. Upgrading from 2.x or 3.x, where some of these sections deleted unlisted items? See
 [Upgrading][docs-upgrade].
 
