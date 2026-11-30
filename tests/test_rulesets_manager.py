@@ -12,7 +12,7 @@ import pytest
 from github import GithubException
 
 from repo_management.changes import Action, Change
-from repo_management.config import SharedConfig
+from repo_management.config import ConfigError, SharedConfig
 from repo_management.managers.rulesets import RulesetsManager, _BypassActorResolver, _satisfied
 from repo_management.ruleset import Ruleset
 
@@ -381,14 +381,14 @@ def test_resolver_unknown_role_raises_with_available_names() -> None:
     repo = make_resolver_repo(
         {"/orgs/o/custom-repository-roles": {"custom_roles": [{"id": 7, "name": "Security"}]}}
     )
-    with pytest.raises(ValueError, match=r"no custom repository role named 'writer'.*Security"):
+    with pytest.raises(ConfigError, match=r"no custom repository role named 'writer'.*Security"):
         _BypassActorResolver(repo)("RepositoryRole", "writer")
 
 
 def test_resolver_missing_app_raises_clear_error() -> None:
-    """A 404 (unknown slug) becomes a clear ValueError, never a swallowed/dropped bypass."""
+    """A 404 (unknown slug) becomes a clear ConfigError, never a swallowed/dropped bypass."""
     repo = make_resolver_repo({})  # every path 404s
-    with pytest.raises(ValueError, match="no GitHub App found for slug 'ghost'"):
+    with pytest.raises(ConfigError, match="no GitHub App found for slug 'ghost'"):
         _BypassActorResolver(repo)("Integration", "ghost")
 
 
@@ -434,7 +434,7 @@ def test_resolver_ambiguous_role_raises() -> None:
             }
         }
     )
-    with pytest.raises(ValueError, match=r"slug 'security' is ambiguous"):
+    with pytest.raises(ConfigError, match=r"slug 'security' is ambiguous"):
         _BypassActorResolver(repo)("RepositoryRole", "security")
 
 
