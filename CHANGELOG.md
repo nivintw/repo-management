@@ -7,6 +7,22 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [3.0.0](https://github.com/nivintw/repo-management/compare/v2.2.1...v3.0.0) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* unlisted secrets, variables and webhooks are no longer deleted, and an empty list no longer deletes them all. Mark the ones to remove with `absent: true`.
+
+### Features
+
+* Manage secrets, variables and webhooks per item ([bd3baeb](https://github.com/nivintw/repo-management/commit/bd3baebb5fa0076b5d5eae83616516080bc6f828))
+
+
+### Bug Fixes
+
+* Report unresolvable ruleset bypass slugs as config errors ([afcda51](https://github.com/nivintw/repo-management/commit/afcda5121b35f2335e622ce44e58f425f389af65))
+
 ## [2.2.1](https://github.com/nivintw/repo-management/compare/v2.2.0...v2.2.1) (2026-11-19)
 
 
