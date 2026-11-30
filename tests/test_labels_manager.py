@@ -172,5 +172,7 @@ def test_label_differing_only_by_case_is_renamed(repo: MagicMock) -> None:
     changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="bug", color="d73a49")]))
 
     assert [(change.action, change.target) for change in changes] == [(Action.UPDATE, "label:bug")]
+    assert changes[0].before == {"name": "Bug", "color": "d73a49", "description": None}
+    assert changes[0].after == {"name": "bug", "color": "d73a49", "description": None}
     changes[0].apply()
     existing.edit.assert_called_once_with("bug", "d73a49", description=GithubObject.NotSet)
