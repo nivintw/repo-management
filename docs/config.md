@@ -66,32 +66,89 @@ rulesets:
 
 ## Section authority
 
-!!! warning "Most declared sections are the complete desired set"
-    Anything present on the repo but absent from the section is removed on apply: labels not
-    listed are deleted; repo rulesets not listed are deleted. There's no partial-update mode —
-    declaring three labels when the repo has five means the other two go away. Three groups are
-    exceptions, covered next: per-item sections, `environments` (a hybrid), and the add-only
-    access sections.
+A section you **omit** is left unmanaged: apply never touches that domain. A section you
+**declare** manages every item it lists, but list sections differ in what they do with an item
+on the repo that the config *doesn't* list, and in whether a listed item can be marked for
+deletion:
 
-    An **omitted** section is the opposite: leave it out entirely and that whole domain is
-    left unmanaged, untouched by apply. Whether you declare a section at all matters just as
-    much as what you put in it.
+| Section | An unlisted live item is | Mode key | `absent: true` |
+| --- | --- | --- | --- |
+| `labels`, `autolinks`, `rulesets` | Left alone, by default | `labels_mode`, `autolinks_mode`, `rulesets_mode` | Deletes the item |
+| `collaborators`, `teams`, `deploy_keys` | Left alone, by default | `collaborators_mode`, `teams_mode`, `deploy_keys_mode` | Not supported |
+| `secrets`, `variables`, `webhooks`, and an environment's `secrets`/`variables` | Always left alone | none | Deletes the item |
+| `environments` | Deleted, with its secrets and variables | none | Not supported |
+| `codeowners` | Removed: the file holds exactly the listed entries | none | Not supported |
 
-### Secrets, variables and webhooks are managed per item
+`settings`, `actions`, `security` and `pages` are mappings, not lists of items; each section's
+reference says which of its fields are managed when left unset.
+
+!!! warning "Whether you declare a section matters as much as what you put in it"
+    An omitted section is never touched, whatever its mode. A declared `environments` or
+    `codeowners` section is the complete desired set, and so is any section whose mode is
+    `authoritative`: declaring three labels under `labels_mode: authoritative` when the repo
+    has five deletes the other two. Run `plan` and read its `-` lines before you `apply`.
+
+### Add-only sections and their modes
+
+Six list sections take a companion `*_mode` key, set to `add-only` (the default) or
+`authoritative`:
+
+| Key | `add-only` (default) | `authoritative` |
+| --- | --- | --- |
+| `labels_mode` | Unlisted labels are left alone | Unlisted labels are deleted |
+| `autolinks_mode` | Unlisted autolinks are left alone | Unlisted autolinks are deleted |
+| `rulesets_mode` | Unlisted repo-level rulesets are left alone | Unlisted repo-level rulesets are deleted |
+| `collaborators_mode` | Unlisted direct collaborators are left alone | Unlisted direct collaborators are removed |
+| `teams_mode` | Unlisted team grants are left alone | Unlisted team grants are revoked |
+| `deploy_keys_mode` | Unlisted keys are left alone | Unlisted keys are deleted |
+
+```yaml
+labels:
+  - {name: bug, color: d73a4a}
+collaborators:
+  - {username: octocat, permission: push}
+
+# Opt two sections into deleting what they don't list; the others keep the add-only default.
+labels_mode: authoritative
+collaborators_mode: authoritative
+```
+
+**The mode governs what a section doesn't list, never what it does.** A listed item is
+reconciled to exactly its declared state under both modes: a label's drifted color is reset,
+a rule added by hand to a listed ruleset is removed, and someone listed as `pull` whose
+**direct** grant was bumped to `admin` is returned to `pull`. What add-only changes is that the
+section stops asserting anything about items it doesn't name, so a label another tool created,
+or access granted through the GitHub UI, is no longer undone at the next apply. The plan says
+nothing about unlisted items under add-only. In `labels`, `autolinks` and `rulesets`, a listed
+item marked [`absent: true`](#deleting-one-item-with-absent-true) is deleted under either mode.
+
+!!! note "Why the default is add-only"
+    Under `authoritative`, adding a collaborator required a PR — anyone added out-of-band was
+    silently revoked on the next reconcile — and a label or ruleset another tool created was
+    deleted at the next apply. That made this tool the only legitimate path to granting access.
+    The default now assumes the opposite: manage what you name, and leave everything else to
+    the humans and processes that created it.
+
+    If you *want* config to be the sole source of truth for a section — a strong posture, and a
+    reasonable one, especially for access — set its `*_mode` to `authoritative` explicitly.
+
+### Deleting one item with `absent: true`
 
 **`secrets`**, **`variables`** and **`webhooks`** (and an environment's `secrets`/`variables`)
-have no section-level authority at all: only the items you list are managed. An item the
-config doesn't list is never touched, so a secret, variable or webhook created by another tool
-or by hand survives every apply. The plan says nothing about unlisted items.
+are managed **per item**, with no mode key at all: only the items you list are managed. An item
+the config doesn't list is never touched, so a secret, variable or webhook created by another
+tool or by hand survives every apply. **`labels`**, **`autolinks`** and **`rulesets`** behave
+the same way under their `add-only` default.
 
-To remove one, list it with **`absent: true`**. That always means *make sure this does not
-exist*: the item is deleted if it's there and nothing happens if it isn't. Every other field
-on the entry is ignored (a webhook keeps its `events`, which say which of the hooks on its URL
-to delete), so you can flip an existing entry to `absent: true` without deleting
-its other lines, and its `value_from_env` no longer needs to be set. Loading such a config
-prints a warning naming each ignored field, so it's never ambiguous what the entry will do.
-Through `extends:`, a child's `absent: true` replaces the inherited entry whole, so the base's
-values for that key are ignored too.
+To remove one item from any of these six sections, list it with **`absent: true`**. That always
+means *make sure this does not exist*: the item is deleted if it's there and nothing happens if
+it isn't. Every other field on the entry is ignored (a webhook keeps its `events`, which say
+which of the hooks on its URL to delete), so you can flip an existing entry to `absent: true`
+without deleting its other lines: its `value_from_env` no longer needs to be set, and an
+autolink no longer needs its `url_template`. Loading such a config prints a warning naming each
+ignored field, so it's never ambiguous what the entry will do. Through `extends:`, a child's
+`absent: true` replaces the inherited entry whole, so the base's values for that key are
+ignored too.
 
 ```yaml
 secrets:
@@ -104,20 +161,28 @@ webhooks:
   - url: https://old.example/hook
     events: ["*"]            # every hook on this URL
     absent: true
+
+labels:
+  - name: wontfix
+    absent: true
 ```
 
 Items merge by key through [`extends:`](#composing-with-extends), so an `absent: true` in a
 shared base retires an item across every repo that inherits it, and a child can override it
 back to a real entry (or the reverse): the nearest layer wins.
 
+`collaborators`, `teams` and `deploy_keys` don't take `absent`; see
+[Revoking access](#revoking-access) for how to remove one.
+
 Listing the same key twice within one list in one file is a config error, since the two entries
-would fight over the item on every apply. That covers `secrets`, `variables` (by `name`),
-`webhooks` (by `url` plus overlapping `events`), `environments` (by `name`), an environment's
-own `secrets`/`variables`,
+would fight over the item on every apply — and that includes one present and one `absent`
+entry for the same item. That covers `secrets`, `variables`, `labels` and `rulesets` (by
+`name`), `autolinks` (by `key_prefix`), `webhooks` (by `url` plus overlapping `events`),
+`environments` (by `name`), an environment's own `secrets`/`variables`,
 and `collaborators`, `teams` and `deploy_keys`. Secret and variable names compare
 case-insensitively, since GitHub stores them uppercase: `TOKEN` and `token` are one secret, and
-a config `gist_pat` matches the live `GIST_PAT` when planning. Environment names compare
-case-insensitively too.
+a config `gist_pat` matches the live `GIST_PAT` when planning. Environment and label names
+compare case-insensitively too.
 
 !!! note "`environments` is a hybrid"
     The `environments` list itself is authoritative: a live environment the config doesn't list
@@ -126,10 +191,19 @@ case-insensitively too.
 
 ### An empty list manages nothing
 
-An empty list, such as `secrets: []`, `variables: []` or `webhooks: []`, manages nothing: the
-plan reports `✓ in sync` whatever the repo holds. To remove items, list each one with
-`absent: true`. The exception is `environments: []`: that list is authoritative, so it
-deletes **every** environment on the repo, with its secrets and variables.
+An empty list, such as `secrets: []`, `variables: []`, `webhooks: []` or, under the `add-only`
+default, `labels: []`, manages nothing: the plan reports `✓ in sync` whatever the repo holds.
+To remove items, list each one with `absent: true`, or, in a section with a mode, pair the
+empty list with `authoritative` (see [below](#asserting-nobody-needs-authoritative)). The
+exceptions are `environments: []`, which deletes **every** environment on the repo, with its
+secrets and variables, and `codeowners: []`, which deletes the CODEOWNERS file.
+
+!!! warning "Upgrading from 3.x"
+    Before 4.0, a declared `labels`, `autolinks` or `rulesets` section was the complete set: an
+    apply deleted every unlisted item, and an empty list deleted them all. From 4.0 those items
+    are kept, and neither `plan` nor `apply` mentions them. To keep the old behaviour for a
+    section, set its `*_mode: authoritative`. To remove only some items, list each one with
+    `absent: true`.
 
 !!! warning "Upgrading from 2.x"
     Before 3.0, a declared `secrets`, `variables` or `webhooks` section was the complete set:
@@ -146,31 +220,41 @@ deletes **every** environment on the repo, with its secrets and variables.
     [changelog](https://github.com/nivintw/repo-management/blob/main/CHANGELOG.md) for the
     full list of changes.
 
-### Access-granting sections are add-only by default
+### Asserting "nobody" needs `authoritative`
 
-Three sections are the exception, because revoking access is not the same kind of act as
-deleting a label: **`collaborators`**, **`teams`**, and **`deploy_keys`**. Each has a
-companion `*_mode` key:
-
-| Key | Default | `add-only` | `authoritative` |
-| --- | --- | --- | --- |
-| `collaborators_mode` | `add-only` | Unlisted direct collaborators are left alone | Unlisted direct collaborators are removed |
-| `teams_mode` | `add-only` | Unlisted team grants are left alone | Unlisted team grants are revoked |
-| `deploy_keys_mode` | `add-only` | Unlisted keys are left alone | Unlisted keys are deleted |
+Under `add-only`, an empty list such as `collaborators: []` manages nothing: a plan over a repo
+full of unlisted collaborators reports `✓ in sync`. To assert *this repo has no direct
+collaborators*, pair the empty list with the mode:
 
 ```yaml
-collaborators:
-  - {username: octocat, permission: push}
-
-# Opt one section back into pruning; the others keep the add-only default.
-collaborators_mode: authoritative
+collaborators: []
+collaborators_mode: authoritative   # removes every direct collaborator
 ```
 
-**Add-only governs *who*, not *what*.** A principal the section **does** list is still
-reconciled to exactly its declared permission — in both directions. Someone listed as `pull`
-whose **direct** grant was bumped to `admin` is returned to `pull`. What add-only changes is
-that the section stops asserting anything about principals it doesn't name, so granting access
-through the GitHub UI is no longer undone at the next apply.
+The same applies to `teams: []`, `deploy_keys: []`, `labels: []`, `autolinks: []` and
+`rulesets: []`.
+
+Three limits apply to this idiom, and to `authoritative` generally:
+
+- **`extends:` can't clear a list.** Lists merge by key, so a child's `collaborators: []` keeps
+  everything from its base. Declare the empty list in a config that doesn't inherit one.
+- **Pending invitations survive.** They aren't collaborators yet, so an invitation to someone
+  unlisted isn't cancelled and can still be accepted
+  ([issue #175](https://github.com/nivintw/repo-management/issues/175)).
+- **The owner counts as a direct collaborator on a personal repo.** List them, or the plan includes
+  removing them.
+
+### A mode without its section does nothing
+
+An **omitted** section is unmanaged regardless of its mode: `teams_mode: authoritative` with no
+`teams:` key revokes nothing. Omission always outranks mode. This matters because the modes are
+top-level scalars that merge through [`extends:`](#composing-with-extends) independently of
+their sections — a base can set a mode for a section a child never declares.
+
+### Revoking access
+
+`collaborators`, `teams` and `deploy_keys` grant access, and revoking access is not the same
+kind of act as deleting a label, so they have no `absent: true`.
 
 !!! warning "Under add-only, removing a line doesn't revoke access"
     Deleting someone from `collaborators:` or a team from `teams:` leaves their access in place,
@@ -196,45 +280,6 @@ through the GitHub UI is no longer undone at the next apply.
     org-owner role is out of reach entirely. Under the `add-only` default nothing is revoked, so
     the two compose into a never-converging plan. Fix the escalation at its source (the team's
     permission or the org role), or drop the unlisted team with `teams_mode: authoritative`.
-
-### Asserting "nobody" needs `authoritative`
-
-Under `add-only`, an empty list such as `collaborators: []` manages nothing: a plan over a repo
-full of unlisted collaborators reports `✓ in sync`. To assert *this repo has no direct
-collaborators*, pair the empty list with the mode:
-
-```yaml
-collaborators: []
-collaborators_mode: authoritative   # removes every direct collaborator
-```
-
-The same applies to `teams: []` and `deploy_keys: []`.
-
-Three limits apply to this idiom, and to `authoritative` generally:
-
-- **`extends:` can't clear a list.** Lists merge by key, so a child's `collaborators: []` keeps
-  everything from its base. Declare the empty list in a config that doesn't inherit one.
-- **Pending invitations survive.** They aren't collaborators yet, so an invitation to someone
-  unlisted isn't cancelled and can still be accepted
-  ([issue #175](https://github.com/nivintw/repo-management/issues/175)).
-- **The owner counts as a direct collaborator on a personal repo.** List them, or the plan includes
-  removing them.
-
-### A mode without its section does nothing
-
-An **omitted** section is unmanaged regardless of its mode: `teams_mode: authoritative` with no
-`teams:` key revokes nothing. Omission always outranks mode. This matters because the modes are
-top-level scalars that merge through [`extends:`](#composing-with-extends) independently of
-their sections — a base can set a mode for a section a child never declares.
-
-!!! note "Why the default is add-only"
-    Under `authoritative`, adding a collaborator required a PR — anyone added out-of-band was
-    silently revoked on the next reconcile. That made this tool the only legitimate path to
-    granting access. The default now assumes the opposite: manage the principals you name, and
-    leave everyone else to the humans and processes that granted them.
-
-    If you *want* config to be the sole source of truth for access — a strong posture, and a
-    reasonable one — set the relevant `*_mode` to `authoritative` explicitly.
 
 ## The sections
 
@@ -289,14 +334,17 @@ feature that isn't configured yet.
 
 ## Labels
 
-Issue and PR labels, matched by `name`. Exact-set semantics apply: labels on the repo that
-aren't in the list are deleted.
+Issue and PR labels, matched by `name` ignoring case, as GitHub does. Add-only by default: a
+label on the repo that the config doesn't list is left alone. Set `labels_mode: authoritative`
+to delete unlisted labels, or mark a listed label `absent: true` to delete just that one (see
+[Section authority](#section-authority)).
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `name` | string | **required** | Match key |
+| `name` | string | **required** | Match key, case-insensitive |
 | `color` | string | `ededed` | A leading `#` is stripped and the value lowercased before it's sent |
 | `description` | string | unmanaged | Omitted means left as-is on GitHub, not cleared |
+| `absent` | bool | `false` | `true` deletes the label if it exists; every other field is ignored |
 
 ```yaml
 labels:
@@ -311,9 +359,10 @@ labels:
     color: ededed
 ```
 
-A label is updated only when its `color` differs, or when `description` is set in config
-and differs from the live value — an omitted `description` never triggers an update and
-never clears an existing one.
+A label is updated only when its `color` differs, when `description` is set in config
+and differs from the live value, or when its name differs only by case: a config `Bug` renames
+the live `bug` to `Bug`. An omitted `description` never triggers an update and never clears an
+existing one. Listing one name twice (`bug` and `Bug`, say) is a load error.
 
 ## Collaborators
 
@@ -336,7 +385,7 @@ collaborators:
     accidentally revoke org-level access.
 
     By default (`collaborators_mode: add-only`) a direct collaborator this section doesn't list
-    is also left alone — see [Access-granting sections](#access-granting-sections-are-add-only-by-default).
+    is also left alone — see [Add-only sections](#add-only-sections-and-their-modes).
 
 GitHub's legacy permission field collapses `maintain` into `write` and `triage` into
 `read`, which would never converge as those roles; the manager instead reads each
@@ -458,7 +507,7 @@ webhooks:
     secret_from_env: CI_WEBHOOK_SECRET
 ```
 
-Hooks are [managed per item](#secrets-variables-and-webhooks-are-managed-per-item): a hook
+Hooks are [managed per item](#deleting-one-item-with-absent-true): a hook
 that no entry matches is never touched. Changing a listed hook's `url`, or changing its
 `events` to ones that don't overlap the old, therefore creates a new hook and leaves the old one
 in place; list the old one with `absent: true` (and its events) to remove it.
@@ -546,8 +595,8 @@ Merge rules:
   restoring `[push]` under a base's `absent` `["*"]`) is a load error, since the base asks for
   all of them gone; list the events to delete explicitly in the absent entry instead. Keys
   compare the way GitHub does: secret and variable names ignoring case,
-  collaborator logins, team slugs and environment names ignoring case, deploy keys ignoring
-  their comment.
+  collaborator logins, team slugs, label names and environment names ignoring case, deploy
+  keys ignoring their comment.
 - **`environments` merge field by field**, not whole. A child that sets only `wait_timer` keeps
   the base's reviewers, branch policy and the rest, and an environment's `secrets`/`variables`
   merge per item by name, like the top-level ones.
@@ -556,18 +605,15 @@ Merge rules:
   `selected_actions.patterns_allowed`.
 - **An override can't empty or trim a list it inherits.** Lists merge by key, so a child's
   `labels: []` or `codeowners: []` keeps every inherited entry. Sections without `absent`
-  (`labels`, `rulesets`, `autolinks`, `codeowners`, `collaborators`, `teams`, `deploy_keys`,
-  `environments`) can't drop a single inherited item. The only opt-out is `<section>: null`, which un-manages the
-  whole section for that config. `secrets`, `variables` and `webhooks` (and an environment's own
-  secrets/variables) can drop one inherited item with `absent: true`.
+  (`codeowners`, `collaborators`, `teams`, `deploy_keys`, `environments`) can't drop a single
+  inherited item. The only opt-out is `<section>: null`, which un-manages the
+  whole section for that config. `secrets`, `variables`, `webhooks`, `labels`, `autolinks` and
+  `rulesets` (and an environment's own secrets/variables) can drop one inherited item with
+  `absent: true`.
 - **Duplicates are checked within each file's own list**, not across layers: the same key in a
-  base and a child is an override. Twice in one list is an error for `secrets`, `variables`,
-  `webhooks`, `environments` (and each environment's secrets and variables), `collaborators`,
-  `teams` and `deploy_keys`. Other sections don't check: under `extends:` the later duplicate
-  silently wins. In a standalone file both entries reach GitHub: for `labels`, `rulesets` and
-  `autolinks`, the second create fails at `apply` if the item doesn't exist yet, and if it does,
-  it's updated twice and the plan never converges; for `codeowners`, both lines are written to
-  the file.
+  base and a child is an override. Twice in one list is an error in every keyed section except
+  `codeowners`, which doesn't check: under `extends:` the later duplicate silently wins, and in
+  a standalone file both lines are written to the file.
 
 With `extends: [A, B]`, the layers stack like this, and the nearest one wins for each key:
 
@@ -580,11 +626,11 @@ result       GIST_PAT is absent (deleted wherever it exists)
 
 To opt a child out of an item its base declares:
 
-- **A secret, variable or webhook:** list the same key in the child with `absent: true` (for a
-  webhook, its `url` and overlapping `events`). It replaces the inherited entry whole, so that
-  repo's apply deletes the item if it exists.
-- **Anything else** (a label, ruleset, CODEOWNERS entry and so on): there is no per-item
-  opt-out. Either set `<section>: null` in the child, which leaves the entire section
+- **A secret, variable, webhook, label, autolink or ruleset:** list the same key in the child
+  with `absent: true` (for a webhook, its `url` and overlapping `events`). It replaces the
+  inherited entry whole, so that repo's apply deletes the item if it exists.
+- **Anything else** (a CODEOWNERS entry, collaborator, team, deploy key or environment): there
+  is no per-item opt-out. Either set `<section>: null` in the child, which leaves the entire section
   unmanaged for that config, or move the item out of the shared base into the configs that
   want it.
 

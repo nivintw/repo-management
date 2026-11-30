@@ -35,7 +35,7 @@ variables:
     value: production
 ```
 
-Both sections are [managed per item](../config.md#secrets-variables-and-webhooks-are-managed-per-item):
+Both sections are [managed per item](../config.md#deleting-one-item-with-absent-true):
 a secret or variable the config doesn't list is never touched, and one listed with
 `absent: true` is deleted if it exists.
 

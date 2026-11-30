@@ -10,14 +10,14 @@ repo *should* be configured in a YAML file; `repo-management` reads the live sta
 you the diff, and reconciles it through the GitHub API (via [PyGithub]).
 
 It is **declarative and idempotent**: re-running when nothing has changed does nothing.
-A section you don't mention is left unmanaged; a section you *do* declare is the complete
-desired set, so anything on the repo not listed in it is removed. The exceptions are the
-access-granting sections — `collaborators`, `teams`, `deploy_keys` — which are **add-only** by
-default: they never revoke an unlisted grant, even one this tool added; `secrets`, `variables` and `webhooks`,
-which are managed **per item**: unlisted items are never touched, and `absent: true` deletes one;
-and `environments`, whose list is authoritative while each environment's secrets and variables
-are per item. Upgrading from 2.x, where `secrets`, `variables` and `webhooks` deleted unlisted
-items? See [Upgrading from 2.x][docs-upgrade].
+A section you don't mention is left unmanaged; a section you *do* declare manages what it
+lists. `labels`, `autolinks`, `rulesets`, `collaborators`, `teams` and `deploy_keys` are
+**add-only** by default — unlisted items are left alone, even ones this tool added — unless
+their `*_mode` is `authoritative`. `secrets`, `variables` and `webhooks` are managed **per
+item**: unlisted items are never touched. Outside the three access-granting sections,
+`absent: true` deletes a listed item. `environments` and `codeowners` are the complete desired
+set. Upgrading from 2.x or 3.x, where some of these sections deleted unlisted items? See
+[Upgrading][docs-upgrade].
 
 Full documentation lives at **[nivintw.github.io/repo-management][docs]**; the source code,
 issue tracker, and annotated example configs live in the

@@ -10,16 +10,20 @@ Declarative, YAML-driven GitHub repository configuration. Describe how a reposit
 the diff, and reconciles it through the GitHub API.
 
 It is **declarative and idempotent**: re-running when nothing has changed does nothing. A
-section you don't mention is left unmanaged; a section you *do* declare is the complete
-desired set, so anything on the repo not listed in it is removed. There are three exceptions,
-detailed in [Section authority](config.md#section-authority):
+section you don't mention is left unmanaged. A section you *do* declare manages what it lists;
+what happens to things on the repo that it *doesn't* list depends on the section, detailed in
+[Section authority](config.md#section-authority):
 
-- the access-granting sections (`collaborators`, `teams`, `deploy_keys`) are **add-only** by
-  default;
+- `labels`, `autolinks`, `rulesets`, `collaborators`, `teams` and `deploy_keys` are
+  **add-only** by default: unlisted items are left alone. Set the matching `*_mode` to
+  `authoritative` to remove them;
 - `secrets`, `variables` and `webhooks` are managed **per item**: unlisted items are never
-  touched, and `absent: true` deletes one;
-- `environments` is a hybrid: the list itself is authoritative, but each environment's secrets
-  and variables are per item.
+  touched;
+- in all of those except the three that grant access (`collaborators`, `teams`,
+  `deploy_keys`), `absent: true` deletes a listed item;
+- `environments` and `codeowners` are the complete desired set: an unlisted environment is
+  deleted, and CODEOWNERS holds exactly the listed entries. Each environment's own secrets and
+  variables are per item.
 
 ## Install
 
@@ -51,21 +55,22 @@ always redacted. `repo-management list-repos` prints the managed fleet across a 
 directory with no network access — see the [CLI reference](cli.md) for every command and
 flag.
 
-!!! warning "Most declared sections are authoritative"
-    A declared `labels:` section deletes labels not in the list. Start with `plan` and read
-    the diff before your first `apply`.
+!!! warning "Read the plan before your first apply"
+    A declared `environments:` section deletes environments not in the list, and `codeowners:`
+    rewrites the whole CODEOWNERS file. Start with `plan` and read the diff before your first
+    `apply`.
 
-    The exceptions are the three access-granting sections — `collaborators`, `teams`,
-    `deploy_keys` — which are **add-only** by default: they manage the principals they name
-    and never revoke anyone else's access. Set the matching `*_mode` to `authoritative` to
-    make them the complete set. See
-    [Section authority](config.md#access-granting-sections-are-add-only-by-default).
+    The list sections — `labels`, `autolinks`, `rulesets`, `collaborators`, `teams`,
+    `deploy_keys` — are **add-only** by default: they manage what they name and leave
+    everything else alone. Set the matching `*_mode` to `authoritative` to make one the
+    complete set, which deletes whatever it doesn't list. See
+    [Add-only sections](config.md#add-only-sections-and-their-modes).
 
     `secrets`, `variables` and `webhooks` (and an environment's own secrets and variables) are
-    managed [per item](config.md#secrets-variables-and-webhooks-are-managed-per-item): listing
-    one never removes another, and `absent: true` deletes the one it names. Upgrading from 2.x,
-    where these sections deleted unlisted items? See
-    [Upgrading from 2.x](config.md#an-empty-list-manages-nothing).
+    managed [per item](config.md#deleting-one-item-with-absent-true): listing one never removes
+    another. In those, and in `labels`, `autolinks` and `rulesets`, `absent: true` deletes the
+    item it names. Upgrading from 2.x or 3.x, where some of these sections deleted unlisted
+    items? See [Upgrading](config.md#an-empty-list-manages-nothing).
 
 ## Reference
 
@@ -93,10 +98,9 @@ flag.
 
 ## What it manages
 
-Each section below is independent — declare only the ones you want managed — and most
-declared sections are authoritative (see the warning above); `secrets`, `variables` and
-`webhooks` are the per-item exceptions. Full field-by-field detail for
-every section lives in the [config reference](config.md).
+Each section below is independent — declare only the ones you want managed — and what a
+declared section does to items it doesn't list varies by section (see the warning above).
+Full field-by-field detail for every section lives in the [config reference](config.md).
 
 <div class="grid cards" markdown>
 
@@ -119,11 +123,12 @@ every section lives in the [config reference](config.md).
 -   **`rulesets`**
 
     Repository rulesets (branch, tag, and push) with their rules, bypass actors, and ref-name
-    conditions.
+    conditions; leave unlisted ones alone (add-only by default), `absent: true` deletes one.
 
 -   **`labels`**
 
-    Create/update/delete labels to match the listed set exactly.
+    Create/update labels, matched by name ignoring case; leave unlisted ones alone (add-only by
+    default), `absent: true` deletes one.
 
 -   **`collaborators`**
 
@@ -151,7 +156,8 @@ every section lives in the [config reference](config.md).
 
 -   **`autolinks`**
 
-    Create/delete autolink references, matched by key prefix; delete those not listed.
+    Create/delete autolink references, matched by key prefix; leave unlisted ones alone
+    (add-only by default), `absent: true` deletes one.
 
 -   **`pages`**
 

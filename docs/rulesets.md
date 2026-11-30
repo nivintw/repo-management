@@ -17,6 +17,7 @@ Repository rulesets — branch, tag, or push protection rules — are declared u
 | `bypass_actors` | list | `[]` | See [Bypass actors](#bypass-actors) |
 | `conditions` | object | empty `ref_name` | See [Conditions](#conditions). On a branch or tag ruleset, an empty `include` matches no ref, so the ruleset is created but enforces nothing |
 | `rules` | list | `[]` | See [Rule types](#rule-types) |
+| `absent` | bool | `false` | `true` deletes the repo-level ruleset with this `name` if it exists; every other field is ignored |
 
 ```yaml
 rulesets:
@@ -110,7 +111,7 @@ An update line in `plan` shows only what differs, as `live -> config`. Rules are
 Rulesets inherited from an organization or enterprise are never matched or deleted: the listing call uses `includes_parents=false`, so only rulesets defined directly on the repo are ever in scope.
 
 !!! warning
-    A declared `rulesets:` section is authoritative for the repo's *own* rulesets: any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Omitting the `rulesets:` key entirely, by contrast, leaves existing rulesets untouched — `None` and `[]` are not the same thing here.
+    `rulesets:` is [add-only](config.md#add-only-sections-and-their-modes) by default: a repo-level ruleset whose name isn't in the config is left alone, and `rulesets: []` manages nothing. Under `rulesets_mode: authoritative`, any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Under either mode, a listed ruleset marked `absent: true` is deleted if it exists, and listing one name twice is a load error. Omitting the `rulesets:` key entirely leaves existing rulesets untouched whatever the mode.
 
 ## Conditions
 
