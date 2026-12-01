@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -159,8 +159,13 @@ def plan_repos(
         return Plan(name, changes)
 
     pool = ThreadPoolExecutor(max_workers=_WORKERS)
+    futures = [pool.submit(plan_one, target) for target in targets]
     try:
-        plans = list(pool.map(plan_one, targets))
+        # Completion order, so a rejected token surfaces as soon as any worker sees it rather
+        # than waiting behind an earlier repo that is still retrying.
+        for future in as_completed(futures):
+            future.result()
+        plans = [future.result() for future in futures]
     except BaseException:
         # Don't wait on repos still in flight (a retry can outlast the user's patience).
         pool.shutdown(wait=False, cancel_futures=True)

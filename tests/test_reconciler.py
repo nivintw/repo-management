@@ -670,3 +670,28 @@ def test_preflight_lets_a_fleet_fatal_condition_escape() -> None:
 
     with pytest.raises(BadCredentialsException):
         preflight_plan(Plan("o/r", [change]))
+
+
+def test_plan_repos_raises_a_rejected_token_without_waiting_on_earlier_repos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected token from a later repo surfaces while an earlier repo is still being planned."""
+    release = threading.Event()
+
+    def fetch(_client: object, name: str) -> str:
+        if name == "o/slow":
+            release.wait(timeout=5)
+        else:
+            raise BadCredentialsException(401, {"message": "Bad credentials"})
+        return name
+
+    monkeypatch.setattr(reconciler, "get_repo", fetch)
+    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [])
+
+    started = time.monotonic()
+    with pytest.raises(BadCredentialsException):
+        plan_repos(MagicMock, _targets("o/slow", "o/bad"))
+    elapsed = time.monotonic() - started
+    release.set()
+
+    assert elapsed < 2
