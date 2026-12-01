@@ -226,7 +226,7 @@ def apply_plan(plan: RepoPlan) -> ApplyReport:
     broken: set[str] = set()
     for change in plan.actionable:
         if change.domain in broken:
-            reason = f"not attempted: an earlier {change.domain} write failed"
+            reason = f"an earlier {change.domain} write failed"
             report.abandoned.append((change, reason))
             continue
         try:

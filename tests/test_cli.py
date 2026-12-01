@@ -1023,35 +1023,61 @@ def test_plan_rollup_escapes_a_repo_name_carrying_markup(
     assert name in result.stderr  # the whole name, brackets intact
 
 
-def test_apply_reports_abandoned_changes_and_keeps_a_traceback_intact(
+def test_apply_reports_the_writes_a_failed_domain_abandoned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A domain's abandoned writes are named and counted, and a traceback prints unwrapped.
+    """A domain's abandoned writes are named and counted, through the real apply_plan.
 
     Abandoning the rest of a domain after its first failure is what stops a CREATE+DELETE
     replacement from deleting without replacing; the operator has to see which writes were
     skipped for that reason, or a partial domain reads as fully applied.
     """
+    deleted: list[str] = []
+
+    def _rejected() -> None:
+        raise GithubException(403, {"message": "Upgrade to GitHub Pro"})
+
+    create = Change("rulesets", Action.CREATE, "ruleset:new", None, "new", _rejected)
+    delete = Change(
+        "rulesets", Action.DELETE, "ruleset:old", "old", None, lambda: deleted.append("old")
+    )
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(
+        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [create, delete])]
+    )
+
+    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+
+    assert result.exit_code == 1
+    assert deleted == []  # the old ruleset survives its replacement's failure
+    lines = result.stderr.splitlines()
+    assert "not attempted owner/alpha ruleset:old: an earlier rulesets write failed" in lines
+    assert "1 change(s) not attempted" in result.stderr
+
+
+def test_apply_prints_a_failure_traceback_unwrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unexpected failure's traceback prints one frame per line, never hard-wrapped.
+
+    Rich would otherwise wrap it to the terminal width, breaking paths mid-token so the stack
+    can no longer be grepped or pasted.
+    """
     monkeypatch.setattr(cli, "get_client", lambda _token: object())
     monkeypatch.setattr(
         cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [_change()])]
     )
-    create = Change("rulesets", Action.CREATE, "ruleset:new", None, "new", lambda: None)
-    delete = Change("rulesets", Action.DELETE, "ruleset:old", "old", None, lambda: None)
     frame = '  File "/a/very/long/path/' + "x" * 120 + '/reconciler.py", line 1, in apply'
     monkeypatch.setattr(
         cli,
         "apply_plan",
         lambda plan: ApplyReport(
             plan.repo_name,
-            failed=[(create, f"ValueError: boom\nTraceback (most recent call last):\n{frame}")],
-            abandoned=[(delete, "not attempted: an earlier rulesets write failed")],
+            failed=[(_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")],
         ),
     )
 
     result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
 
     assert result.exit_code == 1
-    assert "not attempted owner/alpha ruleset:old" in result.stderr
-    assert "1 change(s) not attempted" in result.stderr
-    assert frame in result.stderr.splitlines()  # one unbroken line, still greppable
+    assert frame in result.stderr.splitlines()
