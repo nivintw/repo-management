@@ -68,15 +68,20 @@ rulesets:
 
 `validate`, `plan`, `apply` and `list-repos` read a directory, not a single file
 (`--config-dir`, default `config`). They load every `*.yml` and `*.yaml` file in it; the
-extension means nothing, and other files are ignored.
+extension means nothing, and files with other extensions are ignored.
 
 - A file that declares its own `repos:` is **applied**: its merged settings are reconciled on
   every repo it lists.
-- A file without its own `repos:` is only a **base**, used when another file names it in
+- A file without its own `repos:` is a **base**, used when an applied file names it in
   [`extends:`](#composing-with-extends). Extending an applied file inherits its settings, not
   its repos.
-- A repo listed in two applied files is a config error naming both files, because its settings
-  would be ambiguous. A directory with no applied file is an error too.
+- A [Projects board config](projects.md) may sit in the same directory; the repo commands
+  check that it's valid and otherwise leave it to the `projects` commands.
+- Any other file is a config error — usually a misspelled `repos:`, or a file that inherits
+  `repos:` without declaring its own, whose settings would never apply.
+- A repo listed twice — in two files, or twice in one — is a config error, because its
+  settings would be ambiguous. Names are compared ignoring case, as GitHub does. A directory
+  with no applied file is an error too.
 
 Every file is loaded and validated before GitHub is contacted, and a file that fails to load
 stops the command. One `plan` or `apply` covers every repo across all the applied files;
