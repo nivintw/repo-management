@@ -312,5 +312,5 @@ When a GitHub error stops the whole run — a rejected token, or an API error wh
 [`projects`](#projects) board — it prints as:
 
 ```text
-error: GitHub API error: {detail}
+error: {ExceptionType}: {detail}
 ```
