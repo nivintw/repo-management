@@ -16,7 +16,6 @@ with those already set takes a POST followed immediately by a PUT, both inside o
 
 from __future__ import annotations
 
-import warnings
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -42,23 +41,7 @@ class PagesManager:
             return []
 
         url = f"{repo.url}/pages"
-        try:
-            current = self._get(repo, url)
-        except GithubException as exc:
-            if exc.status == HTTPStatus.FORBIDDEN:
-                # The Pages permission is granted separately from repo administration, so a
-                # token without it 403s on this read. That's an expected token shape here, not
-                # a fault, so it must not cost the repo its apply: the reconciler's generic
-                # isolation would turn this into a diagnostic, which marks the repo unhealthy,
-                # skips its writes and reds the run. Degrading to skip-with-warning keeps the
-                # repo healthy and the exit clean. Any other status still surfaces.
-                warnings.warn(
-                    f"skipping Pages for {repo.full_name}: read returned 403 (token lacks "
-                    "the Pages permission); every other domain still reconciles",
-                    stacklevel=2,
-                )
-                return []
-            raise
+        current = self._get(repo, url)
 
         if not pages.enabled:
             return [] if current is None else [self._disable(repo, url, current)]
