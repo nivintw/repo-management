@@ -6,9 +6,9 @@
 # A board is a single owner-level entity, so this file has no `repos:` and no `extends:` — it
 # is loaded on its own by the `projects` commands:
 #
-#   repo-management projects validate -c projects.yaml   # schema check, no network
-#   repo-management projects plan     -c projects.yaml   # show field/option diff (read-only)
-#   repo-management projects apply    -c projects.yaml   # reconcile (prompts before writing)
+#   repo-management projects validate -c projects.yml   # schema check, no network
+#   repo-management projects plan     -c projects.yml   # show field/option diff (read-only)
+#   repo-management projects apply    -c projects.yml   # reconcile (prompts before writing)
 #
 # The token needs Projects access. A USER-owned board requires a CLASSIC PAT with the `project`
 # scope (`read:project` for read-only); fine-grained PATs only expose a Projects permission for

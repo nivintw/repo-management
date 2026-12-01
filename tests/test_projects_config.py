@@ -33,7 +33,7 @@ fields:
 
 def test_valid_config_loads(tmp_path: Path) -> None:
     """A well-formed board config loads with its fields, options, and defaults."""
-    path = tmp_path / "projects.yaml"
+    path = tmp_path / "projects.yml"
     path.write_text(_VALID, encoding="utf-8")
     config = load_projects_config(path)
     assert config.owner == "nivintw"
@@ -111,7 +111,7 @@ def test_missing_file_raises_config_error(tmp_path: Path) -> None:
 
 def test_schema_error_raises_config_error(tmp_path: Path) -> None:
     """A schema-invalid config surfaces as a ConfigError, not a raw ValidationError."""
-    path = tmp_path / "projects.yaml"
+    path = tmp_path / "projects.yml"
     path.write_text("owner: nivintw\nnumber: 2\nfields: []\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="invalid projects configuration"):
         load_projects_config(path)
@@ -122,7 +122,7 @@ def test_schema_error_raises_config_error(tmp_path: Path) -> None:
 
 def test_title_addressed_config_loads(tmp_path: Path) -> None:
     """A board addressed by title (no number) is valid — that's how a new board is declared."""
-    path = tmp_path / "projects.yaml"
+    path = tmp_path / "projects.yml"
     path.write_text(
         "owner: nivintw\ntitle: Fleet Roadmap\nfields:\n  - name: Target\n    data_type: date\n",
         encoding="utf-8",

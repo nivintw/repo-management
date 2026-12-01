@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-# Shared base config, extended by repos.yaml. A base file lists no repos of its own — it is
+# Shared base config, extended by repos.yml. A base file lists no repos of its own — it is
 # only meaningful when pulled in via `extends:` and merged underneath an override.
 
 settings:

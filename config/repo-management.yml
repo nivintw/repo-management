@@ -4,7 +4,7 @@
 # repo-management manages the fleet — including ITSELF — and is also the fleet's secret
 # SOURCE: apply-config.yml injects every `value_from_env` secret from THIS repo's Actions
 # secrets into the managed repos, so this repo must itself retain the full union of those
-# secrets. That union is base.yaml's fleet-wide set (CI_APP_PRIVATE_KEY, GIST_PAT) — shared
+# secrets. That union is base.yml's fleet-wide set (CI_APP_PRIVATE_KEY, GIST_PAT) — shared
 # fleet-wide — plus ROADMAP_PROJECT_TOKEN below, which is declared ONLY here so it stays scoped
 # to this repo (the roadmap automations run here) rather than being pushed to every fleet repo.
 # (test_fleet_config.py's vault test still enforces that this config retains every
@@ -21,7 +21,7 @@ extends: gha-public.yml
 secrets:
   # ROADMAP_PROJECT_TOKEN: a classic PAT with the `project` scope, used by the roadmap
   # automations (project-status/reconcile/insights.yml) to read+write the user-owned Fleet
-  # Roadmap Projects v2 board. Declared here — merged onto base.yaml's fleet-wide set — so it
+  # Roadmap Projects v2 board. Declared here — merged onto base.yml's fleet-wide set — so it
   # is managed on THIS repo without being provisioned to any other fleet repo. Add the value as
   # a repo Actions secret of the same name BEFORE this lands (apply fails fast on an unset value
   # when creating a secret the repo doesn't have yet).

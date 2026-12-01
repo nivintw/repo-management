@@ -1210,115 +1210,69 @@ def load_projects_config(path: Path) -> ProjectsConfig:
         raise ConfigError(msg) from exc
 
 
-def _applied_config_paths(config_dir: Path) -> list[Path]:
-    """The applied config files: every ``config/*.yml``, sorted, with the empty-dir guard.
+class AppliedConfig(NamedTuple):
+    """A config file that declares its own ``repos:``, with its merged settings."""
 
-    The single definition of "which files are applied configs": each carries its own
-    ``repos:`` list and section block, and the fleet derivations are unions over them. The
-    ``*.yaml`` layer files are only bases that applied configs ``extends:``, so the ``*.yml``
-    glob deliberately skips them. An empty result is an error, not a silently-empty (and so
-    fleet-wiping / fleet-blanking) set — every fleet derivation inherits that guard from here.
+    path: Path
+    config: Config
+
+
+def load_fleet(config_dir: Path) -> list[AppliedConfig]:
+    """Load every config file in ``config_dir`` and return the ones that apply to repos.
+
+    A file is applied when it declares ``repos:`` itself; any other file is only a base that
+    applied files ``extends:``. The extension (``.yml`` or ``.yaml``) carries no meaning.
 
     Raises:
-        ConfigError: If no ``*.yml`` config files are found.
+        ConfigError: If a file fails to load, no file declares ``repos:``, or a repo is listed
+            in more than one applied file (its settings would be ambiguous).
     """
-    paths = sorted(config_dir.glob("*.yml"))
-    if not paths:
-        msg = f"no applied config files found at {config_dir}/*.yml"
+    try:
+        paths = sorted(p for p in config_dir.iterdir() if p.suffix in {".yml", ".yaml"})
+    except OSError as exc:
+        msg = f"cannot read config directory {config_dir}: {exc}"
+        raise ConfigError(msg) from exc
+    applied = [
+        AppliedConfig(path, load_config(path)) for path in paths if "repos" in _read_yaml(path)
+    ]
+    if not applied:
+        msg = f"no config file in {config_dir} declares repos:"
         raise ConfigError(msg)
-    return paths
+    listed_in: dict[str, Path] = {}
+    for item in applied:
+        for repo in item.config.repos:
+            if repo in listed_in:
+                msg = f"{repo} is listed in both {listed_in[repo]} and {item.path}"
+                raise ConfigError(msg)
+            listed_in[repo] = item.path
+    return applied
 
 
 def fleet_repos(config_dir: Path) -> list[str]:
-    """Return the managed-repo fleet: the union of every applied config's ``repos:`` list.
-
-    The authoritative fleet definition. The central Renovate runner and the apply/plan token
-    mint both scope their App token through it (the latter via :func:`fleet_repo_names`).
-    Loading validates schema only — it never resolves ``value_from_env`` secrets — so this
-    needs no credentials in the environment.
-
-    Args:
-        config_dir: Directory holding the applied ``*.yml`` config files.
-
-    Returns:
-        Every managed ``owner/repo``, sorted and de-duplicated.
-
-    Raises:
-        ConfigError: If no ``*.yml`` config files are found, or any fails to load.
-    """
-    repos: set[str] = set()
-    for path in _applied_config_paths(config_dir):
-        repos.update(load_config(path).repos)
-    return sorted(repos)
+    """Every managed ``owner/repo`` across the applied configs, sorted."""
+    return sorted(repo for item in load_fleet(config_dir) for repo in item.config.repos)
 
 
 def fleet_env_sources(config_dir: Path) -> set[str]:
-    """Return the fleet's env-source set: every env var the applied configs read a value from.
-
-    The union of :meth:`SharedConfig.env_sources` across every applied config — i.e.
-    ``value_from_env`` (secrets/variables) plus ``secret_from_env`` (webhooks), the env vars
-    the apply/plan workflows must export so the CLI can resolve and propagate them. The
-    authoritative set for ``tests/test_workflow_secrets.py`` to check the workflows against,
-    derived over the same applied-config set as :func:`fleet_repos` (so the two can't diverge
-    on which files count).
-
-    Args:
-        config_dir: Directory holding the applied ``*.yml`` config files.
-
-    Returns:
-        Every env-var name sourced across the fleet's secrets/variables/webhooks.
-
-    Raises:
-        ConfigError: If no ``*.yml`` config files are found, or any fails to load.
-    """
-    names: set[str] = set()
-    for path in _applied_config_paths(config_dir):
-        names |= load_config(path).env_sources()
-    return names
+    """Every env var the applied configs read a value from — what ``apply`` must export."""
+    return {name for item in load_fleet(config_dir) for name in item.config.env_sources()}
 
 
 def fleet_variable_env_sources(config_dir: Path) -> set[str]:
-    """Return the fleet's *variable* env-source set — the subset ``plan`` must export.
+    """The env vars feeding variables only — the subset ``plan`` must export.
 
-    The union of :meth:`SharedConfig.variable_env_sources` across every applied config: only
-    ``value_from_env`` variables, since ``plan`` resolves variable values (diff-input) but not
-    secret values (write-only, resolved at ``apply``). apply exports :func:`fleet_env_sources`
-    (the full set); plan exports this strict subset. The authoritative plan-side set for
-    ``tests/test_workflow_secrets.py``.
-
-    Args:
-        config_dir: Directory holding the applied ``*.yml`` config files.
-
-    Returns:
-        Every env-var name sourced by a fleet variable.
-
-    Raises:
-        ConfigError: If no ``*.yml`` config files are found, or any fails to load.
+    ``plan`` resolves variable values to diff them, but never secret values.
     """
-    names: set[str] = set()
-    for path in _applied_config_paths(config_dir):
-        names |= load_config(path).variable_env_sources()
-    return names
+    fleet = load_fleet(config_dir)
+    return {name for item in fleet for name in item.config.variable_env_sources()}
 
 
 def fleet_repo_names(config_dir: Path) -> list[str]:
-    """Return the fleet as bare repo names (owner stripped), for a per-owner App token.
-
-    A scoped GitHub App token's ``repositories:`` is owner-relative — an App installation is
-    per-owner, so one token can't span owners. This wraps :func:`fleet_repos` and strips the
-    owner, but first enforces a single-owner fleet and fails LOUD on more than one: silently
-    stripping a multi-owner fleet would scope the token to the wrong owner's same-named repo
-    (or 422 the mint). The central Renovate runner (``list-repos --format names``) and the
-    apply/plan token mint both derive their scope through here, so the rule lives in one place.
-
-    Args:
-        config_dir: Directory holding the applied ``*.yml`` config files.
-
-    Returns:
-        Every managed repo's bare name, sorted and de-duplicated.
+    """The managed repos as bare names, for a GitHub App token's owner-relative scope.
 
     Raises:
-        ConfigError: If no configs are found, any fails to load, or the fleet spans >1 owner.
+        ConfigError: If the repos span more than one owner — an App token is per-owner, so
+            stripping owners would scope it to the wrong repos.
     """
     repos = fleet_repos(config_dir)
     owners = {repo.split("/", 1)[0] for repo in repos}

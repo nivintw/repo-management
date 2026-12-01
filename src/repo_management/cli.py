@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Command-line interface: ``validate``, ``plan``, and ``apply``."""
+"""Command-line interface: ``validate``, ``plan``, ``apply``, ``list-repos`` and ``projects``."""
 
 from __future__ import annotations
 
@@ -19,21 +19,20 @@ from rich.text import Text
 
 from repo_management.client import api_message, get_client
 from repo_management.config import (
-    Config,
     ConfigError,
     ProjectsConfig,
     fleet_repo_names,
     fleet_repos,
-    load_config,
+    load_fleet,
     load_projects_config,
 )
 from repo_management.graphql import GraphQLClient
 from repo_management.managers.projects import ProjectError, ProjectsManager
 from repo_management.reconciler import (
     ApplyReport,
-    RepoPlan,
+    Plan,
     apply_plan,
-    plan_config,
+    plan_repos,
     preflight_plan,
 )
 from repo_management.roadmap import (
@@ -50,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from repo_management.changes import Change
+    from repo_management.config import Config
 
 app = typer.Typer(
     help="YAML-config-driven GitHub repository manager.",
@@ -58,12 +58,7 @@ app = typer.Typer(
     # Never dump frame locals on error — they can contain the token or secret values.
     pretty_exceptions_show_locals=False,
 )
-# emoji=False because every name this tool prints — a label, a secret, a webhook target — comes
-# from user config, and targets are rendered `{kind}:{name}` followed by ": ". That makes
-# `label:bug` into the shortcode `:bug:`, which Rich would substitute for 🐛 — silently replacing
-# the identifier the operator needs with a pictogram, on the very line reporting a failure.
-# `escape()` guards the `[markup]` half of this hazard and does nothing about shortcodes. The
-# tool's own glyphs (✓, !) are literal characters, so disabling substitution costs nothing.
+# emoji=False: names from config (`label:bug`) would otherwise render as emoji shortcodes.
 console = Console(emoji=False)
 err_console = Console(stderr=True, emoji=False)
 
@@ -75,13 +70,9 @@ class ReposFormat(enum.StrEnum):
     names = "names"
 
 
-_ConfigOpt = Annotated[
-    Path,
-    typer.Option("--config", "-c", help="Path to the YAML config file.", show_default=False),
-]
 _ConfigDirOpt = Annotated[
     Path,
-    typer.Option("--config-dir", help="Directory of applied config/*.yml files."),
+    typer.Option("--config-dir", help="Directory holding the config files."),
 ]
 _ReposFormatOpt = Annotated[
     ReposFormat,
@@ -113,18 +104,14 @@ _ForceSecretsOpt = Annotated[
 
 
 def _fail(message: str) -> typer.Exit:
-    # Escaped: messages carry repo names, titles and API text this tool doesn't control, and Rich
-    # would read a `[...]` in one as markup — dropping part of it, or crashing on a stray closing
-    # tag. soft_wrap: an error can name every repo that failed, and hard-wrapping to the terminal
-    # width would break a name across lines, leaving the line that says what to re-run neither
-    # greppable nor copy-pasteable out of a CI log.
+    # soft_wrap keeps long repo lists and API text on one greppable line in CI logs.
     err_console.print(f"[red]error:[/red] {escape(message)}", soft_wrap=True)
     return typer.Exit(1)
 
 
 @contextmanager
 def _api_errors() -> Generator[None]:
-    """Map the expected API/config/IO failures to a clean ``error:`` exit, never a traceback."""
+    """Turn any failure escaping a command into one ``error:`` line, never a traceback."""
     try:
         yield
     except (ConfigError, ProjectError, OSError) as exc:
@@ -132,175 +119,154 @@ def _api_errors() -> Generator[None]:
     except GithubException as exc:
         msg = f"GitHub API error: {api_message(exc)}"
         raise _fail(msg) from exc
-
-
-def _print_changes(title: str, changes: list[Change]) -> None:
-    """Print a plan: an in-sync line, or a header plus one line per change (and diagnostic).
-
-    Escapes the title and every change line: they carry names this tool doesn't control — a
-    board's title, a field's, an option's — and Rich reads a `[...]` in one as console markup,
-    which would silently swallow part of the name on the plan a user confirms, or abort the
-    command outright on an unbalanced tag.
-    """
-    title = escape(title)
-    if not changes:
-        console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync")
-        return
-    # Count real changes and diagnostics separately — a diagnostic is a `!`
-    # problem line, not a change, so folding it into the change count would mislead.
-    actionable = sum(1 for change in changes if not change.unresolved)
-    problems = sum(1 for change in changes if change.unresolved)
-    header = f"{actionable} change(s)"
-    if problems:
-        header += f", {problems} problem(s)"
-    console.print(f"[bold]{title}[/bold] — {header}:")
-    for change in changes:
-        # soft_wrap: a diagnostic for an unexpected failure carries a traceback, and hard-wrapping
-        # it breaks file paths mid-token so the stack can't be grepped or pasted out of a CI log.
-        console.print(f"  {escape(change.describe())}", soft_wrap=True)
-
-
-def _apply_changes(changes: list[Change], *, yes: bool) -> None:
-    """Confirm (unless ``yes``), apply each change, and report — or note nothing to do."""
-    # Refuse a plan carrying a diagnostic, before writing anything — a board is one unit, the
-    # way the per-repo `apply` treats one repo. A diagnostic's own apply() raises RuntimeError,
-    # so without this the confirm prompt would count it as a change and blow up partway through.
-    problems = [change for change in changes if change.unresolved]
-    if problems:
-        msg = f"{len(problems)} problem(s) — fix them and re-run; nothing was applied."
-        raise _fail(msg)
-    if not changes:
-        console.print("\n[green]nothing to do[/green]")
-        return
-    if not yes and not typer.confirm(f"\nApply {len(changes)} change(s)?"):
-        msg = "aborted"
-        raise _fail(msg)
-    for change in changes:
-        try:
-            change.apply()
-        except GithubException as exc:
-            msg = f"applying {change.target}: {api_message(exc)}"
-            raise _fail(msg) from exc
-    console.print(f"\n[green]✓ applied {len(changes)} change(s)[/green]")
-
-
-def _load(config: Path) -> Config:
-    try:
-        return load_config(config)
-    except ConfigError as exc:
-        raise _fail(str(exc)) from exc
-
-
-def _select(config: Config, repo: str | None) -> Config:
-    if repo is None:
-        return config
-    if repo not in config.repos:
-        msg = f"repo {repo!r} not found in config"
-        raise _fail(msg)
-    # Narrow the repo list to the one requested; the shared config carries over.
-    return config.model_copy(update={"repos": [repo]})
-
-
-def _plans(config: Config, token: str | None, *, force_secrets: bool = False) -> list[RepoPlan]:
-    with _api_errors():
-        client = get_client(token)
-        return plan_config(client, config, force_secrets=force_secrets)
-
-
-def _print_plan(plan: RepoPlan) -> None:
-    _print_changes(plan.repo_name, plan.changes)
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {exc}"
+        raise _fail(msg) from exc
 
 
 def _detail(line: str, detail: str) -> None:
-    """Print a reason to stderr, keeping any embedded traceback copy-pasteable.
-
-    A diagnostic for an unanticipated failure carries a whole traceback, and Rich would hard-wrap
-    it to the terminal width — breaking file paths mid-token so the stack can no longer be
-    grepped or pasted. Print the first line styled, then the rest verbatim with wrapping off.
-    """
+    """Print a reason to stderr; an embedded traceback is printed verbatim, unwrapped."""
     head, _, rest = detail.partition("\n")
     err_console.print(f"{line}: {escape(head)}", soft_wrap=True)
     if rest:
         err_console.print(Text(rest), soft_wrap=True)
 
 
-def _partition(plans: list[RepoPlan]) -> tuple[list[RepoPlan], list[tuple[str, str]]]:
-    """Split the fleet into the repos cleared to write and the ones held back, paired with why.
-
-    A held-back repo is reduced to its name here: nothing downstream needs the rest of the plan,
-    and carrying it invites a caller to act on a plan that was deliberately not applied.
-    """
-    ready: list[RepoPlan] = []
-    held: list[tuple[str, str]] = []
-    for repo_plan in plans:
-        reason = preflight_plan(repo_plan)
-        if reason is None:
-            ready.append(repo_plan)
-        else:
-            held.append((repo_plan.repo_name, reason))
-    return ready, held
-
-
-def _report_skipped(skipped: list[tuple[str, str]]) -> None:
-    """Name every repo being held back, and why — *before* the operator is asked to confirm.
-
-    A preflight-held repo prints a perfectly ordinary diff (its payload only fails to resolve at
-    write time), so without this the operator would scroll a diff, be prompted with a smaller
-    count than it implies, and learn which repo was dropped only after the writes had run.
-    """
-    for repo_name, reason in skipped:
-        _detail(f"[yellow]skipped[/yellow] {escape(repo_name)}", reason)
-
-
-def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) -> None:
-    """Summarize an apply run, then exit non-zero if any repo was skipped or any write failed.
-
-    Every repository with an outcome is accounted for, applied or not — a run that reported only
-    its successes would read as a clean sweep while leaving repos silently unreconciled. Repos
-    already in sync have no outcome to report and are covered by the plan printed above.
-    """
-    if not reports and not skipped:
-        console.print("\n[green]nothing to do[/green]")
+def _print_changes(title: str, changes: list[Change]) -> None:
+    """Print one plan: an in-sync line, or a header plus one line per change and diagnostic."""
+    title = escape(title)
+    if not changes:
+        console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync")
         return
-    _print_outcomes(reports)
+    problems = sum(1 for change in changes if change.unresolved)
+    header = f"{len(changes) - problems} change(s)"
+    if problems:
+        header += f", {problems} problem(s)"
+    console.print(f"[bold]{title}[/bold] — {header}:")
+    for change in changes:
+        console.print(f"  {escape(change.describe())}", soft_wrap=True)
 
-    # Name the repos, as `plan`'s roll-up does. A partially-applied fleet is the state an
-    # operator most needs to size, and a bare count doesn't say which repos to re-run.
+
+def _print_plans(plans: list[Plan]) -> None:
+    for item in plans:
+        _print_changes(item.title, item.changes)
+
+
+def _report_plans(plans: list[Plan], noun: str) -> None:
+    """Print the change count, then exit non-zero if any plan has a problem."""
+    total = sum(len(item.actionable) for item in plans)
+    console.print(f"\n{total} change(s) across {len(plans)} {noun}(s).")
+    unhealthy = [item for item in plans if item.problems]
+    if unhealthy:
+        problems = sum(len(item.problems) for item in unhealthy)
+        names = ", ".join(item.title for item in unhealthy)
+        msg = f"{problems} problem(s) in {len(unhealthy)} {noun}(s) ({names}) — see the ! lines."
+        raise _fail(msg)
+
+
+def _apply(plans: list[Plan], noun: str, *, yes: bool) -> None:
+    """Write every plan that has no problem, then report and exit non-zero on any shortfall.
+
+    A plan with a problem, or whose payloads won't resolve, is skipped; a failed write costs
+    only itself. Shared by repo ``apply`` and the ``projects`` writers.
+    """
+    with _api_errors():
+        ready: list[Plan] = []
+        skipped: list[str] = []
+        for item in plans:
+            reason = preflight_plan(item)
+            if reason is None:
+                ready.append(item)
+            else:
+                skipped.append(item.title)
+                _detail(f"[yellow]skipped[/yellow] {escape(item.title)}", reason)
+        writable = [item for item in ready if item.actionable]
+        total = sum(len(item.actionable) for item in writable)
+        if not writable and not skipped:
+            console.print("\n[green]nothing to do[/green]")
+            return
+        if total and not yes and not typer.confirm(f"\nApply {total} change(s)?"):
+            msg = "aborted"
+            raise _fail(msg)
+        reports: list[ApplyReport] = []
+        try:
+            for item in writable:
+                reports.append(ApplyReport(item.title))
+                apply_plan(item, reports[-1])
+        except BaseException:
+            _print_outcomes(reports, noun)
+            _print_interrupted(writable, reports)
+            raise
+    _print_outcomes(reports, noun)
+    failed = [report for report in reports if report.failed]
     parts = []
-    failed = sum(len(report.failed) for report in reports)
     if failed:
-        broken = sorted({report.repo_name for report in reports if report.failed})
-        parts.append(
-            f"{failed} change(s) failed across {len(broken)} repo(s) ({', '.join(broken)})"
-        )
+        count = sum(len(report.failed) for report in failed)
+        names = ", ".join(report.title for report in failed)
+        parts.append(f"{count} change(s) failed in {len(failed)} {noun}(s) ({names})")
     if skipped:
-        parts.append(f"{len(skipped)} repo(s) skipped ({', '.join(name for name, _ in skipped)})")
+        parts.append(f"{len(skipped)} skipped ({', '.join(skipped)})")
     if parts:
         raise _fail("; ".join(parts) + ".")
 
 
-def _print_outcomes(reports: list[ApplyReport]) -> None:
-    """Print how many writes landed, then each failed write with its reason."""
+def _print_outcomes(reports: list[ApplyReport], noun: str) -> None:
     applied = sum(len(report.applied) for report in reports)
     if applied:
-        applied_repos = sum(1 for report in reports if report.applied)
-        console.print(
-            f"\n[green]✓ applied {applied} change(s) across {applied_repos} repo(s)[/green]"
-        )
-
+        landed = sum(1 for report in reports if report.applied)
+        console.print(f"\n[green]✓ applied {applied} change(s) in {landed} {noun}(s)[/green]")
     for report in reports:
         for change, error in report.failed:
-            _detail(
-                f"[red]failed[/red] {escape(report.repo_name)} {escape(change.target)}",
-                error,
+            _detail(f"[red]failed[/red] {escape(report.title)} {escape(change.target)}", error)
+
+
+def _print_interrupted(writable: list[Plan], reports: list[ApplyReport]) -> None:
+    """After an interruption, name the plan it stopped in and the plans never reached."""
+    if reports:
+        current, report = writable[len(reports) - 1], reports[-1]
+        left = len(current.actionable) - len(report.applied) - len(report.failed)
+        if left:
+            err_console.print(
+                f"[yellow]not finished[/yellow]: {escape(current.title)} "
+                f"({left} change(s) not confirmed)",
+                soft_wrap=True,
             )
+    unreached = [item.title for item in writable[len(reports) :]]
+    if unreached:
+        err_console.print(
+            f"[yellow]not reached[/yellow]: {escape(', '.join(unreached))}", soft_wrap=True
+        )
+
+
+def _targets(config_dir: Path, repo: str | None) -> list[tuple[str, Config]]:
+    """Every managed repo paired with the settings of the file that lists it."""
+    try:
+        fleet = load_fleet(config_dir)
+    except ConfigError as exc:
+        raise _fail(str(exc)) from exc
+    targets = [(name, item.config) for item in fleet for name in item.config.repos]
+    if repo is None:
+        return targets
+    selected = [target for target in targets if target[0] == repo]
+    if not selected:
+        msg = f"repo {repo!r} not found in any config file in {config_dir}"
+        raise _fail(msg)
+    return selected
+
+
+def _plans(
+    targets: list[tuple[str, Config]], token: str | None, *, force_secrets: bool
+) -> list[Plan]:
+    with _api_errors():
+        get_client(token)  # a missing or malformed token fails once, here, not per repo
+        return plan_repos(lambda: get_client(token), targets, force_secrets=force_secrets)
 
 
 @app.command()
-def validate(config: _ConfigOpt) -> None:
-    """Validate the config file without contacting GitHub."""
-    loaded = _load(config)
-    console.print(f"[green]✓[/green] {config} is valid ({len(loaded.repos)} repo(s))")
+def validate(config_dir: _ConfigDirOpt = Path("config")) -> None:
+    """Validate every config file without contacting GitHub."""
+    targets = _targets(config_dir, None)
+    console.print(f"[green]✓[/green] {escape(str(config_dir))} is valid ({len(targets)} repo(s))")
 
 
 @app.command(name="list-repos")
@@ -308,20 +274,10 @@ def list_repos(
     config_dir: _ConfigDirOpt = Path("config"),
     output_format: _ReposFormatOpt = ReposFormat.lines,
 ) -> None:
-    """List the managed-repo fleet: the union of every ``config/*.yml`` ``repos:`` list.
-
-    No network access — reads the configs only. The ``names`` format prints a single
-    comma-separated line of bare repo names, sized to scope the central Renovate runner's
-    GitHub App token to exactly the fleet (``repositories:``), so the token itself — not a
-    soft filter — is the boundary on which repos Renovate can touch.
-    """
-    # Plain stdout (not the rich console): keep machine output unwrapped and unstyled so a
-    # long line survives a narrow CI terminal intact.
+    """List every managed repo. Reads the config files only."""
+    # Plain stdout, not the rich console: machine output must stay unwrapped and unstyled.
     try:
         if output_format is ReposFormat.names:
-            # Bare names for a scoped App token's owner-relative `repositories:`; fleet_repo_names
-            # enforces the single-owner precondition (a GitHub App token is per-owner) and is the
-            # same derivation apply/plan's token mint uses.
             typer.echo(",".join(fleet_repo_names(config_dir)))
         else:
             for repo in fleet_repos(config_dir):
@@ -332,96 +288,35 @@ def list_repos(
 
 @app.command()
 def plan(
-    config: _ConfigOpt,
+    config_dir: _ConfigDirOpt = Path("config"),
     repo: _RepoOpt = None,
     token: _TokenOpt = None,
     *,
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
-    """Show the changes needed to reconcile each repo (no writes).
-
-    Every repo is planned independently: one that can't be read contributes a `!` line and the
-    rest still print their diff.
-    """
-    selected = _select(_load(config), repo)
-    plans = _plans(selected, token, force_secrets=force_secrets)
-    for repo_plan in plans:
-        _print_plan(repo_plan)
-    total = sum(len(item.actionable) for item in plans)
-    console.print(f"\n{total} change(s) across {len(plans)} repo(s).")
-    # A value that wouldn't resolve, or a domain that wouldn't read, is shown as a `!` line above
-    # rather than aborting the run; roll it up here and exit non-zero so it's still a hard
-    # failure — isolating a fault reports it differently, it doesn't forgive it.
-    unhealthy = [item for item in plans if item.problems]
-    if unhealthy:
-        problems = sum(len(item.problems) for item in unhealthy)
-        names = ", ".join(item.repo_name for item in unhealthy)
-        msg = (
-            f"{problems} problem(s) across {len(unhealthy)} repo(s) ({names}) "
-            f"— see the ! line(s) above."
-        )
-        raise _fail(msg)
+    """Show the changes needed to reconcile every managed repo (no writes)."""
+    plans = _plans(_targets(config_dir, repo), token, force_secrets=force_secrets)
+    _print_plans(plans)
+    _report_plans(plans, "repo")
 
 
 @app.command()
 def apply(
-    config: _ConfigOpt,
+    config_dir: _ConfigDirOpt = Path("config"),
     repo: _RepoOpt = None,
     token: _TokenOpt = None,
     *,
     yes: _YesOpt = False,
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
-    """Apply the planned changes to GitHub.
+    """Apply the planned changes to every managed repo.
 
-    Each repo stands alone. One that couldn't be fully planned, or whose payloads won't resolve,
-    is skipped and reported while every healthy repo still applies; a failed write costs only
-    that change. Anything short of a clean sweep exits non-zero.
+    A repo with a problem is skipped and a failed write costs only itself; anything short of a
+    clean run exits non-zero.
     """
-    selected = _select(_load(config), repo)
-    plans = _plans(selected, token, force_secrets=force_secrets)
-    for repo_plan in plans:
-        _print_plan(repo_plan)
-
-    # preflight_plan and apply_plan isolate every per-repo failure, but deliberately let
-    # client.FLEET_FATAL through; _api_errors renders that as the run's single `error:` line.
-    with _api_errors():
-        ready, skipped = _partition(plans)
-        # Disclose every held-back repo before asking. The prompt's count covers only what will
-        # actually be written, so an undisclosed skip would make it silently disagree with the
-        # diff the operator just read.
-        _report_skipped(skipped)
-        total = sum(len(item.actionable) for item in ready)
-        if total and not yes and not typer.confirm(f"\nApply {total} change(s)?"):
-            msg = "aborted"
-            raise _fail(msg)
-        writable = [item for item in ready if item.actionable]
-        reports: list[ApplyReport] = []
-        try:
-            for item in writable:
-                reports.append(ApplyReport(item.repo_name))
-                apply_plan(item, reports[-1])
-        except BaseException:
-            # Interrupted (Ctrl-C, or a condition that stops the run): say which writes already
-            # landed, what's left of the repo it stopped in, and which repos were never reached,
-            # before the interruption surfaces.
-            _print_outcomes(reports)
-            if reports:
-                current, report = writable[len(reports) - 1], reports[-1]
-                left = len(current.actionable) - len(report.applied) - len(report.failed)
-                if left:
-                    err_console.print(
-                        f"[yellow]not finished[/yellow]: {escape(current.repo_name)} "
-                        f"({left} change(s) not confirmed)",
-                        soft_wrap=True,
-                    )
-            unreached = [item.repo_name for item in writable[len(reports) :]]
-            if unreached:
-                err_console.print(
-                    f"[yellow]not reached[/yellow]: {escape(', '.join(unreached))}", soft_wrap=True
-                )
-            raise
-        _report_apply(reports, skipped)
+    plans = _plans(_targets(config_dir, repo), token, force_secrets=force_secrets)
+    _print_plans(plans)
+    _apply(plans, "repo", yes=yes)
 
 
 projects_app = typer.Typer(
@@ -466,7 +361,7 @@ def _board_label(desired: ProjectsConfig, number: int | None) -> str:
 
 
 @projects_app.command("validate")
-def projects_validate(config: _ProjectsConfigOpt = Path("config/projects.yaml")) -> None:
+def projects_validate(config: _ProjectsConfigOpt = Path("config/projects.yml")) -> None:
     """Validate the projects board config without contacting GitHub."""
     loaded = _load_projects(config)
     console.print(
@@ -477,35 +372,28 @@ def projects_validate(config: _ProjectsConfigOpt = Path("config/projects.yaml"))
 
 @projects_app.command("plan")
 def projects_plan(
-    config: _ProjectsConfigOpt = Path("config/projects.yaml"),
+    config: _ProjectsConfigOpt = Path("config/projects.yml"),
     token: _TokenOpt = None,
 ) -> None:
     """Show the changes needed to reconcile the board (no writes)."""
     label, changes = _project_changes(config, token)
-    _print_changes(label, changes)
-    problems = [change for change in changes if change.unresolved]
-    console.print(f"\n{len(changes) - len(problems)} change(s).")
-    # Exit non-zero on a diagnostic, as the per-repo `plan` does — otherwise a board
-    # that can never reach desired state still reports success.
-    if problems:
-        msg = f"{len(problems)} problem(s) — see the ! line(s) above."
-        raise _fail(msg)
+    plans = [Plan(label, changes)]
+    _print_plans(plans)
+    _report_plans(plans, "board")
 
 
 @projects_app.command("apply")
 def projects_apply(
-    config: _ProjectsConfigOpt = Path("config/projects.yaml"),
+    config: _ProjectsConfigOpt = Path("config/projects.yml"),
     token: _TokenOpt = None,
     *,
     yes: _YesOpt = False,
 ) -> None:
     """Apply the board changes to GitHub, creating the board first if it doesn't exist."""
     label, changes = _project_changes(config, token)
-    _print_changes(label, changes)
-    # Inside _api_errors because a board create resolves GitHub state *during* apply — unlike
-    # a field mutation, its closure can raise ProjectError, which would otherwise traceback.
-    with _api_errors():
-        _apply_changes(changes, yes=yes)
+    plans = [Plan(label, changes)]
+    _print_plans(plans)
+    _apply(plans, "board", yes=yes)
 
 
 # The roadmap automations (status / reconcile / insights) all read the board once, sharing
@@ -526,7 +414,7 @@ def _load_board(config: Path, token: str | None) -> tuple[GraphQLClient, Board]:
 
 @projects_app.command("status")
 def projects_status(
-    config: _ProjectsConfigOpt = Path("config/projects.yaml"),
+    config: _ProjectsConfigOpt = Path("config/projects.yml"),
     token: _TokenOpt = None,
     *,
     dry_run: _DryRunOpt = False,
@@ -537,10 +425,7 @@ def projects_status(
     """Post a weekly roadmap status update (deterministic health label + narrative)."""
     today = dt.datetime.now(tz=dt.UTC).date()
     gql, board = _load_board(config, token)
-    # Fail loud on an empty/misconfigured board rather than stamping a bogus "COMPLETE / 0
-    # open" update on it (#135): a board with no issue/PR items — genuinely empty, freshly
-    # created, all-draft, or pointed at the wrong number — is a failure, not a finished
-    # roadmap. This gates even --force and --dry-run, since it's never a valid state to post.
+    # A board with no issue/PR items is misconfigured, not finished; never post "COMPLETE" for it.
     if not any(item.number is not None for item in board.items):
         msg = f"board {board.title} has no issues/PRs — refusing to post a status update"
         raise _fail(msg)
@@ -561,7 +446,7 @@ def projects_status(
 
 @projects_app.command("reconcile")
 def projects_reconcile(
-    config: _ProjectsConfigOpt = Path("config/projects.yaml"),
+    config: _ProjectsConfigOpt = Path("config/projects.yml"),
     token: _TokenOpt = None,
     *,
     yes: _YesOpt = False,
@@ -585,15 +470,15 @@ def projects_reconcile(
     archive = None if archive_after_days < 0 else archive_after_days
     changes = plan_reconcile(gql, board, today, archive_after_days=archive)
 
-    _print_changes(board.title, changes)
-    if dry_run or not changes:
-        return
-    _apply_changes(changes, yes=yes)
+    plans = [Plan(board.title, changes)]
+    _print_plans(plans)
+    if not dry_run:
+        _apply(plans, "board", yes=yes)
 
 
 @projects_app.command("insights")
 def projects_insights(
-    config: _ProjectsConfigOpt = Path("config/projects.yaml"),
+    config: _ProjectsConfigOpt = Path("config/projects.yml"),
     token: _TokenOpt = None,
     output: Annotated[
         Path, typer.Option("--output", "-o", help="Where to write the insights SVG.")

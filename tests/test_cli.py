@@ -6,72 +6,123 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from github import BadCredentialsException, GithubException
 from typer.testing import CliRunner
 
-from repo_management import cli
+from repo_management import cli, reconciler
 from repo_management.changes import Action, Change
-from repo_management.config import Config, ConfigError
+from repo_management.config import ConfigError
 from repo_management.managers.projects import AmbiguousProjectError, ProjectNotFoundError
-from repo_management.reconciler import ApplyReport, RepoPlan
+from repo_management.reconciler import Plan
 from repo_management.roadmap import BoardItem, StatusFieldInfo
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from repo_management.config import Config
 
 runner = CliRunner()
 
 VALID = "repos:\n  - owner/repo\n"
+FLEET = "repos:\n  - owner/alpha\n  - owner/beta\n  - owner/gamma\n"
 
 
 def write(tmp_path: Path, text: str = VALID) -> Path:
-    """Write a config file and return its path."""
-    path = tmp_path / "config.yaml"
-    path.write_text(text, encoding="utf-8")
-    return path
+    """Write ``config.yml`` into ``tmp_path`` and return the config directory."""
+    (tmp_path / "config.yml").write_text(text, encoding="utf-8")
+    return tmp_path
 
 
 def _change() -> Change:
     return Change("settings", Action.UPDATE, "description", "old", "new", lambda: None)
 
 
-def _stub_apply(recorder: list[str]) -> Callable[[RepoPlan, ApplyReport], None]:
-    """Stand in for ``apply_plan``: record the repo and report every change as applied."""
+def _label(name: str, writes: list[str] | None = None) -> Change:
+    """A label creation that records its write into ``writes``."""
+    log = writes if writes is not None else []
+    return Change("labels", Action.CREATE, f"label:{name}", None, name, lambda: log.append(name))
 
-    def _apply(plan: RepoPlan, report: ApplyReport) -> None:
-        recorder.append(plan.repo_name)
-        report.applied.extend(plan.actionable)
 
-    return _apply
+def _rejected(target: str) -> Change:
+    """A write GitHub refuses with a 403."""
+
+    def _raise() -> None:
+        raise GithubException(403, {"message": "Upgrade to GitHub Pro"})
+
+    return Change("labels", Action.CREATE, target, None, "x", _raise)
+
+
+def _github(
+    monkeypatch: pytest.MonkeyPatch,
+    repos: dict[str, list[Change] | Exception],
+    *,
+    unreachable: Sequence[str] = (),
+) -> list[str]:
+    """Replace only the GitHub boundary: client creation, repo fetch, and the managers.
+
+    ``repos`` maps each repo to the changes its (single, fake) manager plans or the exception it
+    raises. A repo in ``unreachable`` can't be fetched. Returns the names fetched, in call order.
+    """
+    fetched: list[str] = []
+
+    def fetch(_client: object, name: str) -> str:
+        fetched.append(name)
+        if name in unreachable:
+            msg = f"cannot access repository {name!r}"
+            raise ConfigError(msg)
+        return name
+
+    class _Manager:
+        domain = "labels"
+
+        def plan(self, repo: str, _desired: object) -> list[Change]:
+            outcome = repos[repo]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(reconciler, "get_repo", fetch)
+    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [_Manager()])
+    return fetched
+
+
+def _stub_plans(monkeypatch: pytest.MonkeyPatch, plans: list[Plan]) -> None:
+    """Make plan_repos return ``plans`` as-is, for tests of how the CLI presents them."""
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "plan_repos", lambda _connect, _targets, **_kw: plans)
+
+
+def _args(command: str, config_dir: Path, *extra: str) -> list[str]:
+    return [command, "--config-dir", str(config_dir), *extra]
 
 
 def test_validate_ok(tmp_path: Path) -> None:
-    """Validate reports a valid config."""
-    result = runner.invoke(cli.app, ["validate", "--config", str(write(tmp_path))])
+    """Validate reports a valid config directory."""
+    result = runner.invoke(cli.app, _args("validate", write(tmp_path)))
     assert result.exit_code == 0
     assert "valid" in result.stdout
 
 
 def test_validate_bad(tmp_path: Path) -> None:
     """Validate exits non-zero on an invalid config."""
-    path = write(tmp_path, "repos:\n  - nope\n")
-    result = runner.invoke(cli.app, ["validate", "--config", str(path)])
+    result = runner.invoke(cli.app, _args("validate", write(tmp_path, "repos:\n  - nope\n")))
     assert result.exit_code == 1
 
 
 def test_plan_shows_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Plan prints the changes returned by the reconciler."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [_change()])]
-    )
+    """Plan prints each repo's changes and the total."""
+    _github(monkeypatch, {"owner/repo": [_change()]})
 
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert result.exit_code == 0
     assert "description" in result.stdout
-    assert "1 change(s)" in result.stdout
+    assert "1 change(s) across 1 repo(s)." in result.stdout
 
 
 def test_plan_prints_brackets_in_a_change_literally(
@@ -86,371 +137,503 @@ def test_plan_prints_brackets_in_a_change_literally(
         "refs/heads/[a-z]*",
         lambda: None,
     )
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [change])]
-    )
+    _github(monkeypatch, {"owner/repo": [change]})
 
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert "refs/heads/[a-z]*" in result.stdout
 
 
 def test_plan_in_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Plan reports an in-sync repo."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [])])
+    _github(monkeypatch, {"owner/repo": []})
 
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert result.exit_code == 0
     assert "in sync" in result.stdout
+    assert "0 change(s) across 1 repo(s)." in result.stdout
 
 
-def test_plan_repo_filter_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Plan with a matching --repo narrows to that repo."""
-    seen: list[int] = []
+def test_plan_repo_filter_plans_only_the_named_repo_across_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--repo picks one repo out of whichever file lists it and touches no other repo."""
+    (tmp_path / "a.yml").write_text("repos:\n  - owner/one\n  - owner/two\n", encoding="utf-8")
+    (tmp_path / "b.yml").write_text("repos:\n  - owner/three\n", encoding="utf-8")
+    fetched = _github(monkeypatch, {"owner/three": [_change()]})
 
-    def _capture(_client: object, cfg: Config, **_kw: object) -> list[RepoPlan]:
-        seen.append(len(cfg.repos))
-        return [RepoPlan("owner/repo", [])]
-
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_config", _capture)
-    path = write(tmp_path, "repos:\n  - owner/repo\n  - owner/other\n")
-
-    result = runner.invoke(cli.app, ["plan", "--config", str(path), "--repo", "owner/repo"])
+    result = runner.invoke(cli.app, _args("plan", tmp_path, "--repo", "owner/three"))
 
     assert result.exit_code == 0
-    assert seen == [1]
+    assert fetched == ["owner/three"]
+    assert "1 change(s) across 1 repo(s)." in result.stdout
 
 
-def test_plan_repo_filter_not_found(tmp_path: Path) -> None:
-    """Plan with an unknown --repo exits non-zero."""
-    result = runner.invoke(
-        cli.app,
-        ["plan", "--config", str(write(tmp_path)), "--repo", "other/repo"],
-    )
+def test_plan_repo_filter_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown --repo exits non-zero before contacting GitHub."""
+    fetched = _github(monkeypatch, {})
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path), "--repo", "other/repo"))
+
     assert result.exit_code == 1
+    assert "not found in any config file" in result.stderr
+    assert fetched == []
+
+
+def test_a_repo_listed_in_two_files_errors_before_any_github_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repo in two applied files has ambiguous settings, so the run stops before GitHub."""
+    (tmp_path / "a.yml").write_text("repos:\n  - owner/dup\n", encoding="utf-8")
+    (tmp_path / "b.yml").write_text("repos:\n  - owner/dup\n", encoding="utf-8")
+    clients: list[str | None] = []
+    fetched = _github(monkeypatch, {})
+    monkeypatch.setattr(cli, "get_client", clients.append)
+
+    for command in ("plan", "apply"):
+        result = runner.invoke(
+            cli.app,
+            _args(command, tmp_path, "--yes") if command == "apply" else _args(command, tmp_path),
+        )
+        assert result.exit_code == 1
+        assert "owner/dup is listed in both" in result.stderr
+
+    assert clients == []
+    assert fetched == []
 
 
 def test_plan_token_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing token surfaces as a non-zero exit."""
+    """A missing token surfaces as a non-zero exit with its message."""
 
     def _raise(_token: str | None) -> object:
         msg = "no GitHub token"
         raise ConfigError(msg)
 
     monkeypatch.setattr(cli, "get_client", _raise)
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
+
     assert result.exit_code == 1
+    assert "error: no GitHub token" in result.stderr
 
 
 def test_plan_github_error_is_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A GithubException during planning exits cleanly, not with a traceback."""
+    """A GithubException escaping the planner exits cleanly, not with a traceback."""
 
-    def _raise(_client: object, _cfg: Config, **_kw: object) -> list[RepoPlan]:
+    def _raise(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
         raise GithubException(403, {"message": "rate limited"}, None)
 
     monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_config", _raise)
+    monkeypatch.setattr(cli, "plan_repos", _raise)
 
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "error: GitHub API error" in result.stderr
 
 
-def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("command", ["plan", "apply"])
+def test_an_unexpected_exception_prints_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    """A run stopped partway still says which writes landed and which repos it never reached.
+    """An exception type no handler anticipates prints `error: <Type>: ...`, never a traceback."""
 
-    Through the real apply_plan: the token dies on owner/beta's second write, after owner/alpha
-    and owner/beta's first write already landed, and owner/gamma is never attempted.
-    """
-    written: list[str] = []
+    def _raise(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
+        msg = "unexpected shape"
+        raise KeyError(msg)
 
-    def _dead_token() -> None:
-        raise BadCredentialsException(401, {"message": "Bad credentials"})
-
-    def _write(name: str) -> Change:
-        return Change(
-            "labels", Action.CREATE, f"label:{name}", None, name, lambda: written.append(name)
-        )
-
-    expired = Change("labels", Action.CREATE, "label:b2", None, "b2", _dead_token)
-    plans = [
-        RepoPlan("owner/alpha", [_write("a")]),
-        RepoPlan("owner/beta", [_write("b1"), expired]),
-        RepoPlan("owner/gamma", [_write("c")]),
-    ]
     monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_config", lambda _c, _cfg, **_kw: plans)
+    monkeypatch.setattr(cli, "plan_repos", _raise)
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
+    extra = ["--yes"] if command == "apply" else []
+    result = runner.invoke(cli.app, _args(command, write(tmp_path), *extra))
 
     assert result.exit_code == 1
-    assert result.exception is None or isinstance(result.exception, SystemExit)  # no traceback
-    assert written == ["a", "b1"]
-    assert "✓ applied 2 change(s) across 2 repo(s)" in result.stdout
-    assert "not finished: owner/beta (1 change(s) not confirmed)" in result.stderr
-    assert "not reached: owner/gamma" in result.stderr
-    assert "error: GitHub API error: {'message': 'Bad credentials'}" in result.stderr
+    assert "error: KeyError: 'unexpected shape'" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
-def test_apply_with_yes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Apply --yes applies without prompting."""
-    applied: list[str] = []
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [_change()])]
-    )
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(applied))
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
-
-    assert result.exit_code == 0
-    assert applied == ["owner/repo"]
-    assert "applied 1 change(s)" in result.stdout
-
-
-def test_apply_force_secrets_threads_through(
+def test_plan_prints_every_repo_when_one_fails_then_exits_non_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--force-secrets reaches plan_config; without it the flag defaults to False."""
-    seen: list[bool] = []
-
-    def _capture(_client: object, _cfg: Config, *, force_secrets: bool = False) -> list[RepoPlan]:
-        seen.append(force_secrets)
-        return [RepoPlan("owner/repo", [])]
-
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_config", _capture)
-
-    path = str(write(tmp_path))
-    assert runner.invoke(cli.app, ["apply", "--config", path, "--yes"]).exit_code == 0
-    assert (
-        runner.invoke(cli.app, ["apply", "--config", path, "--yes", "--force-secrets"]).exit_code
-        == 0
+    """A repo that can't be read gets a `!` line; every other repo's diff is still printed."""
+    _github(
+        monkeypatch,
+        {"owner/alpha": [_label("a")], "owner/gamma": [_label("c"), _label("d")]},
+        unreachable=["owner/beta"],
     )
-    assert seen == [False, True]
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path, FLEET)))
+
+    assert result.exit_code == 1
+    assert "label:a" in result.stdout
+    assert "label:c" in result.stdout  # the repo after the failure still planned
+    assert "label:d" in result.stdout
+    assert "cannot access repository 'owner/beta'" in result.stdout
+    assert "3 change(s) across 3 repo(s)." in result.stdout
+    assert "1 problem(s) in 1 repo(s) (owner/beta) — see the ! lines." in result.stderr
 
 
-def _diagnostic() -> Change:
-    def _raise() -> None:
-        msg = "a diagnostic must never be applied"
-        raise AssertionError(msg)
+def test_plan_isolates_a_failing_manager_within_a_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A manager that raises is reported against its repo as a `!` line, and the run fails."""
+    _github(monkeypatch, {"owner/alpha": TypeError("expected a file")})
 
-    return Change("variables", Action.UPDATE, "variable:REGION", None, None, _raise, error="unset")
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path, "repos:\n  - owner/alpha\n")))
+
+    assert result.exit_code == 1
+    assert "TypeError: expected a file" in result.stdout
+    assert "1 problem(s) in 1 repo(s) (owner/alpha)" in result.stderr
 
 
 def test_plan_hard_errors_on_unresolved_but_shows_the_rest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Plan prints every resolvable line, then exits non-zero because a value is unresolved."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [_change(), _diagnostic()])],
-    )
+    unresolved = Change.diagnostic("variables", "variable:REGION", "unset")
+    _stub_plans(monkeypatch, [Plan("owner/repo", [_change(), unresolved])])
 
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert result.exit_code == 1
     assert "description" in result.stdout  # the resolvable change still shows
-    # The `!` diagnostic line renders with target + error (Rich eats the [domain] tag on every
-    # line, diagnostics and ordinary changes alike — a pre-existing display quirk, not this fix's).
     assert "variable:REGION: unset" in result.stdout
-    assert "1 change(s)" in result.stdout  # the diagnostic isn't counted as a change
-    assert "1 problem(s) across 1 repo(s) (owner/repo)" in result.stderr
+    assert "1 change(s) across 1 repo(s)." in result.stdout  # the diagnostic isn't a change
+    assert "1 problem(s) in 1 repo(s) (owner/repo) — see the ! lines." in result.stderr
 
 
-def test_apply_skips_a_repo_whose_value_is_unresolved(
+def test_plan_rollup_escapes_a_repo_name_carrying_markup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A repo whose plan carries an unresolved value is skipped, not written to."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [_diagnostic()])]
-    )
-    called: list[str] = []
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(called))
+    """A repo name with brackets must survive the roll-up, not be eaten as Rich markup."""
+    name = "owner/re[po]"
+    _stub_plans(monkeypatch, [Plan(name, [Change.diagnostic("repo", name, "unreachable")])])
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert result.exit_code == 1
-    assert "skipped" in result.stderr
-    assert "owner/repo" in result.stderr
-    assert called == []  # nothing was applied
+    assert name in result.stderr
 
 
-def test_apply_preflight_refuses_missing_secret_with_zero_writes(
+def test_plan_prints_a_diagnostic_traceback_unwrapped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A secret whose value can't be resolved skips that repo before any write (preflight pass).
+    """A `!` line carrying a traceback prints one frame per line, as apply's failures do."""
+    frame = '  File "/a/very/long/path/' + "x" * 120 + '/codeowners.py", line 1, in plan'
+    diagnostic = Change.diagnostic("codeowners", "plan", f"TypeError: boom\nTraceback:\n{frame}")
+    _stub_plans(monkeypatch, [Plan("owner/alpha", [diagnostic])])
 
-    Secret values resolve lazily at the write, so they never become plan-time diagnostics; the
-    preflight pass is what keeps a repo's writes all-or-nothing for them.
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
+
+    assert result.exit_code == 1
+    assert frame in result.stdout.splitlines()
+
+
+def test_an_error_message_with_brackets_prints_intact(tmp_path: Path) -> None:
+    """A `[...]` in an error is text, not Rich markup — it must neither vanish nor crash."""
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path), "--repo", "owner/x[/y]"))
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "owner/x[/y]" in result.stderr
+
+
+def test_apply_writes_every_change_and_exits_zero_on_a_clean_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clean apply writes every repo's changes, reports them, and exits 0."""
+    writes: list[str] = []
+    _github(
+        monkeypatch,
+        {
+            "owner/alpha": [_label("a1", writes), _label("a2", writes)],
+            "owner/beta": [_label("b", writes)],
+        },
+    )
+
+    result = runner.invoke(
+        cli.app,
+        _args("apply", write(tmp_path, "repos:\n  - owner/alpha\n  - owner/beta\n"), "--yes"),
+    )
+
+    assert result.exit_code == 0
+    assert sorted(writes) == ["a1", "a2", "b"]
+    assert "✓ applied 3 change(s) in 2 repo(s)" in result.stdout
+    assert result.stderr == ""
+
+
+def test_apply_force_secrets_threads_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--force-secrets reaches the planner; without it the flag is False."""
+    seen: list[bool] = []
+
+    def _capture(_connect: object, _targets: object, *, force_secrets: bool = False) -> list[Plan]:
+        seen.append(force_secrets)
+        return [Plan("owner/repo", [])]
+
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "plan_repos", _capture)
+    config_dir = write(tmp_path)
+
+    assert runner.invoke(cli.app, _args("apply", config_dir, "--yes")).exit_code == 0
+    assert (
+        runner.invoke(cli.app, _args("apply", config_dir, "--yes", "--force-secrets")).exit_code
+        == 0
+    )
+    assert seen == [False, True]
+
+
+def test_plan_hands_each_repo_its_own_files_settings_to_the_planner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each target pairs a repo with the settings of the file that lists it."""
+    (tmp_path / "a.yml").write_text(
+        "repos:\n  - owner/one\nsettings:\n  description: first\n", encoding="utf-8"
+    )
+    (tmp_path / "b.yml").write_text(
+        "repos:\n  - owner/two\nsettings:\n  description: second\n", encoding="utf-8"
+    )
+    seen: dict[str, str | None] = {}
+
+    def _capture(_connect: object, targets: list[tuple[str, Config]], **_kw: object) -> list[Plan]:
+        for name, config in targets:
+            assert config.settings is not None
+            seen[name] = config.settings.description
+        return [Plan(name, []) for name, _ in targets]
+
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "plan_repos", _capture)
+
+    result = runner.invoke(cli.app, _args("plan", tmp_path))
+
+    assert result.exit_code == 0
+    assert seen == {"owner/one": "first", "owner/two": "second"}
+
+
+def test_apply_skips_a_repo_with_a_problem_and_writes_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repo with a problem is skipped and named; healthy repos are written; the run fails."""
+    writes: list[str] = []
+    _github(
+        monkeypatch,
+        {"owner/alpha": [_label("a", writes)], "owner/gamma": [_label("c", writes)]},
+        unreachable=["owner/beta"],
+    )
+
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path, FLEET), "--yes"))
+
+    assert sorted(writes) == ["a", "c"]
+    assert "✓ applied 2 change(s) in 2 repo(s)" in result.stdout
+    assert "skipped owner/beta: 1 problem(s) — see the ! line(s) above" in result.stderr
+    assert "error: 1 skipped (owner/beta)." in result.stderr
+    assert result.exit_code == 1
+
+
+def test_apply_names_a_skipped_repo_before_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The skipped repo is disclosed before the confirmation, and the prompt counts only writes."""
+    writes: list[str] = []
+    _github(monkeypatch, {"owner/alpha": [_label("a", writes)]}, unreachable=["owner/beta"])
+
+    result = runner.invoke(
+        cli.app,
+        _args("apply", write(tmp_path, "repos:\n  - owner/alpha\n  - owner/beta\n")),
+        input="n\n",
+    )
+
+    assert writes == []  # declined, so nothing was written
+    assert "skipped owner/beta" in result.stderr
+    assert "Apply 1 change(s)?" in result.stdout
+    assert result.exit_code == 1
+
+
+def test_apply_continues_after_a_failed_write_and_reports_it_at_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rejected write costs only itself: later writes in that repo and other repos still land."""
+    writes: list[str] = []
+    _github(
+        monkeypatch,
+        {
+            "owner/alpha": [_rejected("label:bad"), _label("a2", writes)],
+            "owner/beta": [_label("b", writes)],
+        },
+    )
+
+    result = runner.invoke(
+        cli.app,
+        _args("apply", write(tmp_path, "repos:\n  - owner/alpha\n  - owner/beta\n"), "--yes"),
+    )
+
+    assert writes == ["a2", "b"]
+    assert "✓ applied 2 change(s) in 2 repo(s)" in result.stdout
+    assert "failed owner/alpha label:bad: GithubException:" in result.stderr
+    assert "error: 1 change(s) failed in 1 repo(s) (owner/alpha)." in result.stderr
+    assert result.exit_code == 1
+
+
+def test_apply_rollup_names_the_repos_that_failed_and_were_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The roll-up names failed and skipped repos, so it says what to re-run."""
+    writes: list[str] = []
+    _github(
+        monkeypatch,
+        {
+            "owner/alpha": [_label("a", writes)],
+            "owner/beta": [_rejected("label:bad")],
+        },
+        unreachable=["owner/gamma"],
+    )
+
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path, FLEET), "--yes"))
+
+    assert writes == ["a"]
+    assert result.exit_code == 1
+    assert (
+        "error: 1 change(s) failed in 1 repo(s) (owner/beta); 1 skipped (owner/gamma)."
+        in result.stderr
+    )
+
+
+def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped partway says which writes landed and which repos it never reached.
+
+    The token dies on owner/beta's second write, after owner/alpha and owner/beta's first write
+    landed, and owner/gamma is never attempted.
     """
+    writes: list[str] = []
 
-    def _bad_preflight() -> None:
+    def _dead_token() -> None:
+        raise BadCredentialsException(401, {"message": "Bad credentials"})
+
+    expired = Change("labels", Action.CREATE, "label:b2", None, "b2", _dead_token)
+    _github(
+        monkeypatch,
+        {
+            "owner/alpha": [_label("a", writes)],
+            "owner/beta": [_label("b1", writes), expired],
+            "owner/gamma": [_label("c", writes)],
+        },
+    )
+
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path, FLEET), "--yes"))
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert writes == ["a", "b1"]
+    assert "✓ applied 2 change(s) in 2 repo(s)" in result.stdout
+    assert "not finished: owner/beta (1 change(s) not confirmed)" in result.stderr
+    assert "not reached: owner/gamma" in result.stderr
+    assert "error: GitHub API error: {'message': 'Bad credentials'}" in result.stderr
+
+
+def test_apply_skips_a_repo_whose_secret_value_cannot_be_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A secret whose value can't be resolved holds its repo back before any of its writes."""
+
+    def _missing_value() -> None:
         msg = "environment variable 'TOK_SRC' is not set or is empty"
         raise ConfigError(msg)
 
-    applied: list[str] = []
-    change = Change(
+    writes: list[str] = []
+    secret = Change(
         "secrets",
         Action.CREATE,
         "secret:TOK",
         None,
         "(set)",
-        lambda: applied.append("TOK"),
+        lambda: writes.append("TOK"),
         secret=True,
-        preflight=_bad_preflight,
+        preflight=_missing_value,
     )
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [change])]
-    )
-    ran: list[str] = []
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(ran))
+    _github(monkeypatch, {"owner/repo": [_label("a", writes), secret]})
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path), "--yes"))
 
     assert result.exit_code == 1
-    assert applied == []  # the write closure never ran
-    assert ran == []  # apply_plan never reached — the repo was held back before the write loop
+    assert writes == []  # not even the label landed
+    assert "skipped owner/repo" in result.stderr
     assert "TOK_SRC" in result.stderr
 
 
 def test_apply_nothing_to_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Apply on an in-sync repo does nothing."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [])])
-    called: list[str] = []
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(called))
+    """Apply on an in-sync repo writes nothing and says so."""
+    _github(monkeypatch, {"owner/repo": []})
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path), "--yes"))
 
     assert result.exit_code == 0
     assert "nothing to do" in result.stdout
-    assert called == []
 
 
 def test_apply_declined(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Declining the confirmation aborts with a non-zero exit."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [_change()])]
-    )
-    applied: list[str] = []
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(applied))
+    """Declining the confirmation aborts with a non-zero exit and no writes."""
+    writes: list[str] = []
+    _github(monkeypatch, {"owner/repo": [_label("a", writes)]})
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path))], input="n\n")
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path)), input="n\n")
 
     assert result.exit_code == 1
-    assert applied == []
+    assert writes == []
+    assert "error: aborted" in result.stderr
 
 
-FLEET = "repos:\n  - owner/alpha\n  - owner/beta\n  - owner/gamma\n"
+def test_failed_write_line_keeps_a_colon_delimited_target_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A target like `label:bug` prints literally, not as the emoji shortcode `:bug:`."""
+    _github(monkeypatch, {"owner/alpha": [_rejected("label:bug")]})
+
+    result = runner.invoke(
+        cli.app, _args("apply", write(tmp_path, "repos:\n  - owner/alpha\n"), "--yes")
+    )
+
+    assert "label:bug" in result.stderr
+    assert "🐛" not in result.stderr
 
 
-def _fleet_plans() -> list[RepoPlan]:
-    """Three repos where the middle one couldn't be read at all — the isolation case."""
-    return [
-        RepoPlan("owner/alpha", [_change()]),
-        RepoPlan(
-            "owner/beta",
-            [Change.diagnostic("repo", "owner/beta", "ConfigError: cannot access repository")],
+def test_apply_prints_a_failure_traceback_unwrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unexpected write failure's traceback prints one frame per line, never hard-wrapped."""
+    frame = '  File "/a/very/long/path/' + "x" * 120 + '/reconciler.py", line 1, in apply'
+    monkeypatch.setattr(
+        cli,
+        "apply_plan",
+        lambda _plan, report: report.failed.append(
+            (_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")
         ),
-        RepoPlan("owner/gamma", [_change()]),
-    ]
-
-
-def test_plan_shows_every_healthy_repo_despite_one_failing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A repo that can't be read gets a `!` line; the others still print their diff.
-
-    The original bug: the run aborted on the first failure, so a late failure discarded every
-    plan already computed and printed nothing but one error line.
-    """
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: _fleet_plans(),
     )
+    _github(monkeypatch, {"owner/repo": [_change()]})
 
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path, FLEET))])
-
-    assert result.exit_code == 1  # isolating a fault reports it differently, it doesn't forgive it
-    assert "owner/alpha" in result.stdout
-    assert "owner/gamma" in result.stdout  # the repo *after* the failure still planned
-    assert "2 change(s) across 3 repo(s)" in result.stdout
-    assert "1 problem(s) across 1 repo(s) (owner/beta)" in result.stderr
-
-
-def test_apply_applies_healthy_repos_and_skips_the_broken_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One unplannable repo is skipped and named; every healthy repo is still written."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: _fleet_plans(),
-    )
-    applied: list[str] = []
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(applied))
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
-
-    assert applied == ["owner/alpha", "owner/gamma"]  # the broken repo never reached a write
-    assert "applied 2 change(s) across 2 repo(s)" in result.stdout
-    assert "skipped" in result.stderr
-    assert "owner/beta" in result.stderr
-    assert result.exit_code == 1  # a skipped repo is still a failed run
-
-
-def test_apply_reports_a_failed_write_and_still_exits_non_zero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A write that fails is named against its repo and target, and reddens the run."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [_change()])]
-    )
-
-    def _failing(_plan: RepoPlan, report: ApplyReport) -> None:
-        report.failed.append((_change(), "GithubException: 403"))
-
-    monkeypatch.setattr(cli, "apply_plan", _failing)
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path), "--yes"))
 
     assert result.exit_code == 1
-    assert "failed" in result.stderr
-    assert "owner/alpha" in result.stderr
-    assert "description" in result.stderr  # the change's own target, not just the repo
-    assert "1 change(s) failed" in result.stderr
+    assert frame in result.stderr.splitlines()
 
 
 def _fleet(tmp_path: Path) -> Path:
     """Write a two-file config dir (one repo each) and return the directory."""
     (tmp_path / "a.yml").write_text("repos:\n  - owner/beta\n", encoding="utf-8")
     (tmp_path / "b.yml").write_text("repos:\n  - owner/alpha\n", encoding="utf-8")
-    # A *.yaml layer must be ignored (it is a base, not an applied config).
-    (tmp_path / "base.yaml").write_text("repos:\n  - owner/should-be-ignored\n", encoding="utf-8")
+    # A file without its own repos: is only a base, not an applied config.
+    (tmp_path / "base.yml").write_text("settings:\n  description: shared\n", encoding="utf-8")
     return tmp_path
 
 
 def test_list_repos_lines_sorted(tmp_path: Path) -> None:
-    """list-repos prints the union of *.yml repos, sorted, one per line, skipping *.yaml."""
+    """list-repos prints the applied files' repos, sorted, one per line, skipping base files."""
     result = runner.invoke(cli.app, ["list-repos", "--config-dir", str(_fleet(tmp_path))])
 
     assert result.exit_code == 0
@@ -519,7 +702,7 @@ TITLED_PROJECTS = (
 
 def write_projects(tmp_path: Path, text: str = PROJECTS) -> Path:
     """Write a projects board config file and return its path."""
-    path = tmp_path / "projects.yaml"
+    path = tmp_path / "projects.yml"
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -568,7 +751,50 @@ def test_projects_plan_shows_changes(tmp_path: Path, monkeypatch: pytest.MonkeyP
     _stub_manager(monkeypatch, [_change()])
     result = runner.invoke(cli.app, ["projects", "plan", "-c", str(write_projects(tmp_path))])
     assert result.exit_code == 0
-    assert "1 change(s)" in result.stdout
+    assert "1 change(s) across 1 board(s)." in result.stdout
+
+
+def test_projects_plan_with_a_problem_fails_naming_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A board plan carrying a diagnostic prints it, then fails naming the board."""
+    _stub_manager(monkeypatch, [Change.diagnostic("projects", "field:X", "cannot resolve")])
+    result = runner.invoke(cli.app, ["projects", "plan", "-c", str(write_projects(tmp_path))])
+    assert result.exit_code == 1
+    assert "field:X: cannot resolve" in result.stdout
+    assert "1 problem(s) in 1 board(s) (nivintw/#2) — see the ! lines." in result.stderr
+
+
+def test_projects_apply_skips_a_board_with_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A board whose plan has a problem is skipped with no writes, and the run fails."""
+    applied: list[bool] = []
+    _stub_manager(
+        monkeypatch,
+        [
+            Change("projects", Action.CREATE, "field:X", None, {}, lambda: applied.append(True)),
+            Change.diagnostic("projects", "field:Y", "cannot resolve"),
+        ],
+    )
+    result = runner.invoke(
+        cli.app, ["projects", "apply", "-c", str(write_projects(tmp_path)), "--yes"]
+    )
+    assert result.exit_code == 1
+    assert applied == []
+    assert "skipped nivintw/#2" in result.stderr
+    assert "1 skipped (nivintw/#2)." in result.stderr
+
+
+def test_projects_plan_unexpected_exception_prints_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unanticipated exception type from the board manager prints `error: <Type>: ...`."""
+    _stub_manager(monkeypatch, TypeError("bad payload"))
+    result = runner.invoke(cli.app, ["projects", "plan", "-c", str(write_projects(tmp_path))])
+    assert result.exit_code == 1
+    assert "error: TypeError: bad payload" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_projects_plan_in_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -589,7 +815,7 @@ def test_projects_apply_applies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
     assert result.exit_code == 0
     assert applied == [True]
-    assert "applied 1 change(s)" in result.stdout
+    assert "✓ applied 1 change(s) in 1 board(s)" in result.stdout
 
 
 def test_projects_apply_nothing_to_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -736,6 +962,7 @@ def test_projects_reconcile_applies(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     assert result.exit_code == 0
     assert applied == [True]
+    assert "✓ applied 1 change(s) in 1 board(s)" in result.stdout
 
 
 def test_projects_reconcile_in_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -778,10 +1005,12 @@ def test_projects_apply_github_error(tmp_path: Path, monkeypatch: pytest.MonkeyP
         cli.app, ["projects", "apply", "-c", str(write_projects(tmp_path)), "--yes"]
     )
     assert result.exit_code == 1
+    assert "failed nivintw/#2 field:X: GithubException:" in result.stderr
+    assert "1 change(s) failed in 1 board(s) (nivintw/#2)." in result.stderr
 
 
 def test_projects_status_empty_board_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Status refuses to post on a board with no issues/PRs (#135 fail-loud), even with --force."""
+    """Status refuses to post on a board with no issues/PRs, even with --force."""
     _stub_board(monkeypatch, _board(items=[]))
     posted: list[bool] = []
     monkeypatch.setattr(cli, "post_status_update", lambda *_a: posted.append(True))
@@ -887,6 +1116,8 @@ def test_projects_reconcile_apply_github_error(
         cli.app, ["projects", "reconcile", "-c", str(write_projects(tmp_path)), "--yes"]
     )
     assert result.exit_code == 1
+    assert "failed Fleet Roadmap status:x#1: GithubException:" in result.stderr
+    assert "1 change(s) failed in 1 board(s) (Fleet Roadmap)." in result.stderr
 
 
 class _FixedDatetime(dt.datetime):
@@ -943,194 +1174,3 @@ def test_projects_plan_survives_an_unbalanced_markup_tag_in_a_title(
     assert result.exit_code == 0
     assert result.exception is None
     assert "Roadmap [/]" in result.output
-
-
-def test_failed_write_line_keeps_a_colon_delimited_target_intact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A target like `label:bug` must print literally, not as an emoji.
-
-    Targets render `{kind}:{name}` and the failure line appends ": ", so `label:bug` forms the
-    shortcode `:bug:`. With Rich's default emoji substitution that line reads `label` + a
-    pictogram — replacing the one identifier telling the operator which write failed.
-    """
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [_change()])]
-    )
-    bug = Change("labels", Action.CREATE, "label:bug", None, "bug", lambda: None)
-    monkeypatch.setattr(
-        cli,
-        "apply_plan",
-        lambda _plan, report: report.failed.append((bug, "GithubException: 403")),
-    )
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
-
-    assert "label:bug" in result.stderr
-    assert "🐛" not in result.stderr
-
-
-def test_apply_discloses_skipped_repos_before_the_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The operator is told which repos are held back BEFORE consenting, not after the writes.
-
-    A preflight-held repo prints an ordinary diff, so without this the prompt's count would
-    silently disagree with the diff just read, and the reason would arrive too late to act on.
-    """
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: [
-            RepoPlan("owner/alpha", [_change()]),
-            RepoPlan("owner/beta", [Change.diagnostic("repo", "owner/beta", "unreachable")]),
-        ],
-    )
-    applied: list[str] = []
-    monkeypatch.setattr(cli, "apply_plan", _stub_apply(applied))
-
-    # Decline at the prompt: whatever the operator saw before answering is all that was shown.
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET))], input="n\n")
-
-    assert applied == []  # declined, so nothing was written...
-    assert "skipped" in result.stderr  # ...yet the skip was already disclosed
-    assert "owner/beta" in result.stderr
-    assert "Apply 1 change(s)?" in result.stdout  # the count leaves the skipped repo out
-
-
-def test_apply_rollup_names_the_repos_that_failed_and_were_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The roll-up names repos, not just counts — a bare count can't tell you what to re-run."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: [
-            RepoPlan("owner/alpha", [_change()]),
-            RepoPlan("owner/beta", [Change.diagnostic("repo", "owner/beta", "unreachable")]),
-        ],
-    )
-    monkeypatch.setattr(
-        cli,
-        "apply_plan",
-        lambda _plan, report: report.failed.append((_change(), "GithubException: 403")),
-    )
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
-
-    assert result.exit_code == 1
-    assert "1 change(s) failed across 1 repo(s) (owner/alpha)" in result.stderr
-    assert "1 repo(s) skipped (owner/beta)" in result.stderr
-
-
-def test_plan_rollup_escapes_a_repo_name_carrying_markup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A repo name with brackets must survive the roll-up, not be eaten as Rich markup."""
-    name = "owner/re[po]"
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: [RepoPlan(name, [Change.diagnostic("repo", name, "unreachable")])],
-    )
-
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
-
-    assert result.exit_code == 1
-    assert name in result.stderr  # the whole name, brackets intact
-
-
-def test_apply_attempts_every_change_and_reports_the_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Through the real apply_plan, a rejected write costs only itself, across several repos.
-
-    The change after it in the same repo and section still runs, the other repo still applies,
-    and the run still exits non-zero naming the repo with the failure.
-    """
-    written: list[str] = []
-
-    def _rejected() -> None:
-        raise GithubException(403, {"message": "Upgrade to GitHub Pro"})
-
-    alpha = [
-        Change("rulesets", Action.CREATE, "ruleset:new", None, "new", _rejected),
-        Change(
-            "rulesets", Action.DELETE, "ruleset:old", "old", None, lambda: written.append("old")
-        ),
-    ]
-    beta = [Change("labels", Action.CREATE, "label:a", None, "a", lambda: written.append("a"))]
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli,
-        "plan_config",
-        lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", alpha), RepoPlan("owner/beta", beta)],
-    )
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
-
-    assert result.exit_code == 1
-    assert written == ["old", "a"]
-    assert "✓ applied 2 change(s) across 2 repo(s)" in result.stdout
-    assert "failed owner/alpha ruleset:new: GithubException:" in result.stderr
-    assert "1 change(s) failed across 1 repo(s) (owner/alpha)" in result.stderr
-    assert "not attempted" not in result.stderr
-
-
-def test_apply_prints_a_failure_traceback_unwrapped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An unexpected failure's traceback prints one frame per line, never hard-wrapped.
-
-    Rich would otherwise wrap it to the terminal width, breaking paths mid-token so the stack
-    can no longer be grepped or pasted.
-    """
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [_change()])]
-    )
-    frame = '  File "/a/very/long/path/' + "x" * 120 + '/reconciler.py", line 1, in apply'
-    monkeypatch.setattr(
-        cli,
-        "apply_plan",
-        lambda _plan, report: report.failed.append(
-            (_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")
-        ),
-    )
-
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
-
-    assert result.exit_code == 1
-    assert frame in result.stderr.splitlines()
-
-
-def test_an_error_message_with_brackets_prints_intact(tmp_path: Path) -> None:
-    """A `[...]` in an error is text, not Rich markup — it must neither vanish nor crash."""
-    result = runner.invoke(
-        cli.app, ["plan", "--config", str(write(tmp_path)), "--repo", "owner/x[/y]"]
-    )
-
-    assert result.exit_code == 1
-    assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert "owner/x[/y]" in result.stderr
-
-
-def test_plan_prints_a_diagnostic_traceback_unwrapped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A `!` line carrying a traceback prints one frame per line, as apply's failures do."""
-    frame = '  File "/a/very/long/path/' + "x" * 120 + '/codeowners.py", line 1, in plan'
-    diagnostic = Change.diagnostic("codeowners", "plan", f"TypeError: boom\nTraceback:\n{frame}")
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [diagnostic])]
-    )
-
-    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
-
-    assert result.exit_code == 1
-    assert frame in result.stdout.splitlines()

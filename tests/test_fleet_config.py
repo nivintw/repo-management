@@ -8,7 +8,7 @@ actual applied configs and assert invariants about what they resolve to — so a
 ``extends:`` or a fat-fingered section can't silently change what an apply does to live
 repos. The motivating cases:
 
-- ddns (#22): it must inherit exactly the standardised credentials from the package/base layers.
+- ddns: it must inherit exactly the standardised credentials from the package/base layers.
 - repo-management itself: as the fleet's secret source it must declare every ``value_from_env``
   secret any config injects, so the vault it feeds the fleet from stays under management.
 """
@@ -26,6 +26,7 @@ from repo_management.config import (
     fleet_repo_names,
     fleet_repos,
     load_config,
+    load_fleet,
 )
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
@@ -71,7 +72,7 @@ def test_repo_management_vault_holds_every_injected_secret() -> None:
     # live repo private and 404 every public URL.
     assert vault.settings.private is False
 
-    configs = [load_config(path) for path in CONFIG_DIR.glob("*.yml")]
+    configs = [item.config for item in load_fleet(CONFIG_DIR)]
     # The source name, not the destination name: the workflow exports the vault's secret of
     # that name as the env var, whatever name the target repo gives it.
     injected = {
@@ -84,21 +85,15 @@ def test_repo_management_vault_holds_every_injected_secret() -> None:
     assert missing == set(), f"vault is missing injected secrets: {missing}"
 
 
-def test_fleet_repos_is_the_union_of_applied_configs() -> None:
-    """fleet_repos returns exactly the union of every config/*.yml ``repos:`` list.
+def test_applied_configs_are_the_files_that_declare_repos() -> None:
+    """The real config dir applies exactly the files with their own ``repos:``.
 
-    This set is what the central Renovate runner autodiscovers, so it must equal what the
-    apply pipeline reconciles — every applied config's repos, de-duplicated and sorted.
+    base.yml and projects.yml declare none, so they are bases/board config, never applied.
     """
-    expected = sorted(
-        {repo for path in CONFIG_DIR.glob("*.yml") for repo in load_config(path).repos}
-    )
+    applied = [item.path.name for item in load_fleet(CONFIG_DIR)]
 
-    result = fleet_repos(CONFIG_DIR)
-
-    # expected is itself sorted+de-duplicated, so this asserts fleet_repos is too.
-    assert result == expected
-    assert "nivintw/repo-management" in result, "the control-plane repo is part of the fleet"
+    assert applied == ["gha-private.yml", "gha-public.yml", "package.yml", "repo-management.yml"]
+    assert "nivintw/repo-management" in fleet_repos(CONFIG_DIR)
 
 
 def test_fleet_repos_excludes_commented_out_repos() -> None:
@@ -110,26 +105,19 @@ def test_fleet_repos_excludes_commented_out_repos() -> None:
 
 
 def test_security_floor_resolves_fleet_wide_from_base() -> None:
-    """The Dependabot security floor (#144) reaches EVERY applied config via base.yaml.
+    """The Dependabot security floor reaches EVERY applied config via base.yml.
 
-    The floor lives in base.yaml, so every applied config (each ``config/*.yml`` — the exact set
-    the apply workflow reconciles; base.yaml and projects.yaml carry the ``.yaml`` extension and
-    are not applied) must resolve to Dependabot alerts + automated security fixes ON. Iterate the
-    whole set rather than spot-checking one, so a config that drops its ``extends:`` or overrides
-    ``security`` to opt out can't silently punch a hole in the fleet-wide floor and go unnoticed.
+    Every applied config must resolve to Dependabot alerts and automated security fixes on.
 
     Equally load-bearing: the *other* security fields must stay ``None`` (unmanaged) on every
     config. Only the two Dependabot toggles were declared on purpose — if secret scanning or
     private vulnerability reporting flipped to managed, an apply would start reconciling them on
     every repo too.
     """
-    applied = sorted(
-        CONFIG_DIR.glob("*.yml")
-    )  # every applied config; base.yaml/projects.yaml are .yaml
-    assert applied, "no applied configs matched config/*.yml — the glob found nothing"
+    applied = load_fleet(CONFIG_DIR)
 
-    for cfg in applied:
-        config = load_config(cfg)
+    for item in applied:
+        config, cfg = item.config, item.path
         assert config.security is not None, cfg.name
         assert config.security.vulnerability_alerts is True, cfg.name
         assert config.security.automated_security_fixes is True, cfg.name
@@ -141,7 +129,7 @@ def test_security_floor_resolves_fleet_wide_from_base() -> None:
 
 def test_fleet_repos_errors_on_empty_dir(tmp_path: Path) -> None:
     """An empty config dir is an error, not a silently-empty (fleet-wiping) filter."""
-    with pytest.raises(ConfigError, match="no applied config files"):
+    with pytest.raises(ConfigError, match="declares repos"):
         fleet_repos(tmp_path)
 
 
@@ -163,3 +151,61 @@ def test_fleet_repo_names_rejects_multi_owner_fleet(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="single-owner fleet"):
         fleet_repo_names(tmp_path)
+
+
+def _write(directory: Path, name: str, text: str) -> None:
+    (directory / name).write_text(text, encoding="utf-8")
+
+
+def test_load_fleet_applies_files_with_repos_whatever_the_extension(tmp_path: Path) -> None:
+    """A file is applied when it declares ``repos:``; ``.yml`` and ``.yaml`` count the same."""
+    _write(tmp_path, "base.yml", "settings: {has_wiki: false}\n")
+    _write(tmp_path, "a.yaml", "extends: base.yml\nrepos: [o/a]\n")
+    _write(tmp_path, "b.yml", "repos: [o/b]\n")
+    _write(tmp_path, "notes.txt", "repos: [o/ignored]\n")
+
+    fleet = load_fleet(tmp_path)
+
+    assert [(item.path.name, item.config.repos) for item in fleet] == [
+        ("a.yaml", ["o/a"]),
+        ("b.yml", ["o/b"]),
+    ]
+    assert fleet[0].config.settings is not None
+    assert fleet[0].config.settings.has_wiki is False
+
+
+def test_load_fleet_does_not_inherit_repos_from_an_extended_file(tmp_path: Path) -> None:
+    """Extending an applied file takes its settings, not its repos."""
+    _write(tmp_path, "public.yml", "settings: {private: false}\nrepos: [o/a]\n")
+    _write(tmp_path, "pkg.yml", "extends: public.yml\nrepos: [o/pkg]\n")
+
+    fleet = {item.path.name: item.config for item in load_fleet(tmp_path)}
+
+    assert fleet["pkg.yml"].repos == ["o/pkg"]
+    assert fleet["pkg.yml"].settings is not None
+    assert fleet["pkg.yml"].settings.private is False
+    assert fleet["public.yml"].repos == ["o/a"]
+
+
+def test_load_fleet_rejects_a_repo_listed_in_two_files(tmp_path: Path) -> None:
+    """Two files listing one repo would give it two sets of settings; both files are named."""
+    _write(tmp_path, "a.yml", "repos: [o/x]\n")
+    _write(tmp_path, "b.yml", "repos: [o/x]\n")
+
+    with pytest.raises(ConfigError, match=r"o/x is listed in both .*a\.yml and .*b\.yml"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_fails_on_any_broken_file(tmp_path: Path) -> None:
+    """Every file is loaded up front; one that doesn't parse stops the run with its own error."""
+    _write(tmp_path, "a.yml", "repos: [o/a]\n")
+    _write(tmp_path, "broken.yml", "repos: [o/b\n")
+
+    with pytest.raises(ConfigError, match=r"broken\.yml"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_reports_a_missing_directory(tmp_path: Path) -> None:
+    """A config directory that doesn't exist is a config error."""
+    with pytest.raises(ConfigError, match="cannot read config directory"):
+        load_fleet(tmp_path / "nope")

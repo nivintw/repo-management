@@ -89,7 +89,7 @@ jobs:
           # only at apply, so a read-only plan needs none of them and exports none. apply-config.yml
           # exports the full env-source set (fleet_env_sources: secret + variable + webhook-secret
           # sources); plan exports only the variable subset (fleet_variable_env_sources), which for
-          # this repo's configs is empty. Enforced by tests/test_workflow_secrets.py (#39).
+          # this repo's configs is empty. Enforced by tests/test_workflow_secrets.py.
           # Render rich output as plain, wide text for the summary (no TTY in CI).
           NO_COLOR: "1"
           COLUMNS: "200"
@@ -102,24 +102,15 @@ jobs:
             echo ""
             echo "_What an apply on \`main\` would change on the live repos. No writes happen here._"
           } >>"$GITHUB_STEP_SUMMARY"
-          # base.yaml is a pure layer (.yaml), pulled in via extends — the glob skips it; every
-          # applied config is a config/*.yml file.
-          for cfg in config/*.yml; do
-            echo "::group::plan $cfg"
-            {
-              echo ""
-              echo "### \`$cfg\`"
-              echo ""
-              echo '```'
-            } >>"$GITHUB_STEP_SUMMARY"
-            # tee, not a bare redirect: the diff lands in the rendered job summary AND in the
-            # collapsible step log (under ::group::) for debugging, instead of an empty group.
-            if ! uv run repo-management plan -c "$cfg" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; then
-              status=1
-            fi
-            echo '```' >>"$GITHUB_STEP_SUMMARY"
-            echo "::endgroup::"
-          done
+          {
+            echo ""
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          # tee, not a bare redirect: the diff lands in the job summary AND the step log.
+          if ! uv run repo-management plan 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; then
+            status=1
+          fi
+          echo '```' >>"$GITHUB_STEP_SUMMARY"
           exit $status
 
       - name: Revoke the installation token

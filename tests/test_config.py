@@ -471,10 +471,10 @@ def test_webhook_resolve_empty_secret_env(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_extends_scalar_override_wins(tmp_path: Path) -> None:
     """An override file's scalar settings win over the base."""
-    write(tmp_path, "settings:\n  private: true\n  has_wiki: true\n", name="base.yaml")
+    write(tmp_path, "settings:\n  private: true\n  has_wiki: true\n", name="base.yml")
     override = write(
         tmp_path,
-        "extends: base.yaml\nrepos: [o/r]\nsettings:\n  has_wiki: false\n",
+        "extends: base.yml\nrepos: [o/r]\nsettings:\n  has_wiki: false\n",
     )
     config = load_config(override)
     assert config.settings is not None
@@ -491,12 +491,12 @@ rulesets:
   - {name: main, enforcement: active}
   - {name: tags, enforcement: active, target: tag}
 """,
-        name="base.yaml",
+        name="base.yml",
     )
     override = write(
         tmp_path,
         """
-extends: base.yaml
+extends: base.yml
 repos: [o/r]
 rulesets:
   - {name: main, enforcement: evaluate}
@@ -522,12 +522,12 @@ deploy_keys:
 autolinks:
   - {key_prefix: "TICKET-", url_template: "https://old.example/<num>"}
 """,
-        name="base.yaml",
+        name="base.yml",
     )
     override = write(
         tmp_path,
         """
-extends: base.yaml
+extends: base.yml
 repos: [o/r]
 deploy_keys:
   - {title: ci, key: "ssh-ed25519 AAA", read_only: false}
@@ -556,12 +556,12 @@ def test_extends_merge_deploy_keys_matches_by_normalized_key(tmp_path: Path) -> 
     write(
         tmp_path,
         'deploy_keys:\n  - {title: old, key: "ssh-ed25519 AAA old@host", read_only: true}\n',
-        name="base.yaml",
+        name="base.yml",
     )
     override = write(
         tmp_path,
         """
-extends: base.yaml
+extends: base.yml
 repos: [o/r]
 deploy_keys:
   - {title: new, key: "ssh-ed25519 AAA new@host", read_only: false}
@@ -575,11 +575,11 @@ deploy_keys:
 
 def test_extends_lists_merge_by_key_environments(tmp_path: Path) -> None:
     """Environments merges by name, same as every other keyed-list section."""
-    write(tmp_path, "environments:\n  - {name: staging, wait_timer: 5}\n", name="base.yaml")
+    write(tmp_path, "environments:\n  - {name: staging, wait_timer: 5}\n", name="base.yml")
     override = write(
         tmp_path,
         """
-extends: base.yaml
+extends: base.yml
 repos: [o/r]
 environments:
   - {name: staging, wait_timer: 30}
@@ -607,8 +607,8 @@ def test_extends_list_of_bases(tmp_path: Path) -> None:
 def test_extends_nested(tmp_path: Path) -> None:
     """A base may itself extend another base (recursive resolution)."""
     write(tmp_path, "settings: {private: true}\n", name="grand.yaml")
-    write(tmp_path, "extends: grand.yaml\nsettings: {has_wiki: false}\n", name="base.yaml")
-    override = write(tmp_path, "extends: base.yaml\nrepos: [o/r]\n")
+    write(tmp_path, "extends: grand.yaml\nsettings: {has_wiki: false}\n", name="base.yml")
+    override = write(tmp_path, "extends: base.yml\nrepos: [o/r]\n")
     config = load_config(override)
     assert config.settings is not None
     assert config.settings.private is True
@@ -639,8 +639,8 @@ def test_extends_bad_type(tmp_path: Path) -> None:
 
 def test_extends_empty_base(tmp_path: Path) -> None:
     """An empty base file resolves to an empty mapping and merges cleanly."""
-    write(tmp_path, "", name="base.yaml")
-    override = write(tmp_path, "extends: base.yaml\nrepos: [o/r]\n")
+    write(tmp_path, "", name="base.yml")
+    override = write(tmp_path, "extends: base.yml\nrepos: [o/r]\n")
     config = load_config(override)
     assert config.repos == ["o/r"]
 
@@ -671,10 +671,10 @@ def test_extends_multi_base_same_key_last_wins(tmp_path: Path) -> None:
 
 def test_extends_unhashable_merge_key_clean_error(tmp_path: Path) -> None:
     """A malformed (non-string) merge key fails schema validation, not with a TypeError."""
-    write(tmp_path, "rulesets: [{name: [a, b], enforcement: active}]\n", name="base.yaml")
+    write(tmp_path, "rulesets: [{name: [a, b], enforcement: active}]\n", name="base.yml")
     override = write(
         tmp_path,
-        "extends: base.yaml\nrepos: [o/r]\nrulesets: [{name: [a, b], enforcement: disabled}]\n",
+        "extends: base.yml\nrepos: [o/r]\nrulesets: [{name: [a, b], enforcement: disabled}]\n",
     )
     with pytest.raises(ConfigError):
         load_config(override)
@@ -702,11 +702,11 @@ def test_section_mode_rejects_an_unknown_value(tmp_path: Path) -> None:
 
 def test_section_mode_overrides_through_extends(tmp_path: Path) -> None:
     """A child can opt one section back into pruning without restating the others."""
-    (tmp_path / "base.yaml").write_text(
+    (tmp_path / "base.yml").write_text(
         "repos:\n  - o/r\ncollaborators_mode: authoritative\nteams_mode: authoritative\n",
         encoding="utf-8",
     )
-    child = write(tmp_path, "extends: base.yaml\nteams_mode: add-only\n", name="child.yaml")
+    child = write(tmp_path, "extends: base.yml\nteams_mode: add-only\n", name="child.yaml")
 
     config = load_config(child)
 
@@ -720,10 +720,10 @@ def test_extends_override_with_different_case_replaces_the_base_entry(
     tmp_path: Path, section: str, key: str
 ) -> None:
     """A case-variant override must replace the base entry, or both survive and fight."""
-    write(tmp_path, f"{section}:\n  - {{{key}: alice, permission: admin}}\n", name="base.yaml")
+    write(tmp_path, f"{section}:\n  - {{{key}: alice, permission: admin}}\n", name="base.yml")
     path = write(
         tmp_path,
-        f"extends: base.yaml\nrepos: [o/r]\n{section}:\n  - {{{key}: Alice, permission: pull}}\n",
+        f"extends: base.yml\nrepos: [o/r]\n{section}:\n  - {{{key}: Alice, permission: pull}}\n",
     )
 
     entries = getattr(load_config(path), section)
@@ -752,10 +752,10 @@ def test_case_duplicates_in_an_extending_config_are_rejected(
     tmp_path: Path, section: str, key: str
 ) -> None:
     """Merging keeps one entry per name, so it must not silently pick a winner among duplicates."""
-    write(tmp_path, f"{section}:\n  - {{{key}: zed, permission: pull}}\n", name="base.yaml")
+    write(tmp_path, f"{section}:\n  - {{{key}: zed, permission: pull}}\n", name="base.yml")
     path = write(
         tmp_path,
-        f"extends: base.yaml\nrepos: [o/r]\n{section}:\n"
+        f"extends: base.yml\nrepos: [o/r]\n{section}:\n"
         f"  - {{{key}: Alice, permission: pull}}\n"
         f"  - {{{key}: alice, permission: admin}}\n",
     )
@@ -773,11 +773,11 @@ def test_case_duplicates_in_a_base_config_are_rejected_when_merged(
         tmp_path,
         f"{section}:\n  - {{{key}: Alice, permission: pull}}\n"
         f"  - {{{key}: alice, permission: admin}}\n",
-        name="base.yaml",
+        name="base.yml",
     )
     path = write(
         tmp_path,
-        f"extends: base.yaml\nrepos: [o/r]\n{section}:\n  - {{{key}: zed, permission: pull}}\n",
+        f"extends: base.yml\nrepos: [o/r]\n{section}:\n  - {{{key}: zed, permission: pull}}\n",
     )
 
     with pytest.raises(ConfigError, match="more than once"):
@@ -816,8 +816,8 @@ def test_per_item_duplicates_are_rejected(tmp_path: Path, entries: str) -> None:
 @_PER_ITEM_DUPLICATES
 def test_per_item_duplicates_are_rejected_through_extends(tmp_path: Path, entries: str) -> None:
     """Merging keeps one entry per key, so a duplicate pair in a base must not collapse silently."""
-    write(tmp_path, entries, name="base.yaml")
-    path = write(tmp_path, "extends: base.yaml\nrepos: [o/r]\n")
+    write(tmp_path, entries, name="base.yml")
+    path = write(tmp_path, "extends: base.yml\nrepos: [o/r]\n")
 
     with pytest.raises(ConfigError, match="more than once"):
         load_config(path)
@@ -828,9 +828,9 @@ def test_merge_rejects_a_base_duplicate_the_child_section_would_collapse(tmp_pat
     write(
         tmp_path,
         "secrets:\n  - {name: D, value: x}\n  - {name: D, absent: true}\n",
-        name="base.yaml",
+        name="base.yml",
     )
-    path = write(tmp_path, "extends: base.yaml\nrepos: [o/r]\nsecrets:\n  - {name: Z, value: z}\n")
+    path = write(tmp_path, "extends: base.yml\nrepos: [o/r]\nsecrets:\n  - {name: Z, value: z}\n")
 
     with pytest.raises(ConfigError, match=r"name \['D'\] listed more than once"):
         load_config(path)
@@ -838,11 +838,11 @@ def test_merge_rejects_a_base_duplicate_the_child_section_would_collapse(tmp_pat
 
 def test_merge_only_rejects_duplicates_the_schema_rejects(tmp_path: Path) -> None:
     """A section that tolerates duplicates standalone mustn't start rejecting them via extends."""
-    write(tmp_path, "codeowners:\n  - {pattern: base, owners: ['@a']}\n", name="base.yaml")
+    write(tmp_path, "codeowners:\n  - {pattern: base, owners: ['@a']}\n", name="base.yml")
     owners = "codeowners:\n  - {pattern: x, owners: ['@a']}\n  - {pattern: x, owners: ['@b']}\n"
 
     load_config(write(tmp_path, f"repos: [o/r]\n{owners}", name="solo.yaml"))
-    load_config(write(tmp_path, f"extends: base.yaml\nrepos: [o/r]\n{owners}"))
+    load_config(write(tmp_path, f"extends: base.yml\nrepos: [o/r]\n{owners}"))
 
 
 def test_deploy_keys_differing_only_by_comment_are_rejected(tmp_path: Path) -> None:
@@ -909,11 +909,11 @@ def test_environments_merge_field_by_field_and_their_secrets_per_item(tmp_path: 
         "    wait_timer: 5\n"
         "    secrets: [{name: OLD, absent: true}, {name: KEEP, value: k}]\n"
         "    variables: [{name: REGION, value: us}]\n",
-        name="base.yaml",
+        name="base.yml",
     )
     path = write(
         tmp_path,
-        "extends: base.yaml\nrepos: [o/r]\nenvironments:\n"
+        "extends: base.yml\nrepos: [o/r]\nenvironments:\n"
         "  - name: prod\n"
         "    prevent_self_review: true\n"
         "    secrets: [{name: KEEP, absent: true}, {name: NEW, value: n}]\n",
@@ -947,9 +947,9 @@ def test_duplicates_differing_only_by_case_are_rejected(tmp_path: Path, entries:
 
 def test_child_absent_overrides_base_entry_of_different_case(tmp_path: Path) -> None:
     """``gist_pat`` in a child is the base's ``GIST_PAT``, so it replaces it rather than adding."""
-    write(tmp_path, "secrets:\n  - {name: GIST_PAT, value_from_env: GIST_PAT}\n", name="base.yaml")
+    write(tmp_path, "secrets:\n  - {name: GIST_PAT, value_from_env: GIST_PAT}\n", name="base.yml")
     path = write(
-        tmp_path, "extends: base.yaml\nrepos: [o/r]\nsecrets:\n  - {name: gist_pat, absent: true}\n"
+        tmp_path, "extends: base.yml\nrepos: [o/r]\nsecrets:\n  - {name: gist_pat, absent: true}\n"
     )
 
     config = load_config(path)
@@ -982,10 +982,10 @@ def test_switching_branch_policy_mode_through_extends_needs_the_other_flag_off(
     write(
         tmp_path,
         "environments:\n  - {name: prod, deployment_branch_policy: {protected_branches: true}}\n",
-        name="base.yaml",
+        name="base.yml",
     )
     switch = (
-        "extends: base.yaml\nrepos: [o/r]\nenvironments:\n"
+        "extends: base.yml\nrepos: [o/r]\nenvironments:\n"
         "  - name: prod\n    deployment_branch_policy:\n"
         "      {custom_branch_policies: true, patterns: [{name: main}]}\n"
     )
@@ -1077,12 +1077,12 @@ def test_extends_merges_webhooks_by_url_and_overlapping_events(tmp_path: Path) -
     write(
         tmp_path,
         "webhooks:\n  - {url: https://h, events: [push]}\n  - {url: https://h, events: [issues]}\n",
-        name="base.yaml",
+        name="base.yml",
     )
     config = load_config(
         write(
             tmp_path,
-            "extends: base.yaml\nrepos: [o/r]\n"
+            "extends: base.yml\nrepos: [o/r]\n"
             "webhooks:\n  - {url: https://h, events: [push, pull_request], active: false}\n",
         )
     )
@@ -1120,12 +1120,12 @@ def test_extends_allows_restoring_all_of_an_inherited_absent(tmp_path: Path, res
     write(
         tmp_path,
         "webhooks:\n  - {url: https://h, events: [push, issues], absent: true}\n",
-        name="base.yaml",
+        name="base.yml",
     )
     config = load_config(
         write(
             tmp_path,
-            "extends: base.yaml\nrepos: [o/r]\n"
+            "extends: base.yml\nrepos: [o/r]\n"
             f"webhooks:\n  - {{url: https://h, events: {restored}}}\n",
         )
     )
@@ -1188,10 +1188,10 @@ def test_child_can_retire_an_inherited_item(
     tmp_path: Path, section: str, present: str, child_absent: str
 ) -> None:
     """A child's ``absent`` entry replaces the base's item with the same key."""
-    write(tmp_path, f"{section}:\n  - {present}\n", name="base.yaml")
+    write(tmp_path, f"{section}:\n  - {present}\n", name="base.yml")
 
     config = load_config(
-        write(tmp_path, f"extends: base.yaml\nrepos: [o/r]\n{section}:\n  - {child_absent}\n")
+        write(tmp_path, f"extends: base.yml\nrepos: [o/r]\n{section}:\n  - {child_absent}\n")
     )
 
     [item] = getattr(config, section)

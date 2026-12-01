@@ -20,7 +20,7 @@ PR-triggered plan job.
 
 These tests make ``config/`` the single source of truth and fail CI if either workflow drifts
 from its expected set. So the literal blocks stay (a GHA invariant) but can no longer silently
-fall out of sync (#39).
+fall out of sync.
 """
 
 from __future__ import annotations
