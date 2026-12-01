@@ -5,44 +5,52 @@ SPDX-License-Identifier: MIT
 
 # CLI reference
 
-The `repo-management` command drives a [YAML config](config.md) against GitHub: validate it offline, preview the diff, or apply it. There are four repo subcommands — `validate`, `plan`, `apply`, and `list-repos` — plus a [`projects`](projects.md) command group for managing a GitHub Projects v2 roadmap board (documented separately, since a board is owner-level rather than per-repo).
+The `repo-management` command drives a directory of [YAML config files](config.md) against GitHub: validate them offline, preview the diff, or apply it. There are four repo subcommands — `validate`, `plan`, `apply`, and `list-repos` — plus a [`projects`](projects.md) command group for managing a GitHub Projects v2 roadmap board (documented separately, since a board is owner-level rather than per-repo).
+
+The four repo subcommands all read the same set of files: every `*.yml` and `*.yaml` file in the
+config directory (`--config-dir`, default `config`). A file that declares its own `repos:` is
+applied to those repos; a file without one is only a base for other files to `extends:`. See
+[The config directory](config.md#the-config-directory) for the rules. Every file is loaded
+before GitHub is contacted, and a file that fails to load stops the command.
 
 ## validate
 
 ```console
-repo-management validate -c CONFIG
+repo-management validate [--config-dir DIR]
 ```
 
-Validates the config file without contacting GitHub — no network access. Use it to catch schema errors before you need a token.
+Validates every config file in the directory without contacting GitHub — no network access. Use it to catch schema errors before you need a token.
 
 | Flag | Description |
 | --- | --- |
-| `--config` / `-c` | Path to the YAML config file. Required. |
+| `--config-dir` | Directory holding the config files. Default: `config`. |
 
 On success:
 
 ```text
-✓ {config} is valid ({n} repo(s))
+✓ {dir} is valid ({n} repo(s))
 ```
 
 ## plan
 
 ```console
-repo-management plan -c CONFIG [--repo owner/name] [--token TOKEN] [--force-secrets]
+repo-management plan [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--force-secrets]
 ```
 
-Read-only. Computes the diff between the config and each repo's current state on GitHub, and prints it without writing anything.
+Read-only. Computes the diff between the config and the current state of every managed repo on GitHub, and prints it without writing anything.
 
 | Flag | Description |
 | --- | --- |
-| `--config` / `-c` | Path to the YAML config file. Required. |
-| `--repo` / `-r` | Limit the run to a single `owner/name` repo from the config. Errors if the repo isn't in the config. |
+| `--config-dir` | Directory holding the config files. Default: `config`. |
+| `--repo` / `-r` | Limit the run to a single `owner/name` repo, whichever config file lists it. Errors if no file in the directory lists it. |
 | `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. |
 | `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
 
 ### Output
 
-For each repo, either it's already in sync:
+Repos are planned several at a time (eight in parallel), but the output always follows config
+order: files sorted by name, and each file's repos in the order it lists them. For each repo,
+either it's already in sync:
 
 ```text
 ✓ {repo}: in sync
@@ -74,14 +82,15 @@ and makes `plan` exit non-zero — without hiding the rest of the diff:
 ```
 
 The same line reports declared config that can never take effect on that repository, such as a
-ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) across {n} repo(s) ({names}) — see the ! line(s) above.`
+ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) in {n} repo(s) ({names}) — see the ! lines.`
 
 ### Every repo is independent
 
 A `!` line is also how a *read* failure surfaces. Managers query GitHub while planning, and
 those queries fail for reasons specific to one repository — a plan tier that doesn't carry
-rulesets, an Actions endpoint that only exists for one visibility, a token without admin, a
-repo that was deleted or isn't visible to the token. None of that aborts the run:
+rulesets, an Actions endpoint that only exists for one visibility, a token without admin or
+without the Pages permission, a repo that was deleted or isn't visible to the token. None of
+that aborts the run:
 
 - A **manager** that fails contributes a `!` line for its own domain; the other domains for
   that repo still plan.
@@ -93,14 +102,15 @@ run still exits non-zero, naming which repos had problems — isolating a fault 
 reported, not whether it counts:
 
 ```text
-error: {p} problem(s) across {n} repo(s) ({names}) — see the ! line(s) above.
+error: {p} problem(s) in {n} repo(s) ({names}) — see the ! lines.
 ```
 
 !!! note
     A failure whose type this tool anticipates — a GitHub API rejection, a config problem, a
     network error — is reported as a single line (`{ExceptionType}: {message}`), because its
     message already says everything useful. Any other type is a bug in this tool rather than a
-    fact about your repo, so it keeps its full traceback in the `!` line instead of being
+    fact about your repo, so it keeps its full traceback in the `!` line (or, during `apply`,
+    the `failed` line) instead of being
     flattened into one sentence.
 
 !!! note
@@ -109,15 +119,15 @@ error: {p} problem(s) across {n} repo(s) ({names}) — see the ! line(s) above.
 ## apply
 
 ```console
-repo-management apply -c CONFIG [--repo owner/name] [--token TOKEN] [--force-secrets] [--yes]
+repo-management apply [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--force-secrets] [--yes]
 ```
 
-Applies the same diff [`plan`](#plan) would show. Prints the plan first, then writes the changes to GitHub.
+Applies the same diff [`plan`](#plan) would show, to every managed repo. Prints the plan first, then writes the changes to GitHub.
 
 | Flag | Description |
 | --- | --- |
-| `--config` / `-c` | Path to the YAML config file. Required. |
-| `--repo` / `-r` | Limit the run to a single `owner/name` repo from the config. Errors if the repo isn't in the config. |
+| `--config-dir` | Directory holding the config files. Default: `config`. |
+| `--repo` / `-r` | Limit the run to a single `owner/name` repo, whichever config file lists it. Errors if no file in the directory lists it. |
 | `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. |
 | `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
 | `--yes` / `-y` | Skip the confirmation prompt. |
@@ -138,8 +148,10 @@ prompt, and the prompt's count covers only the repos that will actually be writt
 When any change was applied — even if others failed — it prints:
 
 ```text
-✓ applied {n} change(s) across {n} repo(s)
+✓ applied {n} change(s) in {m} repo(s)
 ```
+
+where `{m}` is the number of repos that had at least one change land.
 
 followed by any failed writes and the roll-up line.
 
@@ -165,10 +177,14 @@ followed by any failed writes and the roll-up line.
 Skips and failures print to stderr, each naming the repo (and, for a write, the target):
 
 ```text
-skipped owner/beta: {n} problem(s) in its plan — see the ! line(s) above
+skipped owner/beta: {n} problem(s) — see the ! line(s) above
+skipped owner/gamma: ConfigError: {message}
 failed owner/alpha webhook:x: {ExceptionType}: {message}
-error: {n} change(s) failed across {n} repo(s) ({names}); {n} repo(s) skipped ({names}).
+error: {n} change(s) failed in {n} repo(s) ({names}); {n} skipped ({names}).
 ```
+
+The first `skipped` form is a repo with `!` lines; the second is a repo whose secret values
+didn't resolve.
 
 Each clause of the roll-up appears only when its count is non-zero.
 
@@ -183,11 +199,11 @@ Each clause of the roll-up appears only when its count is non-zero.
 repo-management list-repos [--config-dir DIR] [--format lines|names]
 ```
 
-Lists the managed-repo fleet: the union of the `repos:` lists across every applied `*.yml` file in the config directory. `*.yaml` files are treated as extends-only base layers and skipped — they're only reachable through another config's `extends:`. No network access.
+Lists every managed repo, sorted: the `repos:` lists of every file in the config directory that declares its own. It loads the files exactly as `plan` does, so a file that fails to load, or a repo listed in two files, is an error here too. No network access.
 
 | Flag | Description |
 | --- | --- |
-| `--config-dir` | Directory of applied config files to scan. Default: `config`. |
+| `--config-dir` | Directory holding the config files. Default: `config`. |
 | `--format` / `-f` | Output shape: `lines` or `names`. Default: `lines`. |
 
 ### Formats
@@ -239,7 +255,7 @@ tokens always include.
 | `variables` | Variables | `repo` |
 | `environments` | Actions (read), Administration (write) and Environments; organization **Members: read** for `Team` reviewers | `repo` (+ `read:org` for team reviewers) |
 | `rulesets` | Administration; organization **Members: read** to resolve `Team` bypass actors | `repo` (+ `read:org` for `Team` bypass actors) |
-| `pages` | Pages, plus Administration to change. Without Pages, the read returns 403 and Pages is skipped for that repo with a warning; every other section still reconciles | `repo` |
+| `pages` | Pages, plus Administration to change. Without Pages, the read fails: that repo gets a `! [pages]` line, so `plan` exits non-zero and `apply` skips the repo | `repo` |
 
 Two more reads happen outside a section:
 
@@ -280,14 +296,19 @@ workflow job's timeout is what bounds a run that never recovers.
 One condition stops the whole run with a single `error:` line: a token GitHub rejects as
 invalid. It won't fix itself, and every repository would fail the same way. Writes already made
 before it are kept; re-run once it's resolved. If it interrupts `apply` (as does Ctrl-C), `apply`
-first prints what it had applied, any failed writes, and the repos it never reached:
+first prints what it had applied, any failed writes, the repo it stopped in, and the repos it
+never reached:
 
 ```text
+not finished: {repo} ({n} change(s) not confirmed)
 not reached: {names}
 ```
 
-When a GitHub error stops the whole run — a rejected token, or any API error in the
-[`projects`](#projects) commands — it prints as:
+A change counted as not confirmed may or may not have landed; the next `apply` plans whatever
+is still missing.
+
+When a GitHub error stops the whole run — a rejected token, or an API error while reading a
+[`projects`](#projects) board — it prints as:
 
 ```text
 error: GitHub API error: {detail}

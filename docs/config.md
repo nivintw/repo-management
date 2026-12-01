@@ -64,6 +64,31 @@ rulesets:
           required_approving_review_count: 1
 ```
 
+## The config directory
+
+`validate`, `plan`, `apply` and `list-repos` read a directory, not a single file
+(`--config-dir`, default `config`). They load every `*.yml` and `*.yaml` file in it; the
+extension means nothing, and other files are ignored.
+
+- A file that declares its own `repos:` is **applied**: its merged settings are reconciled on
+  every repo it lists.
+- A file without its own `repos:` is only a **base**, used when another file names it in
+  [`extends:`](#composing-with-extends). Extending an applied file inherits its settings, not
+  its repos.
+- A repo listed in two applied files is a config error naming both files, because its settings
+  would be ambiguous. A directory with no applied file is an error too.
+
+Every file is loaded and validated before GitHub is contacted, and a file that fails to load
+stops the command. One `plan` or `apply` covers every repo across all the applied files;
+`--repo owner/name` narrows it to one repo, whichever file lists it.
+
+```text
+config/
+  base.yml           # no repos: — a base only
+  public.yml         # extends: base.yml, repos: [me/site, me/lib]
+  private.yml        # extends: base.yml, repos: [me/notes]
+```
+
 ## Section authority
 
 A section you **omit** is left unmanaged: apply never touches that domain. A section you
@@ -239,8 +264,7 @@ Three limits apply to this idiom, and to `authoritative` generally:
 - **`extends:` can't clear a list.** Lists merge by key, so a child's `collaborators: []` keeps
   everything from its base. Declare the empty list in a config that doesn't inherit one.
 - **Pending invitations survive.** They aren't collaborators yet, so an invitation to someone
-  unlisted isn't cancelled and can still be accepted
-  ([issue #175](https://github.com/nivintw/repo-management/issues/175)).
+  unlisted isn't cancelled and can still be accepted.
 - **The owner counts as a direct collaborator on a personal repo.** List them, or the plan includes
   removing them.
 
@@ -525,10 +549,9 @@ in place; list the old one with `absent: true` (and its events) to remove it.
 ## GitHub Pages
 
 GitHub Pages configuration. Omitting `pages:` entirely leaves it unmanaged; declaring it
-with `enabled: false` disables Pages if it's currently on. If the token lacks the Pages
-permission, the read returns 403: Pages is skipped for that repo with a warning, every other
-section still reconciles, and the run's exit status is unaffected. Any other read error
-becomes a `! [pages]` line for that repo, which `apply` then skips.
+with `enabled: false` disables Pages if it's currently on. A failed Pages read — including
+one refused because the token lacks the Pages permission — becomes a `! [pages]` line for that
+repo: its other sections still plan, `plan` exits non-zero, and `apply` skips the repo.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -645,14 +668,12 @@ To opt a child out of an item its base declares:
 A circular `extends` chain (A extends B extends A) is detected and rejected as a config
 error rather than looping forever.
 
-By convention, in this repo's own `config/` directory, `*.yml` files are the *applied*
-configs — each with its own `repos:` list, picked up by the CLI's config-dir glob — while
-`*.yaml` files are not applied: most are pure base layers that only exist to be pulled in via
-`extends:` and list no repos of their own. The exception is `config/projects.yaml`, the
-separate board config read by the [`projects`](projects.md) commands. Neither extension is enforced by the schema; it's a naming convention
-this repo relies on to tell the two apart at a glance. `config/base.yaml` is the shared
-baseline that `config/gha-public.yml` and `config/gha-private.yml` extend. `config/package.yml`
-is `ddns`'s applied config: it builds on `gha-public.yml` (rather than `base.yaml` directly,
+This repo's own `config/` directory follows the [config directory](#the-config-directory)
+rules. `config/base.yml` declares no `repos:`, so it's only the shared baseline that
+`config/gha-public.yml` and `config/gha-private.yml` extend. `config/projects.yml` is the
+separate board config read by the [`projects`](projects.md) commands; it has no `repos:` either,
+so `plan` and `apply` never apply it. `config/package.yml`
+is `ddns`'s applied config: it builds on `gha-public.yml` (rather than `base.yml` directly,
 since publishing to PyPI means the code is inherently public) and manages `ddns` via its own
 `repos:`. It carries no publish secrets — `ddns` publishes via OIDC Trusted Publishing:
 
@@ -667,7 +688,7 @@ repos:
 ```yaml
 # config/repo-management.yml (excerpt) — the control-plane repo; extends gha-public.yml
 # directly and adds ROADMAP_PROJECT_TOKEN, a secret scoped to this repo only (the fleet-wide
-# secrets come from base.yaml).
+# secrets come from base.yml).
 extends: gha-public.yml
 
 repos:

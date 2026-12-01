@@ -27,7 +27,7 @@ For a **user-owned** board (the common case), that means a **classic PAT with th
 
 ## Config file
 
-The board config is a standalone file — no `repos:`, no `extends:` — loaded directly by the `projects` commands (default `config/projects.yaml`). It declares how to reach the board and its field schema:
+The board config is a standalone file — no `repos:`, no `extends:` — loaded directly by the `projects` commands (default `config/projects.yml`). It declares how to reach the board and its field schema:
 
 ```yaml
 owner: your-login
@@ -113,7 +113,7 @@ The manager treats GitHub's built-in **`Status`** field as an ordinary single-se
 
 ## Commands
 
-All six live under `repo-management projects`:
+All six live under `repo-management projects`. Each reads one board config file, `--config` / `-c` (default `config/projects.yml`), rather than the repo commands' `--config-dir`; every one except `validate` also takes `--token` (default `$GITHUB_TOKEN`).
 
 | Command | What it does |
 | --- | --- |
@@ -146,7 +146,7 @@ Read-only. Prints the changes needed to reconcile the board, in the same `+`/`~`
 repo-management projects apply -c CONFIG [--token TOKEN] [--yes]
 ```
 
-Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. Any `!` line refuses the whole apply with nothing written. A write GitHub rejects stops the run at that change with `error: applying {target}: …`; changes before it are already applied, so re-run to finish. Unlike the per-repo [`apply`](cli.md#a-failure-costs-one-repo-not-the-fleet), which attempts every change independently, this stops at the first failure. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
+Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. It follows the same rules as the per-repo [`apply`](cli.md#a-failure-costs-one-repo-not-the-fleet): a board whose plan has any `!` line is skipped with nothing written (`skipped {board}: …`), and otherwise every change is attempted even if an earlier one fails. Each rejected write prints as `failed {board} {target}: …`, and the command exits 1 at the end if anything failed or was skipped. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
 
 ### status
 
@@ -191,7 +191,7 @@ Brings the board's `Status` current from the source of truth — **issue state a
 | Open, no `status:*` label | *left untouched* |
 | Open, more than one distinct `status:*` label | *left untouched* |
 
-The board must have a `Status` field, or the command fails; run `apply` first. Archived items are ignored by `status`, `reconcile`, and `insights` alike. A change is emitted only when an item's desired `Status` differs from its current value **and** that option exists on the board. Items closed longer ago than `--archive-after-days` (default 14; negative disables) are archived, keeping recently shipped work visible. Like `apply`, it prints the plan and prompts unless `--yes`; `--dry-run` skips the write.
+The board must have a `Status` field, or the command fails; run `apply` first. Archived items are ignored by `status`, `reconcile`, and `insights` alike. A change is emitted only when an item's desired `Status` differs from its current value **and** that option exists on the board. Items closed longer ago than `--archive-after-days` (default 14; negative disables) are archived, keeping recently shipped work visible. Like `apply`, it prints the plan and prompts unless `--yes`, skips the write if the plan has a `!` line, attempts every other change even if one fails, and exits 1 at the end if anything failed; `--dry-run` prints the plan and skips the write.
 
 !!! note "Labels own `Status`"
     Because the reconcile derives `Status` from state and labels, a manual `Status` edit in the Projects UI is reverted on the next run — but only on a *definitive* signal (an item with no `status:*` label is left alone, so a hand-set value survives where labels can't override it).
@@ -212,7 +212,7 @@ Three workflows wire the commands to schedules and events. Each is gated behind 
 | --- | --- | --- |
 | `project-status.yml` | Mondays 14:00 UTC + dispatch | `projects status` |
 | `project-reconcile.yml` | every 6 h + this repo's issue events + dispatch | `projects reconcile` |
-| `project-insights.yml` | daily 06:00 UTC + dispatch | `projects insights`, rendering the SVG. It is meant to commit it, but currently doesn't ([#276](https://github.com/nivintw/repo-management/issues/276)) |
+| `project-insights.yml` | daily 06:00 UTC + dispatch | `projects insights`, rendering the SVG. It is meant to commit it, but currently doesn't |
 
 The reconcile has **two triggers, one operation**. A workflow only sees its own repo's issue events, but the PAT can read every fleet repo, so the **6-hourly sweep is the fleet-wide net** that actually retires the built-in Workflows tab. The issue-event triggers add low-latency updates for this repo's own items — and there's deliberately *no* `pull_request` trigger, because a merged PR that closes an issue via `Closes #N` fires an `issues: closed` event, covering "PR merged → Done" without running any PR-head code against the PAT.
 

@@ -34,7 +34,8 @@ what happens to things on the repo that it *doesn't* list depends on the section
 ```bash
 export GITHUB_TOKEN=ghp_...
 
-cat > repos.yaml <<'EOF'
+mkdir config
+cat > config/repos.yml <<'EOF'
 repos:
   - your-user/your-repo
 settings:
@@ -45,14 +46,19 @@ labels:
   - {name: enhancement, color: a2eeef}
 EOF
 
-repo-management validate -c repos.yaml   # check the YAML (no network)
-repo-management plan     -c repos.yaml   # show the diff (read-only)
-repo-management apply    -c repos.yaml   # reconcile (prompts before writing)
+repo-management validate   # check the YAML (no network)
+repo-management plan       # show the diff (read-only)
+repo-management apply      # reconcile (prompts before writing)
 ```
 
+Each command reads every `*.yml`/`*.yaml` file in `config/` (or the directory you pass with
+`--config-dir`); a file that declares `repos:` is applied to those repos, and one that doesn't
+is a base other files can [`extends:`](config.md#composing-with-extends). See
+[The config directory](config.md#the-config-directory).
+
 `plan` prints one line per change: `+` create, `~` update, `-` delete. Secret values are
-always redacted. `repo-management list-repos` prints the managed fleet across a config
-directory with no network access — see the [CLI reference](cli.md) for every command and
+always redacted. `repo-management list-repos` prints every managed repo with no network
+access — see the [CLI reference](cli.md) for every command and
 flag.
 
 !!! warning "Read the plan before your first apply"
@@ -183,7 +189,7 @@ Full field-by-field detail for every section lives in the [config reference](con
 
 Beyond the CLI, the [nivintw/repo-management repository](https://github.com/nivintw/repo-management) —
 the tool's home — is itself a working deployment: a control plane that manages its
-author's repositories with GitHub Actions, applying `config/*.yml` whenever a config change
+author's repositories with GitHub Actions, running one `apply` over `config/` whenever a config change
 lands on `main` (or on a manual run). A pull request that touches `config/` gets a read-only
 `plan` in its job summary first (skipped on fork PRs, which get no secrets). Dependency updates run per repo: each managed repo calls the reusable
 `reusable-renovate.yml` workflow, which runs [Renovate](https://docs.renovatebot.com) in that
@@ -203,8 +209,8 @@ instead of copying their logic:
 | `reusable-renovate.yml` | Run Renovate in the calling repo, scoped to itself | `client-id` (required), `dry-run`, `log-level`; secret `RENOVATE_APP_PRIVATE_KEY` (required) |
 
 Pin the `uses:` reference by SHA. For configs to copy, see the repository's
-[`examples/`](https://github.com/nivintw/repo-management/tree/main/examples): `base.yaml`
-(a shared base), `repos.yaml` (a config that extends it) and `projects.yaml` (a Projects v2
+[`examples/`](https://github.com/nivintw/repo-management/tree/main/examples): `base.yml`
+(a shared base), `repos.yml` (a config that extends it) and `projects.yml` (a Projects v2
 board).
 
 ## Development
