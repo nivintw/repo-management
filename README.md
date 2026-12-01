@@ -38,24 +38,28 @@ Requires Python 3.14+. Authentication uses a GitHub token, read from `$GITHUB_TO
 ```bash
 export GITHUB_TOKEN=ghp_...
 
-repo-management validate  -c repos.yaml   # check the YAML (no network)
-repo-management plan      -c repos.yaml   # show the diff (read-only)
-repo-management apply     -c repos.yaml   # reconcile (prompts before writing)
+repo-management validate   # check the YAML (no network)
+repo-management plan       # show the diff (read-only)
+repo-management apply      # reconcile (prompts before writing)
 ```
+
+Each command reads every `*.yml`/`*.yaml` file in `config/` (or `--config-dir DIR`). A file
+that declares `repos:` is applied to those repos; one that doesn't is a base other files can
+`extends:`.
 
 See the [CLI reference][docs-cli] for every command and flag, the
 [config reference][docs-config] for the full config-file schema and every section it
 manages, the [rulesets reference][docs-rulesets] for branch/tag ruleset details, and the
 [Projects board reference][docs-projects] for declaratively managing a GitHub Projects v2
 roadmap board and its automations. The repository's `examples/` has a fully-worked
-[`base.yaml`][example-base] + [`repos.yaml`][example-repos] pair (plus
-[`projects.yaml`][example-projects] for a board).
+[`base.yml`][example-base] + [`repos.yml`][example-repos] pair (plus
+[`projects.yml`][example-projects] for a board).
 
 ## Fleet automation
 
 Beyond the CLI, the [nivintw/repo-management repository][repo] — the tool's home — is
 itself a working deployment: a control plane that manages its author's repositories with
-GitHub Actions, applying `config/*.yml` whenever a config change lands on `main` (or on a
+GitHub Actions, running one `apply` over `config/` whenever a config change lands on `main` (or on a
 manual run). Managed repos are moving to running [Renovate] themselves by calling the
 reusable `reusable-renovate.yml` workflow (scoped to that repo); a transitional central
 runner, scoped via `repo-management list-repos --format names`, covers repos that haven't
@@ -95,9 +99,9 @@ environment/Trusted-Publisher setup.
 [PyGithub]: https://github.com/PyGithub/PyGithub
 [Renovate]: https://docs.renovatebot.com
 [repo]: https://github.com/nivintw/repo-management
-[example-base]: https://github.com/nivintw/repo-management/blob/main/examples/base.yaml
-[example-repos]: https://github.com/nivintw/repo-management/blob/main/examples/repos.yaml
-[example-projects]: https://github.com/nivintw/repo-management/blob/main/examples/projects.yaml
+[example-base]: https://github.com/nivintw/repo-management/blob/main/examples/base.yml
+[example-repos]: https://github.com/nivintw/repo-management/blob/main/examples/repos.yml
+[example-projects]: https://github.com/nivintw/repo-management/blob/main/examples/projects.yml
 [license]: https://github.com/nivintw/repo-management/blob/main/LICENSE
 [docs-cli]: https://nivintw.github.io/repo-management/cli/
 [docs-upgrade]: https://nivintw.github.io/repo-management/config/#an-empty-list-manages-nothing
