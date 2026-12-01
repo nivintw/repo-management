@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -695,3 +697,33 @@ def test_plan_repos_raises_a_rejected_token_without_waiting_on_earlier_repos(
     release.set()
 
     assert elapsed < 2
+
+
+def test_a_worker_stuck_retrying_does_not_keep_the_process_alive() -> None:
+    """A rejected token in one repo lets the process exit though another repo never finishes."""
+    script = """
+import subprocess
+import sys
+import threading
+from github import BadCredentialsException
+from repo_management import reconciler
+from repo_management.config import SharedConfig
+
+def fetch(_client, name):
+    if name == "o/stuck":
+        threading.Event().wait()  # a request that never comes back
+    raise BadCredentialsException(401, {"message": "Bad credentials"})
+
+reconciler.get_repo = fetch
+reconciler.build_managers = lambda **_kw: []
+try:
+    reconciler.plan_repos(object, [("o/stuck", SharedConfig()), ("o/bad", SharedConfig())])
+except BadCredentialsException:
+    print("raised")
+"""
+    result = subprocess.run(  # noqa: S603 - runs this interpreter on a literal script
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=20, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "raised"

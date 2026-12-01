@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import datetime as dt
 import enum
-import os
-import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -255,15 +253,7 @@ def _plans(
 ) -> list[Plan]:
     with _api_errors():
         get_client(token)  # a missing or malformed token fails once, here, not per repo
-        try:
-            return plan_repos(lambda: get_client(token), targets, force_secrets=force_secrets)
-        except KeyboardInterrupt:
-            # Nothing is written while planning, so leave at once instead of letting the
-            # interpreter join worker threads that may still be retrying.
-            err_console.print("[yellow]interrupted[/yellow] while planning; nothing was written")
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(130)
+        return plan_repos(lambda: get_client(token), targets, force_secrets=force_secrets)
 
 
 @app.command()
