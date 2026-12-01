@@ -158,9 +158,9 @@ def _print_changes(title: str, changes: list[Change]) -> None:
 
 def _apply_changes(changes: list[Change], *, yes: bool) -> None:
     """Confirm (unless ``yes``), apply each change, and report — or note nothing to do."""
-    # Refuse a plan carrying a diagnostic, before writing anything — the same gate
-    # the per-repo `apply` holds. A diagnostic's own apply() raises RuntimeError, so without
-    # this the confirm prompt would count it as a change and blow up partway through.
+    # Refuse a plan carrying a diagnostic, before writing anything — a board is one unit, the
+    # way the per-repo `apply` treats one repo. A diagnostic's own apply() raises RuntimeError,
+    # so without this the confirm prompt would count it as a change and blow up partway through.
     problems = [change for change in changes if change.unresolved]
     if problems:
         msg = f"{len(problems)} problem(s) — fix them and re-run; nothing was applied."
