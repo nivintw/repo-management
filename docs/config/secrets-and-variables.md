@@ -122,8 +122,8 @@ Both overrides apply the same way to environment-scoped secrets
 
 !!! warning "Uncertainty leaves the old value in place"
     Every path the comparison can't resolve — a source it can't read (a permission error logs
-    a warning but does **not** fail the run; an invalid token or exhausted rate limit stops the
-    run like anywhere else), a name mismatch, an undatable side — biases
+    a warning but does **not** fail the run; a token GitHub rejects stops the run like
+    anywhere else), a name mismatch, an undatable side — biases
     toward *not* re-pushing. That protects a value someone rotated by hand, but it means a
     source rotation can silently fail to propagate. When you need a rotation to reach the fleet
     for certain, use **`--force-secrets`** rather than relying on the automatic comparison.

@@ -239,15 +239,15 @@ tokens always include.
 | `variables` | Variables | `repo` |
 | `environments` | Actions (read), Administration (write) and Environments; organization **Members: read** for `Team` reviewers | `repo` (+ `read:org` for team reviewers) |
 | `rulesets` | Administration; organization **Members: read** to resolve `Team` bypass actors | `repo` (+ `read:org` for `Team` bypass actors) |
-| `pages` | Pages, plus Administration to change. Without Pages, the read returns 403 and Pages is skipped for that repo with a warning; every other section still reconciles. A 403 that is really an exhausted rate limit is not skipped — it stops the run | `repo` |
+| `pages` | Pages, plus Administration to change. Without Pages, the read returns 403 and Pages is skipped for that repo with a warning; every other section still reconciles | `repo` |
 
 Two more reads happen outside a section:
 
 - **Source-secret timestamps.** Under GitHub Actions, `plan` and `apply` read the Actions
   secrets of the repo they run in (`$GITHUB_REPOSITORY`), which needs **Secrets: read** there.
   The read is skipped under `--force-secrets` and when no secret uses `value_from_env`. If
-  GitHub refuses it, they warn and leave existing secrets alone; an invalid token or exhausted
-  rate limit stops the run instead.
+  GitHub refuses it, they warn and leave existing secrets alone; a token GitHub rejects stops
+  the run instead.
 - **Custom-role bypass actors.** Resolving a `RepositoryRole` bypass actor by `actor_slug` lists
   the organization's custom repository roles. GitHub's fine-grained permission tables don't
   cover that endpoint; its own docs require an organization admin, or an admin of one of the
@@ -269,17 +269,23 @@ every repo it skipped or that had a write fail (see
 
 An error while reading one repository (or resolving a reviewer or bypass actor) costs that
 repository's diff, or that one domain of it, and nothing else — see
-[Every repo is independent](#every-repo-is-independent). Two conditions still stop the whole
-run with a single `error:` line, because they would fail identically for every repository: a
-token GitHub rejects as invalid, and an exhausted rate limit. Writes already made before one of
-those are kept; re-run once it's resolved. If it interrupts `apply` (as does Ctrl-C), `apply`
+[Every repo is independent](#every-repo-is-independent).
+
+Conditions that clear up on their own are waited out rather than failed: a rate limit waits as
+long as GitHub says, and a GitHub server error or a network failure is retried with backoff (up
+to two minutes between tries). There's no limit on how long a run keeps waiting; in CI, the
+workflow job's timeout is what bounds a run that never recovers.
+
+One condition stops the whole run with a single `error:` line: a token GitHub rejects as
+invalid. It won't fix itself, and every repository would fail the same way. Writes already made
+before it are kept; re-run once it's resolved. If it interrupts `apply` (as does Ctrl-C), `apply`
 first prints what it had applied, any failed writes, and the repos it never reached:
 
 ```text
 not reached: {names}
 ```
 
-When a GitHub error stops the whole run — one of those two, or any API error in the
+When a GitHub error stops the whole run — a rejected token, or any API error in the
 [`projects`](#projects) commands — it prints as:
 
 ```text

@@ -527,8 +527,7 @@ in place; list the old one with `absent: true` (and its events) to remove it.
 GitHub Pages configuration. Omitting `pages:` entirely leaves it unmanaged; declaring it
 with `enabled: false` disables Pages if it's currently on. If the token lacks the Pages
 permission, the read returns 403: Pages is skipped for that repo with a warning, every other
-section still reconciles, and the run's exit status is unaffected. A 403 that is really an
-exhausted rate limit is not treated this way — it stops the whole run. Any other read error
+section still reconciles, and the run's exit status is unaffected. Any other read error
 becomes a `! [pages]` line for that repo, which `apply` then skips.
 
 | Field | Type | Default | Notes |
