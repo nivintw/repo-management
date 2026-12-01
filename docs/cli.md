@@ -81,7 +81,7 @@ ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line
 A `!` line is also how a *read* failure surfaces. Managers query GitHub while planning, and
 those queries fail for reasons specific to one repository — a plan tier that doesn't carry
 rulesets, an Actions endpoint that only exists for one visibility, a token without admin, a
-repo renamed out from under the config. None of that aborts the run:
+repo that was deleted or isn't visible to the token. None of that aborts the run:
 
 - A **manager** that fails contributes a `!` line for its own domain; the other domains for
   that repo still plan.
@@ -272,7 +272,12 @@ repository's diff, or that one domain of it, and nothing else — see
 [Every repo is independent](#every-repo-is-independent). Two conditions still stop the whole
 run with a single `error:` line, because they would fail identically for every repository: a
 token GitHub rejects as invalid, and an exhausted rate limit. Writes already made before one of
-those are kept; re-run once it's resolved.
+those are kept; re-run once it's resolved. If it interrupts `apply` (as does Ctrl-C), `apply`
+first prints what it had applied, any failed writes, and the repos it never reached:
+
+```text
+not reached: {names}
+```
 
 When a GitHub error stops the whole run — one of those two, or any API error in the
 [`projects`](#projects) commands — it prints as:
