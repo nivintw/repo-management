@@ -19,6 +19,7 @@ from repo_management.changes import Action, Change
 from repo_management.config import Config, ConfigError, Environment, Secret, Settings, SharedConfig
 from repo_management.managers import build_managers
 from repo_management.reconciler import (
+    ApplyReport,
     RepoPlan,
     apply_plan,
     plan_config,
@@ -206,7 +207,7 @@ def test_apply_plan_invokes_each_change() -> None:
             Change("x", Action.UPDATE, "b", None, None, lambda: calls.append("b")),
         ],
     )
-    apply_plan(plan)
+    apply_plan(plan, ApplyReport("o/r"))
     assert calls == ["a", "b"]
 
 
@@ -246,7 +247,8 @@ def test_apply_plan_skips_diagnostics() -> None:
     """
     calls: list[str] = []
     good = Change("x", Action.CREATE, "a", None, None, lambda: calls.append("a"))
-    report = apply_plan(RepoPlan("o/r", [good, _diagnostic("variable:X")]))
+    report = ApplyReport("o/r")
+    apply_plan(RepoPlan("o/r", [good, _diagnostic("variable:X")]), report)
     assert calls == ["a"]
     assert report.failed == []
 
@@ -369,7 +371,9 @@ def test_apply_plan_isolates_a_failing_change() -> None:
         ],
     )
 
-    report = apply_plan(plan)
+    report = ApplyReport("o/r")
+
+    apply_plan(plan, report)
 
     # The webhooks 403 says nothing about labels, so both label writes still ran.
     assert calls == ["a", "b"]
@@ -384,7 +388,9 @@ def test_apply_plan_reports_a_clean_run() -> None:
     """Every change applying cleanly reports ok with each change recorded."""
     plan = RepoPlan("o/r", [Change("labels", Action.CREATE, "label:a", None, None, lambda: None)])
 
-    report = apply_plan(plan)
+    report = ApplyReport("o/r")
+
+    apply_plan(plan, report)
 
     assert report.failed == []
     assert report.repo_name == "o/r"
@@ -494,7 +500,9 @@ def test_apply_plan_keeps_the_traceback_for_an_unanticipated_write_failure() -> 
         ],
     )
 
-    report = apply_plan(plan)
+    report = ApplyReport("o/r")
+
+    apply_plan(plan, report)
 
     errors = {change.target: error for change, error in report.failed}
     assert "Traceback" in errors["label:a"]  # unanticipated -> keeps the stack
@@ -532,7 +540,9 @@ def test_apply_plan_attempts_every_change_after_a_failure() -> None:
         ],
     )
 
-    report = apply_plan(plan)
+    report = ApplyReport("o/r")
+
+    apply_plan(plan, report)
 
     assert applied == ["ruleset:old", "a"]  # same section and other section both still ran
     assert [change.target for change in report.applied] == ["ruleset:old", "label:a"]
@@ -561,7 +571,7 @@ def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:
     )
 
     with pytest.raises(BadCredentialsException):
-        apply_plan(plan)
+        apply_plan(plan, ApplyReport("o/r"))
 
 
 def test_plan_repo_lets_a_fleet_fatal_condition_escape(monkeypatch: pytest.MonkeyPatch) -> None:

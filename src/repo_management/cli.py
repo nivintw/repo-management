@@ -47,7 +47,7 @@ from repo_management.roadmap import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Generator
 
     from repo_management.changes import Change
 
@@ -113,10 +113,12 @@ _ForceSecretsOpt = Annotated[
 
 
 def _fail(message: str) -> typer.Exit:
-    # soft_wrap: an error can name every repo that failed, and hard-wrapping to the terminal
-    # width would break a name across lines — leaving the one line that says what to re-run
-    # neither greppable nor copy-pasteable out of a CI log.
-    err_console.print(f"[red]error:[/red] {message}", soft_wrap=True)
+    # Escaped: messages carry repo names, titles and API text this tool doesn't control, and Rich
+    # would read a `[...]` in one as markup — dropping part of it, or crashing on a stray closing
+    # tag. soft_wrap: an error can name every repo that failed, and hard-wrapping to the terminal
+    # width would break a name across lines, leaving the line that says what to re-run neither
+    # greppable nor copy-pasteable out of a CI log.
+    err_console.print(f"[red]error:[/red] {escape(message)}", soft_wrap=True)
     return typer.Exit(1)
 
 
@@ -153,7 +155,9 @@ def _print_changes(title: str, changes: list[Change]) -> None:
         header += f", {problems} problem(s)"
     console.print(f"[bold]{title}[/bold] — {header}:")
     for change in changes:
-        console.print(f"  {escape(change.describe())}")
+        # soft_wrap: a diagnostic for an unexpected failure carries a traceback, and hard-wrapping
+        # it breaks file paths mid-token so the stack can't be grepped or pasted out of a CI log.
+        console.print(f"  {escape(change.describe())}", soft_wrap=True)
 
 
 def _apply_changes(changes: list[Change], *, yes: bool) -> None:
@@ -237,15 +241,6 @@ def _partition(plans: list[RepoPlan]) -> tuple[list[RepoPlan], list[tuple[str, s
     return ready, held
 
 
-def _names(repo_names: Iterable[str]) -> str:
-    """Join repo names for a roll-up line, escaped.
-
-    Names come from config, and Rich would read a `[...]` in one as markup — silently swallowing
-    part of the name on the very line that says which repos to re-run.
-    """
-    return ", ".join(escape(name) for name in repo_names)
-
-
 def _report_skipped(skipped: list[tuple[str, str]]) -> None:
     """Name every repo being held back, and why — *before* the operator is asked to confirm.
 
@@ -264,13 +259,29 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
     its successes would read as a clean sweep while leaving repos silently unreconciled. Repos
     already in sync have no outcome to report and are covered by the plan printed above.
     """
-    applied = sum(len(report.applied) for report in reports)
-    failed = sum(len(report.failed) for report in reports)
-
     if not reports and not skipped:
         console.print("\n[green]nothing to do[/green]")
         return
+    _print_outcomes(reports)
 
+    # Name the repos, as `plan`'s roll-up does. A partially-applied fleet is the state an
+    # operator most needs to size, and a bare count doesn't say which repos to re-run.
+    parts = []
+    failed = sum(len(report.failed) for report in reports)
+    if failed:
+        broken = sorted({report.repo_name for report in reports if report.failed})
+        parts.append(
+            f"{failed} change(s) failed across {len(broken)} repo(s) ({', '.join(broken)})"
+        )
+    if skipped:
+        parts.append(f"{len(skipped)} repo(s) skipped ({', '.join(name for name, _ in skipped)})")
+    if parts:
+        raise _fail("; ".join(parts) + ".")
+
+
+def _print_outcomes(reports: list[ApplyReport]) -> None:
+    """Print how many writes landed, then each failed write with its reason."""
+    applied = sum(len(report.applied) for report in reports)
     if applied:
         applied_repos = sum(1 for report in reports if report.applied)
         console.print(
@@ -283,17 +294,6 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
                 f"[red]failed[/red] {escape(report.repo_name)} {escape(change.target)}",
                 error,
             )
-
-    # Name the repos, as `plan`'s roll-up does. A partially-applied fleet is the state an
-    # operator most needs to size, and a bare count doesn't say which repos to re-run.
-    parts = []
-    if failed:
-        broken = sorted({report.repo_name for report in reports if report.failed})
-        parts.append(f"{failed} change(s) failed across {len(broken)} repo(s) ({_names(broken)})")
-    if skipped:
-        parts.append(f"{len(skipped)} repo(s) skipped ({_names(name for name, _ in skipped)})")
-    if parts:
-        raise _fail("; ".join(parts) + ".")
 
 
 @app.command()
@@ -355,7 +355,7 @@ def plan(
     unhealthy = [item for item in plans if item.problems]
     if unhealthy:
         problems = sum(len(item.problems) for item in unhealthy)
-        names = _names(item.repo_name for item in unhealthy)
+        names = ", ".join(item.repo_name for item in unhealthy)
         msg = (
             f"{problems} problem(s) across {len(unhealthy)} repo(s) ({names}) "
             f"— see the ! line(s) above."
@@ -395,7 +395,23 @@ def apply(
         if total and not yes and not typer.confirm(f"\nApply {total} change(s)?"):
             msg = "aborted"
             raise _fail(msg)
-        _report_apply([apply_plan(item) for item in ready if item.actionable], skipped)
+        writable = [item for item in ready if item.actionable]
+        reports: list[ApplyReport] = []
+        try:
+            for item in writable:
+                reports.append(ApplyReport(item.repo_name))
+                apply_plan(item, reports[-1])
+        except BaseException:
+            # Interrupted (Ctrl-C, or a condition that stops the run): say which writes already
+            # landed and which repos were never reached, before the interruption surfaces.
+            _print_outcomes(reports)
+            unreached = [item.repo_name for item in writable[len(reports) :]]
+            if unreached:
+                err_console.print(
+                    f"[yellow]not reached[/yellow]: {escape(', '.join(unreached))}", soft_wrap=True
+                )
+            raise
+        _report_apply(reports, skipped)
 
 
 projects_app = typer.Typer(

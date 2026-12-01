@@ -41,16 +41,36 @@ def test_get_client_strips_a_trailing_newline() -> None:
     assert auth.token == "tok"
 
 
-@pytest.mark.parametrize("token", ["to k", "tok\x00en", "tok\nen"])
+@pytest.mark.parametrize("token", ["to k", "tok\x00en", "tok\nen", "tok—en"])
 def test_get_client_rejects_a_token_that_cannot_be_a_header(token: str) -> None:
     """An unsendable token fails here, without its value in the message.
 
-    Left to `requests`, the error would quote the whole Authorization header, and isolating
-    failures per repository would then print the token once per repo.
+    Left to `requests`/`http.client`, the error would quote the whole Authorization header or
+    repeat once per repository; a pasted em dash is printable but still can't be sent.
     """
     with pytest.raises(ConfigError, match="can't be sent as an HTTP header") as caught:
         get_client(token)
     assert token not in str(caught.value)
+    assert "from --token" in str(caught.value)  # names where the bad value came from
+
+
+def test_get_client_names_the_environment_as_the_bad_tokens_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bad token read from GITHUB_TOKEN is blamed on GITHUB_TOKEN, not on --token."""
+    monkeypatch.setenv("GITHUB_TOKEN", "to k")
+    with pytest.raises(ConfigError, match="from GITHUB_TOKEN"):
+        get_client()
+
+
+@pytest.mark.parametrize("token", [" ", "\n", " \t\n"])
+def test_get_client_treats_a_whitespace_only_token_as_missing(
+    monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    """A whitespace-only token (an empty secret plus a newline) reads as no token, cleanly."""
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    with pytest.raises(ConfigError, match="no GitHub token"):
+        get_client(token)
 
 
 def test_get_repo_success() -> None:
