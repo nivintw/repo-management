@@ -5,8 +5,8 @@
 # codified so it's reproducible instead of hand-built and drift-prone. Reconciled with the
 # `projects` commands (NOT the per-repo plan/apply — a board is owner-level, not a repo):
 #
-#   repo-management projects plan  -c config/projects.yaml
-#   repo-management projects apply -c config/projects.yaml
+#   repo-management projects plan  -c config/projects.yml
+#   repo-management projects apply -c config/projects.yml
 #
 # AUTH: this is a USER-owned board, which requires a CLASSIC PAT with the `project` scope
 # (read+write; `read:project` alone suffices for `plan`). Fine-grained PATs expose a Projects

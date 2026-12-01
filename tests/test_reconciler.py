@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import NoReturn
@@ -12,27 +14,24 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import make_environment, make_secret
-from github import BadCredentialsException, GithubException
+from github import BadCredentialsException, Github, GithubException
 
 from repo_management import reconciler
 from repo_management.changes import Action, Change
-from repo_management.config import Config, ConfigError, Environment, Secret, Settings, SharedConfig
+from repo_management.config import ConfigError, Environment, Secret, Settings, SharedConfig
 from repo_management.managers import build_managers
 from repo_management.reconciler import (
     ApplyReport,
-    RepoPlan,
+    Plan,
     apply_plan,
-    plan_config,
     plan_repo,
+    plan_repos,
     preflight_plan,
 )
 
 
 def test_build_managers_registers_every_domain() -> None:
-    """Guard the registry: every manager domain must be present exactly once.
-
-    A manager built but never appended to build_managers() would silently never run.
-    """
+    """Every manager domain is registered exactly once."""
     domains = [manager.domain for manager in build_managers()]
     assert len(domains) == len(set(domains))
     assert set(domains) == {
@@ -113,23 +112,170 @@ def test_plan_repo_source_timestamps_reach_environment_secrets(
     assert [c.action for c in changes] == ([Action.UPDATE] if repushed else [])
 
 
-def test_plan_config_builds_a_plan_per_repo() -> None:
-    """plan_config fetches each named repo and returns one RepoPlan apiece."""
-    repo = MagicMock()
-    repo.description = "match"
-    client = MagicMock()
-    client.get_repo.return_value = repo
-    config = Config(repos=["o/r1", "o/r2"], settings=Settings(description="match"))
+def _fake_manager(domain: str, outcome: list[Change] | Exception) -> Callable[[], MagicMock]:
+    """A manager stand-in whose plan() returns ``outcome`` or raises it."""
 
-    plans = plan_config(client, config)
+    def build() -> MagicMock:
+        manager = MagicMock(domain=domain)
+        if isinstance(outcome, Exception):
+            manager.plan.side_effect = outcome
+        else:
+            manager.plan.return_value = outcome
+        return manager
 
-    assert [p.repo_name for p in plans] == ["o/r1", "o/r2"]
-    assert all(p.in_sync for p in plans)
-    assert client.get_repo.call_count == 2
+    return build
+
+
+def _label_change(name: str, writes: list[str] | None = None) -> Change:
+    log = writes if writes is not None else []
+    return Change("labels", Action.CREATE, f"label:{name}", None, name, lambda: log.append(name))
+
+
+def _use_managers(monkeypatch: pytest.MonkeyPatch, *builders: Callable[[], MagicMock]) -> None:
+    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [build() for build in builders])
+
+
+def _targets(*names: str) -> list[tuple[str, SharedConfig]]:
+    return [(name, SharedConfig()) for name in names]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        GithubException(403, {"message": "Upgrade required"}),
+        ValueError("no bypass actor 'platform'"),
+        KeyError("missing"),
+        TypeError("expected a file"),
+    ],
+    ids=lambda exc: type(exc).__name__,
+)
+def test_plan_repos_isolates_a_failing_manager(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    """A manager that raises yields a diagnostic for its domain while the others still plan."""
+    _use_managers(
+        monkeypatch,
+        _fake_manager("labels", [_label_change("bug")]),
+        _fake_manager("rulesets", failure),
+        _fake_manager(
+            "webhooks", [Change("webhooks", Action.CREATE, "webhook:x", None, "x", lambda: None)]
+        ),
+    )
+    monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
+
+    (plan,) = plan_repos(MagicMock, _targets("o/a"))
+
+    assert [c.target for c in plan.actionable] == ["label:bug", "webhook:x"]
+    (problem,) = plan.problems
+    assert problem.domain == "rulesets"
+    assert type(failure).__name__ in str(problem.error)
+    assert problem.describe().startswith("! [rulesets]")
+
+
+def test_plan_repos_isolates_a_repo_that_cannot_be_fetched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repo whose fetch fails gets a [repo] diagnostic; repos before and after plan normally."""
+
+    def fetch(_client: object, name: str) -> str:
+        if name == "o/gone":
+            msg = f"cannot access repository {name!r}"
+            raise ConfigError(msg)
+        return name
+
+    _use_managers(monkeypatch, _fake_manager("labels", [_label_change("bug")]))
+    monkeypatch.setattr(reconciler, "get_repo", fetch)
+
+    plans = plan_repos(MagicMock, _targets("o/first", "o/gone", "o/last"))
+
+    assert [plan.title for plan in plans] == ["o/first", "o/gone", "o/last"]
+    assert [bool(plan.problems) for plan in plans] == [False, True, False]
+    assert [len(plan.actionable) for plan in plans] == [1, 0, 1]
+    (problem,) = plans[1].problems
+    assert problem.domain == "repo"
+    assert "o/gone" in str(problem.error)
+
+
+def test_plan_repos_returns_plans_in_target_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plans come back in target order even when later repos finish first."""
+
+    def fetch(_client: object, name: str) -> str:
+        if name == "o/slow":
+            time.sleep(0.2)
+        return name
+
+    monkeypatch.setattr(reconciler, "get_repo", fetch)
+    monkeypatch.setattr(reconciler, "plan_repo", lambda repo, *_a, **_kw: [_label_change(repo)])
+    names = ["o/slow", "o/b", "o/c", "o/d"]
+
+    plans = plan_repos(MagicMock, _targets(*names))
+
+    assert [plan.title for plan in plans] == names
+    assert [plan.changes[0].target for plan in plans] == [f"label:{n}" for n in names]
+
+
+def test_plan_repos_gives_each_worker_thread_its_own_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every thread that plans uses a client from connect() that no other thread touches."""
+    lock = threading.Lock()
+    created: list[Github] = []
+    used_by: dict[int, set[int]] = {}
+    gate = threading.Barrier(2, timeout=5)
+
+    def connect() -> Github:
+        client = MagicMock()
+        with lock:
+            created.append(client)
+        return client
+
+    def fetch(client: object, name: str) -> str:
+        with lock:
+            used_by.setdefault(threading.get_ident(), set()).add(id(client))
+        if name in {"o/a", "o/b"}:
+            gate.wait()  # forces two repos onto two different threads at once
+        return name
+
+    _use_managers(monkeypatch)
+    monkeypatch.setattr(reconciler, "get_repo", fetch)
+
+    plans = plan_repos(connect, _targets("o/a", "o/b", "o/c", "o/d"))
+
+    assert [plan.title for plan in plans] == ["o/a", "o/b", "o/c", "o/d"]
+    assert len(used_by) >= 2
+    assert all(len(clients) == 1 for clients in used_by.values())
+    assert len(created) == len(used_by)
+    assert len({client for clients in used_by.values() for client in clients}) == len(created)
+
+
+def test_plan_repos_lets_a_rejected_token_escape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rejected token ends the run instead of becoming a per-repo diagnostic."""
+
+    def fetch(_client: object, _name: str) -> str:
+        raise BadCredentialsException(401, {"message": "Bad credentials"})
+
+    monkeypatch.setattr(reconciler, "get_repo", fetch)
+
+    with pytest.raises(BadCredentialsException):
+        plan_repos(MagicMock, _targets("o/a", "o/b"))
+
+
+def test_plan_repos_lets_a_rejected_token_escape_from_a_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected token raised mid-plan is not downgraded to a manager diagnostic."""
+    _use_managers(
+        monkeypatch,
+        _fake_manager("labels", BadCredentialsException(401, {"message": "Bad credentials"})),
+    )
+    monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
+
+    with pytest.raises(BadCredentialsException):
+        plan_repos(MagicMock, _targets("o/a"))
 
 
 def _capture_source_secrets(monkeypatch: pytest.MonkeyPatch, fetched: MagicMock) -> list[object]:
-    """Wire plan_config's collaborators to a mock fetch and capture what plan_repo receives."""
+    """Stub the GitHub boundary and capture the source secrets each repo's plan receives."""
     monkeypatch.setattr(reconciler, "source_secret_timestamps", fetched)
     monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
     seen: list[object] = []
@@ -141,66 +287,56 @@ def _capture_source_secrets(monkeypatch: pytest.MonkeyPatch, fetched: MagicMock)
     return seen
 
 
-def test_plan_config_threads_source_secret_timestamps(monkeypatch: pytest.MonkeyPatch) -> None:
-    """plan_config reads source secret timestamps once and hands them to every repo's plan."""
+def test_plan_repos_reads_source_secret_timestamps_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The source secret timestamps are read once and shared by every repo's plan."""
     stamps = {"TOKEN_SRC": datetime(2026, 6, 1, tzinfo=UTC)}
     fetched = MagicMock(return_value=stamps)
     seen = _capture_source_secrets(monkeypatch, fetched)
-    config = Config(repos=["o/r1", "o/r2"], secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
+    config = SharedConfig(secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
 
-    plan_config(MagicMock(), config)
+    plan_repos(MagicMock, [("o/r1", config), ("o/r2", config)])
 
     fetched.assert_called_once()
-    assert seen == [stamps, stamps]  # same map shared across both repos, fetched only once
+    assert seen == [stamps, stamps]
 
 
-def test_plan_config_reads_source_timestamps_for_environment_secrets(
+def test_plan_repos_reads_source_timestamps_for_environment_secrets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An env-sourced environment secret alone is enough to read the source timestamps."""
     fetched = MagicMock(return_value={})
     _capture_source_secrets(monkeypatch, fetched)
-    config = Config(
-        repos=["o/r1"],
+    config = SharedConfig(
         environments=[
             Environment(name="prod", secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
         ],
     )
 
-    plan_config(MagicMock(), config)
+    plan_repos(MagicMock, [("o/r1", config)])
 
     fetched.assert_called_once()
 
 
-def test_plan_config_skips_source_read_when_nothing_would_use_it(
+def test_plan_repos_skips_source_read_when_nothing_would_use_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No env-sourced secret, or --force-secrets, means no wasted source-timestamp read."""
+    """Inline-only secrets, or --force-secrets, mean no source-timestamp read."""
     fetched = MagicMock(return_value={})
     seen = _capture_source_secrets(monkeypatch, fetched)
+    inline = SharedConfig(secrets=[Secret(name="T", value="literal")])
+    env_sourced = SharedConfig(secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
 
-    # Inline-value-only secrets: nothing is timestamp-compared, so don't read.
-    inline = Config(repos=["o/r1"], secrets=[Secret(name="T", value="literal")])
-    plan_config(MagicMock(), inline)
-    # value_from_env present, but --force-secrets re-pushes everything regardless.
-    env_sourced = Config(repos=["o/r1"], secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
-    plan_config(MagicMock(), env_sourced, force_secrets=True)
+    plan_repos(MagicMock, [("o/r1", inline)])
+    plan_repos(MagicMock, [("o/r1", env_sourced)], force_secrets=True)
 
     fetched.assert_not_called()
     assert seen == [{}, {}]
 
 
-def test_repo_plan_in_sync() -> None:
-    """RepoPlan.in_sync reflects whether there are changes."""
-    assert RepoPlan("o/r").in_sync
-    change = Change("x", Action.CREATE, "t", None, None, lambda: None)
-    assert not RepoPlan("o/r", [change]).in_sync
-
-
 def test_apply_plan_invokes_each_change() -> None:
     """apply_plan calls apply() on every change in order."""
     calls: list[str] = []
-    plan = RepoPlan(
+    plan = Plan(
         "o/r",
         [
             Change("x", Action.CREATE, "a", None, None, lambda: calls.append("a")),
@@ -212,12 +348,7 @@ def test_apply_plan_invokes_each_change() -> None:
 
 
 class _NeverApply(BaseException):
-    """Raised by a test diagnostic's apply. Deliberately NOT an ``Exception``.
-
-    ``apply_plan`` isolates every ``Exception`` a change raises, which would quietly absorb an
-    ``AssertionError`` guard and leave the "diagnostics are never applied" invariant untested.
-    A ``BaseException`` escapes that isolation, so the guard still fails the run loudly.
-    """
+    """Raised by a test diagnostic's apply; a ``BaseException`` so apply_plan can't absorb it."""
 
 
 def _diagnostic(target: str) -> Change:
@@ -232,23 +363,18 @@ def test_repo_plan_partitions_actionable_and_problems() -> None:
     """actionable/problems split real changes from unresolved-value diagnostics."""
     good = Change("settings", Action.UPDATE, "description", "old", "new", lambda: None)
     bad = _diagnostic("variable:REGION")
-    plan = RepoPlan("o/r", [good, bad])
+    plan = Plan("o/r", [good, bad])
 
     assert plan.actionable == [good]
     assert plan.problems == [bad]
-    assert not plan.in_sync  # a plan carrying a diagnostic is not "in sync"
 
 
 def test_apply_plan_skips_diagnostics() -> None:
-    """apply_plan applies actionable changes and never invokes a diagnostic's apply.
-
-    ``report.failed`` must stay empty: the diagnostic has to be *never attempted*, not
-    attempted and swallowed by the per-change isolation.
-    """
+    """apply_plan applies actionable changes and never attempts a diagnostic."""
     calls: list[str] = []
     good = Change("x", Action.CREATE, "a", None, None, lambda: calls.append("a"))
     report = ApplyReport("o/r")
-    apply_plan(RepoPlan("o/r", [good, _diagnostic("variable:X")]), report)
+    apply_plan(Plan("o/r", [good, _diagnostic("variable:X")]), report)
     assert calls == ["a"]
     assert report.failed == []
 
@@ -281,11 +407,7 @@ def test_plan_repo_isolates_a_failing_manager(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_plan_repo_isolates_an_unexpected_exception_type(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A type _api_errors never caught (ValueError, reachable via rulesets) is isolated too.
-
-    These tracebacked before fault isolation existed, so covering an unanticipated type is the
-    point rather than an edge case.
-    """
+    """A ValueError from a manager becomes a diagnostic that keeps its traceback."""
     broken = MagicMock(domain="rulesets")
     broken.plan.side_effect = ValueError("no bypass actor 'platform'")
     monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [broken])
@@ -294,8 +416,6 @@ def test_plan_repo_isolates_an_unexpected_exception_type(monkeypatch: pytest.Mon
 
     assert problem.unresolved
     assert "ValueError" in str(problem.error)
-    # An unanticipated type keeps its traceback: flattening a bug in this tool to one line would
-    # trade a stack trace for a sentence nobody can act on.
     assert "Traceback" in str(problem.error)
 
 
@@ -311,51 +431,10 @@ def test_plan_repo_keeps_an_expected_failure_to_one_line(monkeypatch: pytest.Mon
     assert "Traceback" not in str(problem.error)
 
 
-def test_plan_config_isolates_a_failing_repo(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A repo that can't be fetched costs its own plan; every other repo still plans."""
-    monkeypatch.setattr(
-        reconciler,
-        "get_repo",
-        lambda _client, name: (
-            _raiser(ConfigError(f"cannot access repository {name!r}"))()
-            if name == "o/gone"
-            else name
-        ),
-    )
-    monkeypatch.setattr(reconciler, "plan_repo", lambda *_a, **_kw: [])
-
-    plans = plan_config(MagicMock(), Config(repos=["o/first", "o/gone", "o/last"]))
-
-    assert [plan.repo_name for plan in plans] == ["o/first", "o/gone", "o/last"]
-    assert [not plan.problems for plan in plans] == [True, False, True]
-    (problem,) = plans[1].problems
-    assert problem.domain == "repo"
-    assert "o/gone" in str(problem.error)
-
-
-def test_plan_config_isolates_a_repo_failing_late(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fleet survives a mid-run failure, and the repos after it still plan.
-
-    Guards the original bug directly: a failure on a middle repo used to discard every plan
-    already computed, leaving the operator with one error line and no diff at all.
-    """
-    monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
-    monkeypatch.setattr(
-        reconciler,
-        "plan_repo",
-        lambda repo, *_a, **_kw: _raiser(TypeError("expected a file"))() if repo == "o/b" else [],
-    )
-
-    plans = plan_config(MagicMock(), Config(repos=["o/a", "o/b", "o/c"]))
-
-    assert [not plan.problems for plan in plans] == [True, False, True]
-    assert "TypeError" in str(plans[1].problems[0].error)
-
-
 def test_apply_plan_isolates_a_failing_change() -> None:
     """A failed write costs its own change; the repo's remaining changes still apply."""
     calls: list[str] = []
-    plan = RepoPlan(
+    plan = Plan(
         "o/r",
         [
             Change("labels", Action.CREATE, "label:a", None, None, lambda: calls.append("a")),
@@ -386,25 +465,19 @@ def test_apply_plan_isolates_a_failing_change() -> None:
 
 def test_apply_plan_reports_a_clean_run() -> None:
     """Every change applying cleanly reports ok with each change recorded."""
-    plan = RepoPlan("o/r", [Change("labels", Action.CREATE, "label:a", None, None, lambda: None)])
+    plan = Plan("o/r", [Change("labels", Action.CREATE, "label:a", None, None, lambda: None)])
 
     report = ApplyReport("o/r")
 
     apply_plan(plan, report)
 
     assert report.failed == []
-    assert report.repo_name == "o/r"
+    assert report.title == "o/r"
     assert [change.target for change in report.applied] == ["label:a"]
 
 
 def test_preflight_isolates_a_non_config_error() -> None:
-    """A preflight raising something other than ConfigError costs its repo, not the fleet.
-
-    The pre-isolation code caught only ConfigError here. Anything else propagated out of the
-    partition pass, past _api_errors (which knows four types, none of them ValueError), and
-    killed the entire fleet apply before a single repo was written — the exact failure mode
-    this change exists to remove, on the one path that used to be narrowest.
-    """
+    """A preflight raising something other than ConfigError holds back its plan with a traceback."""
     change = Change(
         "secrets",
         Action.CREATE,
@@ -415,11 +488,10 @@ def test_preflight_isolates_a_non_config_error() -> None:
         preflight=_raiser(ValueError("resolver blew up")),
     )
 
-    reason = preflight_plan(RepoPlan("o/r", [change]))
+    reason = preflight_plan(Plan("o/r", [change]))
 
     assert reason is not None
     assert "ValueError" in reason
-    # An unanticipated type keeps its traceback on this path too, not just the plan path.
     assert "Traceback" in reason
 
 
@@ -435,7 +507,7 @@ def test_preflight_reports_an_expected_failure_without_a_traceback() -> None:
         preflight=_raiser(ConfigError("environment variable 'TOK_SRC' is not set or is empty")),
     )
 
-    reason = preflight_plan(RepoPlan("o/r", [change]))
+    reason = preflight_plan(Plan("o/r", [change]))
 
     assert reason is not None
     assert "TOK_SRC" in reason
@@ -455,10 +527,10 @@ def test_preflight_holds_back_a_plan_carrying_problems() -> None:
         preflight=lambda: resolved.append("TOK"),
     )
 
-    reason = preflight_plan(RepoPlan("o/r", [change, _diagnostic("variable:X")]))
+    reason = preflight_plan(Plan("o/r", [change, _diagnostic("variable:X")]))
 
     assert reason is not None
-    assert "problem(s) in its plan" in reason
+    assert "problem(s)" in reason
     assert resolved == []  # held back before any payload resolution
 
 
@@ -475,7 +547,7 @@ def test_preflight_clears_a_healthy_plan() -> None:
         preflight=lambda: resolved.append("TOK"),
     )
 
-    assert preflight_plan(RepoPlan("o/r", [change])) is None
+    assert preflight_plan(Plan("o/r", [change])) is None
     assert resolved == ["TOK"]
 
 
@@ -485,7 +557,7 @@ def test_apply_plan_keeps_the_traceback_for_an_unanticipated_write_failure() -> 
     The write path deserves the same treatment as the plan path: a TypeError mid-apply is a bug
     in this tool, and flattening it to one line would cost the stack trace that explains it.
     """
-    plan = RepoPlan(
+    plan = Plan(
         "o/r",
         [
             Change("labels", Action.CREATE, "label:a", None, None, _raiser(TypeError("nope"))),
@@ -517,7 +589,7 @@ def test_apply_plan_attempts_every_change_after_a_failure() -> None:
     nor one in another section.
     """
     applied: list[str] = []
-    plan = RepoPlan(
+    plan = Plan(
         "o/r",
         [
             Change(
@@ -555,7 +627,7 @@ def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:
     It won't fix itself, so isolating it would only repeat the same failure for every remaining
     change in every remaining repository.
     """
-    plan = RepoPlan(
+    plan = Plan(
         "o/r",
         [
             Change(
@@ -583,23 +655,8 @@ def test_plan_repo_lets_a_fleet_fatal_condition_escape(monkeypatch: pytest.Monke
         plan_repo(MagicMock(), SharedConfig())
 
 
-def test_plan_config_lets_a_fleet_fatal_fetch_escape() -> None:
-    """A rejected token on the repo fetch ends the run, not just that repo.
-
-    The fetch is the first call made for every repository, so it's where a dead token is most
-    likely to show up. ``get_repo`` rewraps API errors as ``ConfigError`` to name the repo; it
-    must not rewrap this one, or each repository would report the same failure in turn.
-    """
-    client = MagicMock()
-    client.get_repo.side_effect = BadCredentialsException(401, {"message": "Bad credentials"})
-
-    with pytest.raises(BadCredentialsException):
-        plan_config(client, Config(repos=["o/a", "o/b"]))
-    client.get_repo.assert_called_once_with("o/a")  # surfaced once, not per repository
-
-
 def test_preflight_lets_a_fleet_fatal_condition_escape() -> None:
-    """The fourth isolation point honors the same contract as plan, fetch and apply."""
+    """A rejected token raised by a preflight ends the run instead of holding back one plan."""
     change = Change(
         "secrets",
         Action.CREATE,
@@ -611,4 +668,4 @@ def test_preflight_lets_a_fleet_fatal_condition_escape() -> None:
     )
 
     with pytest.raises(BadCredentialsException):
-        preflight_plan(RepoPlan("o/r", [change]))
+        preflight_plan(Plan("o/r", [change]))

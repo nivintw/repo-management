@@ -90,7 +90,7 @@ class Change:
         failed (one domain's, or the whole repository's). They're the same thing downstream:
         the repository's diff can't be trusted, so it must not be written to.
 
-        Renders as a ``!`` line (:meth:`describe`), partitions into ``RepoPlan.problems``, and
+        Renders as a ``!`` line (:meth:`describe`), partitions into ``Plan.problems``, and
         costs its repository the apply — the CLI reports it and exits non-zero for ``plan``, and
         skips that repository for ``apply``. Its ``apply`` re-raises: it is never invoked on the
         happy path, but fails loud rather than silently writing if it ever is.

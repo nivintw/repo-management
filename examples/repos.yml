@@ -17,11 +17,11 @@
 #   - environments, codeowners: the section is the complete set; unlisted ones are removed.
 # `absent: true` deletes a listed label, autolink, ruleset, secret, variable or webhook.
 #
-#   repo-management validate -c examples/repos.yaml
-#   repo-management plan     -c examples/repos.yaml
-#   repo-management apply    -c examples/repos.yaml   # writes; prompts first
+#   repo-management validate --config-dir examples
+#   repo-management plan     --config-dir examples
+#   repo-management apply    --config-dir examples   # writes; prompts first
 
-extends: base.yaml
+extends: base.yml
 
 repos:
   - nivintw/repo-management

@@ -21,7 +21,7 @@
 # the calling repo only. The App is on no ruleset bypass list, so GitHub enforces the required CI
 # checks on every merge Renovate makes. The caller passes the App's client ID as an input
 # (RENOVATE_CLIENT_ID variable) and its private key as a secret (RENOVATE_APP_PRIVATE_KEY), both
-# provisioned fleet-wide by repo-management's config/base.yaml.
+# provisioned fleet-wide by repo-management's config/base.yml.
 
 name: reusable-renovate
 

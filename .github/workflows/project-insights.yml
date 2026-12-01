@@ -62,7 +62,7 @@ jobs:
       - name: Render the insights SVG
         env:
           GITHUB_TOKEN: ${{ secrets.ROADMAP_PROJECT_TOKEN }}
-        run: uv run repo-management projects insights -c config/projects.yaml -o docs/roadmap/insights.svg
+        run: uv run repo-management projects insights -c config/projects.yml -o docs/roadmap/insights.svg
 
       - name: Commit the refreshed SVG if it changed
         env:

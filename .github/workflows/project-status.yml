@@ -69,6 +69,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.ROADMAP_PROJECT_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: |
-          args=(-c config/projects.yaml)
+          args=(-c config/projects.yml)
           [ -n "$DRY_RUN" ] && args+=(--dry-run)
           uv run repo-management projects status "${args[@]}"

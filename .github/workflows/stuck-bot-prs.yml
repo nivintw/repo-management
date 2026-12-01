@@ -7,7 +7,7 @@
 # single issue in this repo, rewritten each run and closed when nothing is stuck.
 #
 # AUTH: reads PRs across the fleet, including private repos, so it mints a CI App token scoped
-# to the fleet (the repos in config/*.yml) with read-only pull-request access plus issue write.
+# to the fleet (the repos in config/ (every file declaring repos:)) with read-only pull-request access plus issue write.
 
 name: stuck-bot-prs
 

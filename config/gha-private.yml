@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-# Private repos. Extends base.yaml and pins visibility to private. Public repos live in
+# Private repos. Extends base.yml and pins visibility to private. Public repos live in
 # gha-public.yml. `private: true` is authoritative — an apply enforces it — but these
 # repos are already private, so it's a no-op that just keeps them from drifting public.
 
-extends: base.yaml
+extends: base.yml
 
 settings:
   private: true
@@ -21,7 +21,7 @@ repos:
   - nivintw/rtx_3000_monitor
   - nivintw/nivintw_pypicloud
 
-  # cxxserv and cxxtests default to `master`; with `default_branch: main` in base.yaml an
+  # cxxserv and cxxtests default to `master`; with `default_branch: main` in base.yml an
   # apply would 422 trying to point the default at a branch that doesn't exist. Rename
   # their default branch to `main` (or drop default_branch) before adding them.
   # - nivintw/cxxserv
