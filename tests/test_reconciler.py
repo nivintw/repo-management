@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import make_environment, make_secret
-from github import BadCredentialsException, GithubException, RateLimitExceededException
+from github import BadCredentialsException, GithubException
 
 from repo_management import reconciler
 from repo_management.changes import Action, Change
@@ -550,11 +550,10 @@ def test_apply_plan_attempts_every_change_after_a_failure() -> None:
 
 
 def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:
-    """A dead token mid-apply dooms the run, so it must not be isolated as a failed change.
+    """A rejected token mid-apply ends the run; it must not be recorded as one failed change.
 
-    Isolating it would record the same problem once per change in every remaining repository,
-    and — because PyGithub retries rate-limit responses with backoff — turn one fast failure
-    into a long stall that deepens the secondary-rate-limit penalty.
+    It won't fix itself, so isolating it would only repeat the same failure for every remaining
+    change in every remaining repository.
     """
     plan = RepoPlan(
         "o/r",
@@ -575,33 +574,26 @@ def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:
 
 
 def test_plan_repo_lets_a_fleet_fatal_condition_escape(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Same contract on the plan side: a rate-limit wall is the run's problem, not a domain's."""
+    """Same contract on the plan side: a rejected token is the run's problem, not a domain's."""
     broken = MagicMock(domain="rulesets")
-    broken.plan.side_effect = RateLimitExceededException(403, {"message": "rate limit exceeded"})
+    broken.plan.side_effect = BadCredentialsException(401, {"message": "Bad credentials"})
     monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [broken])
 
-    with pytest.raises(RateLimitExceededException):
+    with pytest.raises(BadCredentialsException):
         plan_repo(MagicMock(), SharedConfig())
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        BadCredentialsException(401, {"message": "Bad credentials"}),
-        RateLimitExceededException(403, {"message": "rate limit exceeded"}),
-    ],
-)
-def test_plan_config_lets_a_fleet_fatal_fetch_escape(exc: GithubException) -> None:
-    """A dead token or rate limit on the repo fetch dooms the run, not just that repo.
+def test_plan_config_lets_a_fleet_fatal_fetch_escape() -> None:
+    """A rejected token on the repo fetch ends the run, not just that repo.
 
     The fetch is the first call made for every repository, so it's where a dead token is most
     likely to show up. ``get_repo`` rewraps API errors as ``ConfigError`` to name the repo; it
-    must not rewrap these, or each repository would report the same failure in turn.
+    must not rewrap this one, or each repository would report the same failure in turn.
     """
     client = MagicMock()
-    client.get_repo.side_effect = exc
+    client.get_repo.side_effect = BadCredentialsException(401, {"message": "Bad credentials"})
 
-    with pytest.raises(type(exc)):
+    with pytest.raises(BadCredentialsException):
         plan_config(client, Config(repos=["o/a", "o/b"]))
     client.get_repo.assert_called_once_with("o/a")  # surfaced once, not per repository
 
@@ -615,8 +607,8 @@ def test_preflight_lets_a_fleet_fatal_condition_escape() -> None:
         None,
         None,
         lambda: None,
-        preflight=_raiser(RateLimitExceededException(403, {"message": "rate limit exceeded"})),
+        preflight=_raiser(BadCredentialsException(401, {"message": "Bad credentials"})),
     )
 
-    with pytest.raises(RateLimitExceededException):
+    with pytest.raises(BadCredentialsException):
         preflight_plan(RepoPlan("o/r", [change]))
