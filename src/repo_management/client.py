@@ -28,9 +28,10 @@ SOURCE_REPO_ENV = "GITHUB_REPOSITORY"
 FLEET_FATAL = (BadCredentialsException,)
 
 # Rate limits, GitHub server errors and network failures all clear up on their own, so a request
-# that hits one is retried without limit rather than failed: a rate limit waits as long as GitHub
-# says (its reset time or Retry-After), and anything else backs off exponentially, capped at two
-# minutes between tries. A run that never recovers is bounded by the workflow job's timeout.
+# that hits one is retried without limit rather than failed. A response carrying Retry-After waits
+# that long, and a rate-limited 403 waits until GitHub's reset time; anything else — including a
+# 429 without Retry-After — backs off exponentially, capped at two minutes between tries. A run
+# that never recovers is bounded by the workflow job's timeout.
 # PyGithub's own default gives up after ten tries, which surfaced a rate limit as a per-repo
 # failure — and the next repository then hit the same limit. PATCH joins the retried methods
 # because PyGithub's default leaves it out, which made a rate-limited PATCH fail immediately.
