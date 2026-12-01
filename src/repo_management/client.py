@@ -146,6 +146,8 @@ def source_secret_timestamps(client: Github) -> dict[str, datetime]:
             for secret in repo.get_secrets()
             if secret.updated_at is not None
         }
+    except FLEET_FATAL:
+        raise  # its own error, not a misleading "rerun with --force-secrets" hint
     except GithubException as exc:
         warnings.warn(
             f"cannot read source secret timestamps from {source!r} ({api_message(exc)}); "
