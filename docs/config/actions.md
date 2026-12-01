@@ -67,7 +67,10 @@ left unmanaged.
 (`access_level` and `fork_pr_workflows_private_repos` to private/internal repos,
 `fork_pr_contributor_approval` to public repos). The manager stays declarative and sends what
 you declare; GitHub rejects an inapplicable value (e.g. a non-`none` `access_level` on a public
-repo) at apply time rather than the config silently dropping it.
+repo) at apply time rather than the config silently dropping it. That write fails, the rest of
+that repo's `actions` changes are reported *not attempted*, other sections and repos still
+apply, and the run exits non-zero. If GitHub refuses even to *read* one of these endpoints for a
+repo, its plan shows `! [actions] plan: …` and `apply` skips the repo.
 
 To actually harden fork-PR workflows on a private repo, declare **all four**
 `fork_pr_workflows_private_repos` fields, not just `require_approval_for_fork_pr_workflows`.

@@ -73,8 +73,10 @@ environments:
 
 Each reviewer is a `User` (by `login`) or a `Team` (by `slug`), resolved to the numeric ID
 GitHub's API requires when the plan runs — a `Team` reviewer requires an org-owned
-repository; on a personal repo it's a config error that stops the whole run, not a per-repo
-problem line. `login`/`slug` must be a valid GitHub identifier (letters, digits, and internal
+repository. On a personal repo, or for a login or slug that doesn't resolve, that repo's whole
+environments plan fails as one `! [environments] plan: …` line; every other section and repo
+still plans, `plan` exits non-zero, and `apply` skips that repo (see
+[Every repo is independent](../cli.md#every-repo-is-independent)). `login`/`slug` must be a valid GitHub identifier (letters, digits, and internal
 hyphens only — no `/`), since the value is used directly in the resolution request. That is
 stricter than the `teams:` section's slug rule, so a team slug containing `_` or `.` can't be a
 reviewer.
@@ -106,4 +108,7 @@ environments:
 For a brand-new environment there's nothing yet to diff its secrets/variables against, so
 its protection rules and its declared secrets/variables are folded into one `CREATE` change:
 applying it creates the environment first, then pushes each secret/variable against the
-newly-created environment.
+newly-created environment. A missing secret value is caught before the environment is created,
+and the repo is skipped. If GitHub rejects one of the follow-up writes, the environment exists
+but is incomplete: the repo's remaining environment changes are reported *not attempted*, and
+the next `apply` finishes it.
