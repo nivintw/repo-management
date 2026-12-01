@@ -307,13 +307,8 @@ class ProjectsManager:
             # Address it by the number just resolved or returned — re-resolving by title here
             # would re-list every board the owner has to learn what we were just told.
             changes = self._field_changes(self._fetch(desired, number), desired)
-            # Gate on unresolved values before the first field write, not inside the loop —
-            # otherwise an earlier field lands and a later one aborts the run, leaving the
-            # board half-reconciled. Same fail-fast the CLI holds over a whole plan. (A field
-            # GitHub seeds with an incompatible type only becomes visible once the board
-            # exists, so this can't surface at plan time; and a diagnostic's own apply()
-            # raises RuntimeError, which the CLI doesn't map to a clean exit — so surface it
-            # as ConfigError, exactly as environments' create-then-populate does.)
+            # A field GitHub seeds with an incompatible type only shows up once the board
+            # exists, so check before the first field write and say the board now exists.
             blocked = [change for change in changes if change.unresolved]
             if blocked:
                 detail = "; ".join(f"{change.target} {change.error}" for change in blocked)

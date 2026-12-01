@@ -23,7 +23,7 @@ from repo_management.managers import build_managers
 from repo_management.reconciler import (
     ApplyReport,
     Plan,
-    apply_plan,
+    apply_plans,
     plan_repo,
     plan_repos,
     preflight_plan,
@@ -334,7 +334,7 @@ def test_plan_repos_skips_source_read_when_nothing_would_use_it(
 
 
 def test_apply_plan_invokes_each_change() -> None:
-    """apply_plan calls apply() on every change in order."""
+    """apply_plans calls apply() on every change in order."""
     calls: list[str] = []
     plan = Plan(
         "o/r",
@@ -343,12 +343,12 @@ def test_apply_plan_invokes_each_change() -> None:
             Change("x", Action.UPDATE, "b", None, None, lambda: calls.append("b")),
         ],
     )
-    apply_plan(plan, ApplyReport("o/r"))
+    apply_plans([plan], [])
     assert calls == ["a", "b"]
 
 
 class _NeverApply(BaseException):
-    """Raised by a test diagnostic's apply; a ``BaseException`` so apply_plan can't absorb it."""
+    """Raised by a test diagnostic's apply; a ``BaseException`` so apply_plans can't absorb it."""
 
 
 def _diagnostic(target: str) -> Change:
@@ -370,11 +370,12 @@ def test_repo_plan_partitions_actionable_and_problems() -> None:
 
 
 def test_apply_plan_skips_diagnostics() -> None:
-    """apply_plan applies actionable changes and never attempts a diagnostic."""
+    """apply_plans applies actionable changes and never attempts a diagnostic."""
     calls: list[str] = []
     good = Change("x", Action.CREATE, "a", None, None, lambda: calls.append("a"))
-    report = ApplyReport("o/r")
-    apply_plan(Plan("o/r", [good, _diagnostic("variable:X")]), report)
+    reports: list[ApplyReport] = []
+    apply_plans([Plan("o/r", [good, _diagnostic("variable:X")])], reports)
+    report = reports[0]
     assert calls == ["a"]
     assert report.failed == []
 
@@ -450,9 +451,9 @@ def test_apply_plan_isolates_a_failing_change() -> None:
         ],
     )
 
-    report = ApplyReport("o/r")
-
-    apply_plan(plan, report)
+    reports: list[ApplyReport] = []
+    apply_plans([plan], reports)
+    report = reports[0]
 
     # The webhooks 403 says nothing about labels, so both label writes still ran.
     assert calls == ["a", "b"]
@@ -467,12 +468,12 @@ def test_apply_plan_reports_a_clean_run() -> None:
     """Every change applying cleanly reports ok with each change recorded."""
     plan = Plan("o/r", [Change("labels", Action.CREATE, "label:a", None, None, lambda: None)])
 
-    report = ApplyReport("o/r")
-
-    apply_plan(plan, report)
+    reports: list[ApplyReport] = []
+    apply_plans([plan], reports)
+    report = reports[0]
 
     assert report.failed == []
-    assert report.title == "o/r"
+    assert report.plan.title == "o/r"
     assert [change.target for change in report.applied] == ["label:a"]
 
 
@@ -572,9 +573,9 @@ def test_apply_plan_keeps_the_traceback_for_an_unanticipated_write_failure() -> 
         ],
     )
 
-    report = ApplyReport("o/r")
-
-    apply_plan(plan, report)
+    reports: list[ApplyReport] = []
+    apply_plans([plan], reports)
+    report = reports[0]
 
     errors = {change.target: error for change, error in report.failed}
     assert "Traceback" in errors["label:a"]  # unanticipated -> keeps the stack
@@ -612,9 +613,9 @@ def test_apply_plan_attempts_every_change_after_a_failure() -> None:
         ],
     )
 
-    report = ApplyReport("o/r")
-
-    apply_plan(plan, report)
+    reports: list[ApplyReport] = []
+    apply_plans([plan], reports)
+    report = reports[0]
 
     assert applied == ["ruleset:old", "a"]  # same section and other section both still ran
     assert [change.target for change in report.applied] == ["ruleset:old", "label:a"]
@@ -642,7 +643,7 @@ def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:
     )
 
     with pytest.raises(BadCredentialsException):
-        apply_plan(plan, ApplyReport("o/r"))
+        apply_plans([plan], [])
 
 
 def test_plan_repo_lets_a_fleet_fatal_condition_escape(monkeypatch: pytest.MonkeyPatch) -> None:

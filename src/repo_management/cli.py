@@ -12,12 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
 import typer
-from github import GithubException
 from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
-from repo_management.client import api_message, get_client
+from repo_management.client import get_client
 from repo_management.config import (
     ConfigError,
     ProjectsConfig,
@@ -31,9 +30,10 @@ from repo_management.managers.projects import ProjectError, ProjectsManager
 from repo_management.reconciler import (
     ApplyReport,
     Plan,
-    apply_plan,
+    apply_plans,
     plan_repos,
     preflight_plan,
+    summarize,
 )
 from repo_management.roadmap import (
     Board,
@@ -116,12 +116,8 @@ def _api_errors() -> Generator[None]:
         yield
     except (ConfigError, ProjectError, OSError) as exc:
         raise _fail(str(exc)) from exc
-    except GithubException as exc:
-        msg = f"GitHub API error: {api_message(exc)}"
-        raise _fail(msg) from exc
     except Exception as exc:
-        msg = f"{type(exc).__name__}: {exc}"
-        raise _fail(msg) from exc
+        raise _fail(summarize(exc)) from exc
 
 
 def _detail(line: str, detail: str) -> None:
@@ -132,24 +128,19 @@ def _detail(line: str, detail: str) -> None:
         err_console.print(Text(rest), soft_wrap=True)
 
 
-def _print_changes(title: str, changes: list[Change]) -> None:
-    """Print one plan: an in-sync line, or a header plus one line per change and diagnostic."""
-    title = escape(title)
-    if not changes:
-        console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync")
-        return
-    problems = sum(1 for change in changes if change.unresolved)
-    header = f"{len(changes) - problems} change(s)"
-    if problems:
-        header += f", {problems} problem(s)"
-    console.print(f"[bold]{title}[/bold] — {header}:")
-    for change in changes:
-        console.print(f"  {escape(change.describe())}", soft_wrap=True)
-
-
 def _print_plans(plans: list[Plan]) -> None:
+    """Print each plan: an in-sync line, or a header plus one line per change and diagnostic."""
     for item in plans:
-        _print_changes(item.title, item.changes)
+        title = escape(item.title)
+        if not item.changes:
+            console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync")
+            continue
+        header = f"{len(item.actionable)} change(s)"
+        if item.problems:
+            header += f", {len(item.problems)} problem(s)"
+        console.print(f"[bold]{title}[/bold] — {header}:")
+        for change in item.changes:
+            console.print(f"  {escape(change.describe())}", soft_wrap=True)
 
 
 def _report_plans(plans: list[Plan], noun: str) -> None:
@@ -190,9 +181,7 @@ def _apply(plans: list[Plan], noun: str, *, yes: bool) -> None:
             raise _fail(msg)
         reports: list[ApplyReport] = []
         try:
-            for item in writable:
-                reports.append(ApplyReport(item.title))
-                apply_plan(item, reports[-1])
+            apply_plans(writable, reports)
         except BaseException:
             _print_outcomes(reports, noun)
             _print_interrupted(writable, reports)
@@ -202,7 +191,7 @@ def _apply(plans: list[Plan], noun: str, *, yes: bool) -> None:
     parts = []
     if failed:
         count = sum(len(report.failed) for report in failed)
-        names = ", ".join(report.title for report in failed)
+        names = ", ".join(report.plan.title for report in failed)
         parts.append(f"{count} change(s) failed in {len(failed)} {noun}(s) ({names})")
     if skipped:
         parts.append(f"{len(skipped)} skipped ({', '.join(skipped)})")
@@ -217,20 +206,18 @@ def _print_outcomes(reports: list[ApplyReport], noun: str) -> None:
         console.print(f"\n[green]✓ applied {applied} change(s) in {landed} {noun}(s)[/green]")
     for report in reports:
         for change, error in report.failed:
-            _detail(f"[red]failed[/red] {escape(report.title)} {escape(change.target)}", error)
+            _detail(f"[red]failed[/red] {escape(report.plan.title)} {escape(change.target)}", error)
 
 
 def _print_interrupted(writable: list[Plan], reports: list[ApplyReport]) -> None:
     """After an interruption, name the plan it stopped in and the plans never reached."""
-    if reports:
-        current, report = writable[len(reports) - 1], reports[-1]
-        left = len(current.actionable) - len(report.applied) - len(report.failed)
-        if left:
-            err_console.print(
-                f"[yellow]not finished[/yellow]: {escape(current.title)} "
-                f"({left} change(s) not confirmed)",
-                soft_wrap=True,
-            )
+    if reports and reports[-1].unconfirmed:
+        report = reports[-1]
+        err_console.print(
+            f"[yellow]not finished[/yellow]: {escape(report.plan.title)} "
+            f"({report.unconfirmed} change(s) not confirmed)",
+            soft_wrap=True,
+        )
     unreached = [item.title for item in writable[len(reports) :]]
     if unreached:
         err_console.print(

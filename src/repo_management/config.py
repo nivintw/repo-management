@@ -1165,11 +1165,12 @@ def _resolve(
     return copy.deepcopy(result)
 
 
-def load_config(path: Path) -> Config:
+def load_config(path: Path, cache: dict[Path, dict[str, Any]] | None = None) -> Config:
     """Load and validate a YAML config file, applying any ``extends:`` bases.
 
     Args:
         path: Path to the YAML configuration file.
+        cache: Resolved files shared across calls, so a base several files extend is read once.
 
     Returns:
         The validated :class:`Config`.
@@ -1178,7 +1179,7 @@ def load_config(path: Path) -> Config:
         ConfigError: If a file is missing, not valid YAML/UTF-8, has a bad ``extends``
             chain, or fails schema validation.
     """
-    data = _resolve(path, (), {})
+    data = _resolve(path, (), {} if cache is None else cache)
     try:
         return Config.model_validate(data)
     except ValidationError as exc:
@@ -1232,8 +1233,11 @@ def load_fleet(config_dir: Path) -> list[AppliedConfig]:
     except OSError as exc:
         msg = f"cannot read config directory {config_dir}: {exc}"
         raise ConfigError(msg) from exc
+    cache: dict[Path, dict[str, Any]] = {}  # each base is parsed once, not once per extender
     applied = [
-        AppliedConfig(path, load_config(path)) for path in paths if "repos" in _read_yaml(path)
+        AppliedConfig(path, load_config(path, cache))
+        for path in paths
+        if "repos" in _read_yaml(path)
     ]
     if not applied:
         msg = f"no config file in {config_dir} declares repos:"
@@ -1263,8 +1267,7 @@ def fleet_variable_env_sources(config_dir: Path) -> set[str]:
 
     ``plan`` resolves variable values to diff them, but never secret values.
     """
-    fleet = load_fleet(config_dir)
-    return {name for item in fleet for name in item.config.variable_env_sources()}
+    return {name for item in load_fleet(config_dir) for name in item.config.variable_env_sources()}
 
 
 def fleet_repo_names(config_dir: Path) -> list[str]:
