@@ -238,7 +238,7 @@ def test_plan_github_error_is_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_an_unexpected_exception_prints_one_error_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    """An exception type no handler anticipates prints `error: <Type>: ...`, never a traceback."""
+    """An unanticipated exception prints `error: <Type>: ...` and its traceback, not a crash."""
 
     def _raise(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
         msg = "unexpected shape"
@@ -252,7 +252,7 @@ def test_an_unexpected_exception_prints_one_error_line(
 
     assert result.exit_code == 1
     assert "error: KeyError: 'unexpected shape'" in result.stderr
-    assert "Traceback" not in result.stderr
+    assert "Traceback (most recent call last)" in result.stderr
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
@@ -627,7 +627,7 @@ def test_apply_prints_a_failure_traceback_unwrapped(
 
 def _fleet(tmp_path: Path) -> Path:
     """Write a two-file config dir (one repo each) and return the directory."""
-    (tmp_path / "a.yml").write_text("repos:\n  - owner/beta\n", encoding="utf-8")
+    (tmp_path / "a.yml").write_text("extends: base.yml\nrepos:\n  - owner/beta\n", encoding="utf-8")
     (tmp_path / "b.yml").write_text("repos:\n  - owner/alpha\n", encoding="utf-8")
     # A file without its own repos: is only a base, not an applied config.
     (tmp_path / "base.yml").write_text("settings:\n  description: shared\n", encoding="utf-8")
@@ -796,7 +796,7 @@ def test_projects_plan_unexpected_exception_prints_one_error_line(
     result = runner.invoke(cli.app, ["projects", "plan", "-c", str(write_projects(tmp_path))])
     assert result.exit_code == 1
     assert "error: TypeError: bad payload" in result.stderr
-    assert "Traceback" not in result.stderr
+    assert "Traceback (most recent call last)" in result.stderr
 
 
 def test_projects_plan_in_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1176,3 +1176,159 @@ def test_projects_plan_survives_an_unbalanced_markup_tag_in_a_title(
     assert result.exit_code == 0
     assert result.exception is None
     assert "Roadmap [/]" in result.output
+
+
+def test_declining_the_prompt_prints_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering no at the confirmation prints `error: aborted` once and writes nothing."""
+    writes: list[str] = []
+    _github(monkeypatch, {"owner/repo": [_label("a", writes)]})
+
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path)), input="n\n")
+
+    assert writes == []
+    assert result.exit_code == 1
+    assert result.stderr.strip().splitlines() == ["error: aborted"]
+
+
+def test_ctrl_c_during_apply_reports_what_landed_and_what_was_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real Ctrl-C mid-apply reports what landed, the unfinished repo and the unreached ones."""
+    writes: list[str] = []
+
+    def _interrupt() -> None:
+        raise KeyboardInterrupt
+
+    interrupted = Change("labels", Action.CREATE, "label:b1", None, "b1", _interrupt)
+    _github(
+        monkeypatch,
+        {
+            "owner/alpha": [_label("a", writes)],
+            "owner/beta": [interrupted, _label("b2", writes)],
+            "owner/gamma": [_label("c", writes)],
+        },
+    )
+
+    result = runner.invoke(cli.app, _args("apply", write(tmp_path, FLEET), "--yes"))
+
+    assert writes == ["a"]
+    assert result.exit_code != 0
+    assert "✓ applied 1 change(s) in 1 repo(s)" in result.stdout
+    assert "not finished: owner/beta (2 change(s) not confirmed)" in result.stderr
+    assert "not reached: owner/gamma" in result.stderr
+
+
+def test_ctrl_c_while_planning_exits_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C while planning says nothing was written and exits 130 without waiting on workers."""
+    exits: list[int] = []
+
+    def _exit(code: int) -> None:
+        exits.append(code)
+        raise SystemExit(code)
+
+    def _interrupt(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "plan_repos", _interrupt)
+    monkeypatch.setattr(cli.os, "_exit", _exit)
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
+
+    assert exits == [130]
+    assert "interrupted while planning; nothing was written" in result.stderr
+
+
+def test_a_rejected_token_while_planning_prints_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token GitHub rejects mid-plan ends the run with one error, not a `!` line per repo."""
+    _github(
+        monkeypatch,
+        {
+            "owner/alpha": [],
+            "owner/beta": BadCredentialsException(401, {"message": "Bad credentials"}),
+            "owner/gamma": [],
+        },
+    )
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path, FLEET)))
+
+    assert result.exit_code == 1
+    assert "error: BadCredentialsException: {'message': 'Bad credentials'}" in result.stderr
+    assert "problem(s) in" not in result.stderr
+    assert "! [" not in result.stdout
+
+
+def test_a_failed_source_secret_read_prints_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If reading the source secrets fails outright, the run stops with one clean error."""
+    _github(monkeypatch, {"owner/repo": []})
+
+    def _boom(_client: object) -> dict[str, object]:
+        raise GithubException(500, {"message": "Server Error"})
+
+    monkeypatch.setattr(reconciler, "source_secret_timestamps", _boom)
+    config = "repos:\n  - owner/repo\nsecrets:\n  - {name: TOKEN, value_from_env: TOKEN}\n"
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path, config)))
+
+    assert result.exit_code == 1
+    assert "error: GithubException: {'message': 'Server Error'}" in result.stderr
+    assert "owner/repo" not in result.stdout
+
+
+def test_repo_filter_matches_regardless_of_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--repo finds a repo whatever case it's typed in, as GitHub does."""
+    fetched = _github(monkeypatch, {"Owner/Repo": []})
+
+    result = runner.invoke(
+        cli.app,
+        _args("plan", write(tmp_path, "repos:\n  - Owner/Repo\n"), "--repo", "owner/repo"),
+    )
+
+    assert result.exit_code == 0
+    assert fetched == ["Owner/Repo"]
+
+
+def test_a_stray_file_in_the_config_dir_is_an_error(tmp_path: Path) -> None:
+    """A file with a misspelled repos: key isn't silently ignored."""
+    write(tmp_path)
+    (tmp_path / "new.yml").write_text("repo:\n  - owner/x\n", encoding="utf-8")
+
+    result = runner.invoke(cli.app, _args("validate", tmp_path))
+
+    assert result.exit_code == 1
+    assert "new.yml declares no repos:, no applied config extends it" in result.stderr
+
+
+def test_projects_insights_write_failure_prints_one_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An insights SVG that can't be written prints a clean error, not a traceback."""
+    _stub_board(monkeypatch, _board())
+    blocker = tmp_path / "file"
+    blocker.write_text("x", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "projects",
+            "insights",
+            "-c",
+            str(write_projects(tmp_path)),
+            "-o",
+            str(blocker / "out.svg"),
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert result.stderr.startswith("error: ")
+    assert "Traceback" not in result.stderr

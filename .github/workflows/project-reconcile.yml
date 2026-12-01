@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-# Roadmap Part 2 (repo-management #135): keep the board's Status field current in code instead
+# Roadmap Part 2: keep the board's Status field current in code instead
 # of GitHub's UI-only "Workflows" tab. `projects reconcile` derives each item's Status from its
 # issue state (closed/merged -> Done) and status:* labels, and archives long-closed items.
 #

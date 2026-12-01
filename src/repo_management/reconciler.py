@@ -3,9 +3,10 @@
 
 """Reconciliation engine: turn desired config into planned and applied changes.
 
-Every repository, every manager within a repository, and every write is independent. A failure
-becomes a ``!`` diagnostic (while planning) or a failed write (while applying) for that unit
-alone; the rest of the run carries on and the CLI exits non-zero at the end.
+Every repository, every manager within a repository, and every write is independent. A failed
+manager or repository read becomes a ``!`` diagnostic, and that repository isn't written; a
+failed write costs only itself. The rest of the run carries on and the CLI exits non-zero at
+the end.
 """
 
 from __future__ import annotations
@@ -159,9 +160,13 @@ def plan_repos(
 
     pool = ThreadPoolExecutor(max_workers=_WORKERS)
     try:
-        return list(pool.map(plan_one, targets))
-    finally:
-        pool.shutdown(cancel_futures=True)
+        plans = list(pool.map(plan_one, targets))
+    except BaseException:
+        # Don't wait on repos still in flight (a retry can outlast the user's patience).
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return plans
 
 
 def preflight_plan(plan: Plan) -> str | None:

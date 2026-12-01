@@ -10,17 +10,15 @@
 # ddns already ships a full workflow-based docs pipeline (mkdocs.yml + docs.yml calling this
 # repo's reusable docs.yml) but Pages was never turned on for the repo — the GET /pages
 # endpoint 404s. Inheriting `pages: {enabled: true, build_type: workflow}` from gha-public.yml
-# creates it straight onto build_type: workflow, so there's no legacy-vs-Actions race to fix
-# later.
+# creates it straight onto build_type: workflow, so GitHub's classic builder never races the
+# Actions deploy.
 #
 # The secrets/variables provisioned on an apply are CI_APP_PRIVATE_KEY + GIST_PAT (secrets,
-# inherited from base.yml) and CI_CLIENT_ID + CI_APP_SLUG (variables). The legacy
-# CI_APP_APPID variable and CI_APP_SECRET / GIST_SECRET secrets the old (pre-scaffold)
-# workflow used were retired and are no longer on ddns.
+# inherited from base.yml) and CI_CLIENT_ID + CI_APP_SLUG (variables).
 #
 # NOTE: with the publish tokens retired, this file no longer adds anything over
 # gha-public.yml beyond its own `repos:` — it's kept as ddns's dedicated config (and a home
-# for any future ddns-specific settings). It could be renamed to ddns.yml for clarity.
+# for any future ddns-specific settings).
 
 extends: gha-public.yml
 

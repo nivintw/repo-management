@@ -12,8 +12,7 @@
 # Renovate on a schedule, authenticated as its own dedicated Renovate GitHub App, and opens dependency PRs across
 # every managed repo — replacing reliance on the Mend hosted Renovate app. Running it ourselves
 # unlocks `postUpgradeTasks` (the hosted app forbids them), which lets a bumped binary's
-# *_SHA256 be refreshed inside Renovate's OWN commit (see allowedCommands below + nivintw/
-# copier-everything#88, which this unblocks). The supply-chain tamper gate on that refresh is
+# *_SHA256 be refreshed inside Renovate's OWN commit (see allowedCommands below). The supply-chain tamper gate on that refresh is
 # armed fleet-wide via `customEnvVariables.BASE_REF` in renovate-global.json (see that file) —
 # without it the postUpgradeTask would run the script bare and silently re-pin a swapped asset.
 #
@@ -53,7 +52,7 @@ name: renovate-fleet
 on:
   schedule:
     # Daily. Renovate is the freshness *ceiling* only — Dependabot owns the fast security
-    # *floor* (repo-management#144), so Renovate is off the critical path and no longer needs a
+    # *floor*, so Renovate is off the critical path and no longer needs a
     # tight cadence. Its minimumReleaseAge hold already delays merges by days, so a daily sweep
     # changes runner cost / PR-noise, not when anything actually lands. The concurrency guard
     # below still serializes runs; Renovate's own scheduling/limits govern PR cadence beyond this.

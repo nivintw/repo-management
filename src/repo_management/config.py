@@ -1221,35 +1221,60 @@ class AppliedConfig(NamedTuple):
 def load_fleet(config_dir: Path) -> list[AppliedConfig]:
     """Load every config file in ``config_dir`` and return the ones that apply to repos.
 
-    A file is applied when it declares ``repos:`` itself; any other file is only a base that
-    applied files ``extends:``. The extension (``.yml`` or ``.yaml``) carries no meaning.
+    Every file must be applied (it declares its own ``repos:``), a base that an applied file
+    ``extends:``, or a Projects board config; anything else is a mistake, such as a misspelled
+    ``repos:``. The extension (``.yml`` or ``.yaml``) carries no meaning.
 
     Raises:
-        ConfigError: If a file fails to load, no file declares ``repos:``, or a repo is listed
-            in more than one applied file (its settings would be ambiguous).
+        ConfigError: If a file fails to load or is none of those, no file declares ``repos:``,
+            or a repo is listed more than once (compared case-insensitively, as GitHub does).
     """
     try:
         paths = sorted(p for p in config_dir.iterdir() if p.suffix in {".yml", ".yaml"})
     except OSError as exc:
         msg = f"cannot read config directory {config_dir}: {exc}"
         raise ConfigError(msg) from exc
-    cache: dict[Path, dict[str, Any]] = {}  # each base is parsed once, not once per extender
-    applied = [
-        AppliedConfig(path, load_config(path, cache))
-        for path in paths
-        if "repos" in _read_yaml(path)
-    ]
+    cache: dict[Path, dict[str, Any]] = {}  # each base is resolved once, not once per extender
+    applied: list[AppliedConfig] = []
+    others: list[Path] = []
+    for path in paths:
+        if "repos" in _read_yaml(path):
+            applied.append(AppliedConfig(path, load_config(path, cache)))
+        else:
+            others.append(path)
     if not applied:
         msg = f"no config file in {config_dir} declares repos:"
         raise ConfigError(msg)
+    for path in others:
+        if path.resolve() not in cache:
+            _require_board(path)
     listed_in: dict[str, Path] = {}
     for item in applied:
         for repo in item.config.repos:
-            if repo in listed_in:
-                msg = f"{repo} is listed in both {listed_in[repo]} and {item.path}"
+            key = repo.casefold()
+            if key in listed_in:
+                first = listed_in[key]
+                where = (
+                    f"twice in {first}"
+                    if first == item.path
+                    else f"in both {first} and {item.path}"
+                )
+                msg = f"{repo} is listed {where}"
                 raise ConfigError(msg)
-            listed_in[repo] = item.path
+            listed_in[key] = item.path
     return applied
+
+
+def _require_board(path: Path) -> None:
+    """Accept a file that is neither applied nor extended only if it's a Projects board config."""
+    try:
+        load_projects_config(path)
+    except ConfigError as exc:
+        msg = (
+            f"{path} declares no repos:, no applied config extends it, and it isn't a valid "
+            f"Projects board config: {exc}"
+        )
+        raise ConfigError(msg) from exc
 
 
 def fleet_repos(config_dir: Path) -> list[str]:

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-# Roadmap Part 3 (repo-management #135): the Insights chart *config* is UI-only, but the data
+# Roadmap Part 3: the Insights chart *config* is UI-only, but the data
 # isn't. `projects insights` queries the board and renders the same cross-repo metrics — items
 # by repository / phase / status — to an SVG committed under docs/, so the numbers are
 # versioned and shareable rather than trapped in the Projects UI.

@@ -209,3 +209,76 @@ def test_load_fleet_reports_a_missing_directory(tmp_path: Path) -> None:
     """A config directory that doesn't exist is a config error."""
     with pytest.raises(ConfigError, match="cannot read config directory"):
         load_fleet(tmp_path / "nope")
+
+
+def test_load_fleet_rejects_a_case_variant_duplicate(tmp_path: Path) -> None:
+    """GitHub repo names ignore case, so Owner/Repo and owner/repo are the same repo."""
+    _write(tmp_path, "a.yml", "repos: [Owner/Repo]\n")
+    _write(tmp_path, "b.yml", "repos: [owner/repo]\n")
+
+    with pytest.raises(ConfigError, match=r"owner/repo is listed in both .*a\.yml and .*b\.yml"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_names_a_repo_listed_twice_in_one_file(tmp_path: Path) -> None:
+    """A repo listed twice in one file is named with that one file."""
+    _write(tmp_path, "a.yml", "repos: [o/x, o/x]\n")
+
+    with pytest.raises(ConfigError, match=r"o/x is listed twice in .*a\.yml"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_rejects_a_file_that_is_neither_applied_nor_extended(tmp_path: Path) -> None:
+    """A file with no repos: that nothing extends is a mistake, e.g. a misspelled key."""
+    _write(tmp_path, "a.yml", "repos: [o/a]\n")
+    _write(tmp_path, "new.yml", "repo: [o/b]\n")
+
+    with pytest.raises(ConfigError, match=r"new\.yml declares no repos:, no applied config"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_rejects_a_file_that_inherits_repos_without_declaring_them(
+    tmp_path: Path,
+) -> None:
+    """Settings in a file that only inherits repos: would never apply, so it's an error."""
+    _write(tmp_path, "fleet.yml", "repos: [o/a]\n")
+    _write(tmp_path, "hardening.yml", "extends: fleet.yml\nsettings: {has_wiki: false}\n")
+
+    with pytest.raises(ConfigError, match=r"hardening\.yml declares no repos:"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_accepts_a_projects_board_config(tmp_path: Path) -> None:
+    """A Projects board config can live alongside the repo configs."""
+    _write(tmp_path, "a.yml", "repos: [o/a]\n")
+    board = (CONFIG_DIR / "projects.yml").read_text(encoding="utf-8")
+    _write(tmp_path, "projects.yml", board)
+
+    assert [item.path.name for item in load_fleet(tmp_path)] == ["a.yml"]
+
+
+def test_load_fleet_shows_why_a_board_config_is_invalid(tmp_path: Path) -> None:
+    """A typo in the board config surfaces the schema error, not just 'not a board config'."""
+    _write(tmp_path, "a.yml", "repos: [o/a]\n")
+    board = (CONFIG_DIR / "projects.yml").read_text(encoding="utf-8")
+    _write(tmp_path, "projects.yml", board.replace("fields:", "fieldz:"))
+
+    with pytest.raises(ConfigError, match=r"fieldz"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_rejects_repos_with_every_entry_commented_out(tmp_path: Path) -> None:
+    """A repos: key whose entries are all commented out is an error naming the file."""
+    _write(tmp_path, "a.yml", "repos: [o/a]\n")
+    _write(tmp_path, "b.yml", "repos:\n#  - o/b\n")
+
+    with pytest.raises(ConfigError, match=r"b\.yml"):
+        load_fleet(tmp_path)
+
+
+def test_load_fleet_needs_at_least_one_applied_file(tmp_path: Path) -> None:
+    """A directory holding only bases applies to nothing, which is an error."""
+    _write(tmp_path, "base.yml", "settings: {has_wiki: false}\n")
+
+    with pytest.raises(ConfigError, match="declares repos"):
+        load_fleet(tmp_path)
