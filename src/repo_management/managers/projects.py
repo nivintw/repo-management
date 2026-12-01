@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 from github import GithubException
 
 from repo_management.changes import Action, Change
+from repo_management.client import api_message
 from repo_management.config import ConfigError
 
 if TYPE_CHECKING:
@@ -327,7 +328,7 @@ class ProjectsManager:
                     # failing — and never say the board now exists.
                     msg = (
                         f"board #{number} exists, but applying {change.target} failed: "
-                        f"{exc.data or exc} (re-run to finish reconciling it)"
+                        f"{api_message(exc)} (re-run to finish reconciling it)"
                     )
                     raise ProjectSchemaError(msg) from exc
 

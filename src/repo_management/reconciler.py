@@ -5,7 +5,7 @@
 
 Every repository in a fleet run is independent. A failure attributable to one repo — a plan
 tier without rulesets, a visibility-conditional endpoint, a token missing admin, a repo that
-was renamed out from under the config — degrades to a diagnostic for that repo (and, where the
+was deleted or isn't visible to the token — degrades to a diagnostic for that repo (and, where the
 failure belongs to one domain, that domain) instead of aborting the run. The operator still
 gets every other repo's diff, and every healthy repo still applies. At apply, a write GitHub
 rejects costs only that one change; every other change is still attempted.
@@ -136,8 +136,8 @@ def plan_config(client: Github, config: Config, *, force_secrets: bool = False) 
     """Build a :class:`RepoPlan` for each repository, applying the shared config to each.
 
     A repository that can't be fetched yields a plan carrying a single repo-level diagnostic
-    rather than aborting the fleet, so one renamed repo or one revoked grant can't cost the
-    operator all fifteen other diffs. (A failure *inside* planning is already contained
+    rather than aborting the fleet, so one deleted repo or one revoked grant can't cost the
+    operator every other repo's diff. (A failure *inside* planning is already contained
     per-domain by :func:`plan_repo`; this handler covers the fetch and the manager construction
     that happen before any manager runs.)
 
@@ -202,14 +202,17 @@ def preflight_plan(plan: RepoPlan) -> str | None:
     return None
 
 
-def apply_plan(plan: RepoPlan) -> ApplyReport:
+def apply_plan(plan: RepoPlan, report: ApplyReport) -> None:
     """Apply a plan's actionable changes in order, each one independent of the others.
 
     A change GitHub rejects is reported and costs only itself: every other change in the plan is
     still attempted. Nothing in a plan ties two changes together, so one failure says nothing
     about whether the next write will succeed.
+
+    Outcomes are recorded into the caller's ``report`` as each change finishes, so if the run is
+    interrupted partway — Ctrl-C, or a condition that stops the run — the writes that already
+    landed are still known.
     """
-    report = ApplyReport(plan.repo_name)
     for change in plan.actionable:
         try:
             change.apply()
@@ -219,4 +222,3 @@ def apply_plan(plan: RepoPlan) -> ApplyReport:
             report.failed.append((change, _describe_failure(exc)))
         else:
             report.applied.append(change)
-    return report

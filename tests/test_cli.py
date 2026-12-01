@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from github import GithubException
+from github import BadCredentialsException, GithubException
 from typer.testing import CliRunner
 
 from repo_management import cli
@@ -36,12 +36,12 @@ def _change() -> Change:
     return Change("settings", Action.UPDATE, "description", "old", "new", lambda: None)
 
 
-def _stub_apply(recorder: list[str]) -> Callable[[RepoPlan], ApplyReport]:
+def _stub_apply(recorder: list[str]) -> Callable[[RepoPlan, ApplyReport], None]:
     """Stand in for ``apply_plan``: record the repo and report every change as applied."""
 
-    def _apply(plan: RepoPlan) -> ApplyReport:
+    def _apply(plan: RepoPlan, report: ApplyReport) -> None:
         recorder.append(plan.repo_name)
-        return ApplyReport(plan.repo_name, applied=list(plan.actionable))
+        report.applied.extend(plan.actionable)
 
     return _apply
 
@@ -162,22 +162,41 @@ def test_plan_github_error_is_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
-def test_apply_github_error_is_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A GithubException while applying exits cleanly with the repo named."""
+def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped partway still says which writes landed and which repos it never reached.
 
-    def _raise(_plan: RepoPlan) -> None:
-        raise GithubException(422, {"message": "bad"}, None)
+    Through the real apply_plan: the token dies on owner/beta's second write, after owner/alpha
+    and owner/beta's first write already landed, and owner/gamma is never attempted.
+    """
+    written: list[str] = []
 
+    def _dead_token() -> None:
+        raise BadCredentialsException(401, {"message": "Bad credentials"})
+
+    def _write(name: str) -> Change:
+        return Change(
+            "labels", Action.CREATE, f"label:{name}", None, name, lambda: written.append(name)
+        )
+
+    expired = Change("labels", Action.CREATE, "label:b2", None, "b2", _dead_token)
+    plans = [
+        RepoPlan("owner/alpha", [_write("a")]),
+        RepoPlan("owner/beta", [_write("b1"), expired]),
+        RepoPlan("owner/gamma", [_write("c")]),
+    ]
     monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/repo", [_change()])]
-    )
-    monkeypatch.setattr(cli, "apply_plan", _raise)
+    monkeypatch.setattr(cli, "plan_config", lambda _c, _cfg, **_kw: plans)
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
 
     assert result.exit_code == 1
-    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert result.exception is None or isinstance(result.exception, SystemExit)  # no traceback
+    assert written == ["a", "b1"]
+    assert "✓ applied 2 change(s) across 2 repo(s)" in result.stdout
+    assert "not reached: owner/gamma" in result.stderr
+    assert "error: GitHub API error: {'message': 'Bad credentials'}" in result.stderr
 
 
 def test_apply_with_yes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -406,8 +425,8 @@ def test_apply_reports_a_failed_write_and_still_exits_non_zero(
         cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [_change()])]
     )
 
-    def _failing(plan: RepoPlan) -> ApplyReport:
-        return ApplyReport(plan.repo_name, failed=[(_change(), "GithubException: 403")])
+    def _failing(_plan: RepoPlan, report: ApplyReport) -> None:
+        report.failed.append((_change(), "GithubException: 403"))
 
     monkeypatch.setattr(cli, "apply_plan", _failing)
 
@@ -942,7 +961,7 @@ def test_failed_write_line_keeps_a_colon_delimited_target_intact(
     monkeypatch.setattr(
         cli,
         "apply_plan",
-        lambda plan: ApplyReport(plan.repo_name, failed=[(bug, "GithubException: 403")]),
+        lambda _plan, report: report.failed.append((bug, "GithubException: 403")),
     )
 
     result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
@@ -977,6 +996,7 @@ def test_apply_discloses_skipped_repos_before_the_prompt(
     assert applied == []  # declined, so nothing was written...
     assert "skipped" in result.stderr  # ...yet the skip was already disclosed
     assert "owner/beta" in result.stderr
+    assert "Apply 1 change(s)?" in result.stdout  # the count leaves the skipped repo out
 
 
 def test_apply_rollup_names_the_repos_that_failed_and_were_skipped(
@@ -995,7 +1015,7 @@ def test_apply_rollup_names_the_repos_that_failed_and_were_skipped(
     monkeypatch.setattr(
         cli,
         "apply_plan",
-        lambda plan: ApplyReport(plan.repo_name, failed=[(_change(), "GithubException: 403")]),
+        lambda _plan, report: report.failed.append((_change(), "GithubException: 403")),
     )
 
     result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
@@ -1076,9 +1096,8 @@ def test_apply_prints_a_failure_traceback_unwrapped(
     monkeypatch.setattr(
         cli,
         "apply_plan",
-        lambda plan: ApplyReport(
-            plan.repo_name,
-            failed=[(_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")],
+        lambda _plan, report: report.failed.append(
+            (_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")
         ),
     )
 
@@ -1086,3 +1105,31 @@ def test_apply_prints_a_failure_traceback_unwrapped(
 
     assert result.exit_code == 1
     assert frame in result.stderr.splitlines()
+
+
+def test_an_error_message_with_brackets_prints_intact(tmp_path: Path) -> None:
+    """A `[...]` in an error is text, not Rich markup — it must neither vanish nor crash."""
+    result = runner.invoke(
+        cli.app, ["plan", "--config", str(write(tmp_path)), "--repo", "owner/x[/y]"]
+    )
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "owner/x[/y]" in result.stderr
+
+
+def test_plan_prints_a_diagnostic_traceback_unwrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `!` line carrying a traceback prints one frame per line, as apply's failures do."""
+    frame = '  File "/a/very/long/path/' + "x" * 120 + '/codeowners.py", line 1, in plan'
+    diagnostic = Change.diagnostic("codeowners", "plan", f"TypeError: boom\nTraceback:\n{frame}")
+    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(
+        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [diagnostic])]
+    )
+
+    result = runner.invoke(cli.app, ["plan", "--config", str(write(tmp_path))])
+
+    assert result.exit_code == 1
+    assert frame in result.stdout.splitlines()
