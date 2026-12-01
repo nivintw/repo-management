@@ -195,6 +195,7 @@ def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
     assert result.exception is None or isinstance(result.exception, SystemExit)  # no traceback
     assert written == ["a", "b1"]
     assert "✓ applied 2 change(s) across 2 repo(s)" in result.stdout
+    assert "not finished: owner/beta (1 change(s) not confirmed)" in result.stderr
     assert "not reached: owner/gamma" in result.stderr
     assert "error: GitHub API error: {'message': 'Bad credentials'}" in result.stderr
 

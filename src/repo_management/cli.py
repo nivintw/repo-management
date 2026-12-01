@@ -403,8 +403,18 @@ def apply(
                 apply_plan(item, reports[-1])
         except BaseException:
             # Interrupted (Ctrl-C, or a condition that stops the run): say which writes already
-            # landed and which repos were never reached, before the interruption surfaces.
+            # landed, what's left of the repo it stopped in, and which repos were never reached,
+            # before the interruption surfaces.
             _print_outcomes(reports)
+            if reports:
+                current, report = writable[len(reports) - 1], reports[-1]
+                left = len(current.actionable) - len(report.applied) - len(report.failed)
+                if left:
+                    err_console.print(
+                        f"[yellow]not finished[/yellow]: {escape(current.repo_name)} "
+                        f"({left} change(s) not confirmed)",
+                        soft_wrap=True,
+                    )
             unreached = [item.repo_name for item in writable[len(reports) :]]
             if unreached:
                 err_console.print(

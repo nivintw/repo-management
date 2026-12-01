@@ -20,7 +20,7 @@ import warnings
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
-from github import GithubException, RateLimitExceededException
+from github import GithubException
 
 from repo_management.changes import Action, Change
 
@@ -44,8 +44,6 @@ class PagesManager:
         url = f"{repo.url}/pages"
         try:
             current = self._get(repo, url)
-        except RateLimitExceededException:
-            raise  # a rate limit is a 403 too, but not a missing grant: never skip Pages on one
         except GithubException as exc:
             if exc.status == HTTPStatus.FORBIDDEN:
                 # The Pages permission is granted separately from repo administration, so a

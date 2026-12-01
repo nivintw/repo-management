@@ -271,9 +271,10 @@ An error while reading one repository (or resolving a reviewer or bypass actor) 
 repository's diff, or that one domain of it, and nothing else — see
 [Every repo is independent](#every-repo-is-independent).
 
-Conditions that clear up on their own are waited out rather than failed: a rate limit waits as
-long as GitHub says, and a GitHub server error or a network failure is retried with backoff (up
-to two minutes between tries). There's no limit on how long a run keeps waiting; in CI, the
+Conditions that clear up on their own are waited out rather than failed: a response that says
+how long to wait (`Retry-After`, or a rate limit's reset time) waits that long, and anything else
+— a 429 without one, a GitHub server error, a network failure — is retried with backoff (up to
+two minutes between tries). There's no limit on how long a run keeps waiting; in CI, the
 workflow job's timeout is what bounds a run that never recovers.
 
 One condition stops the whole run with a single `error:` line: a token GitHub rejects as

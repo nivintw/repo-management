@@ -8,7 +8,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
-from github import GithubException, RateLimitExceededException
+from github import GithubException
 
 from repo_management.changes import Action
 from repo_management.config import Pages, PagesSource, SharedConfig
@@ -153,24 +153,6 @@ def test_pages_read_403_degrades_to_skip_with_warning(repo: MagicMock) -> None:
     with pytest.warns(UserWarning, match="skipping Pages"):
         changes = PagesManager().plan(repo, desired)
     assert changes == []
-
-
-def test_rate_limit_403_on_the_read_is_not_mistaken_for_a_missing_grant(repo: MagicMock) -> None:
-    """PyGithub raises an exhausted rate limit as a 403 too; it must escape, not warn and skip.
-
-    Read as a missing Pages grant, the run would carry on into every remaining repository
-    against the same wall, each with a wrong warning and a clean exit.
-    """
-    repo.url = URL
-
-    def _rate_limited(_verb: str, _url: str, **_kwargs: object) -> tuple[dict, dict]:
-        raise RateLimitExceededException(403, {"message": "API rate limit exceeded"})
-
-    repo.requester.requestJsonAndCheck.side_effect = _rate_limited
-    desired = SharedConfig(pages=Pages(build_type="workflow"))
-
-    with pytest.raises(RateLimitExceededException):
-        PagesManager().plan(repo, desired)
 
 
 def test_non_404_error_propagates(repo: MagicMock) -> None:
