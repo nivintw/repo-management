@@ -7,7 +7,8 @@ Every repository in a fleet run is independent. A failure attributable to one re
 tier without rulesets, a visibility-conditional endpoint, a token missing admin, a repo that
 was renamed out from under the config — degrades to a diagnostic for that repo (and, where the
 failure belongs to one domain, that domain) instead of aborting the run. The operator still
-gets every other repo's diff, and every healthy repo still applies.
+gets every other repo's diff, and every healthy repo still applies. At apply, a write GitHub
+rejects costs only that one change; every other change is still attempted.
 
 Failures reuse the unresolved-value diagnostic rather than a parallel error channel: "this
 domain couldn't be planned" and "this value couldn't be resolved" mean the same thing
@@ -103,9 +104,6 @@ class ApplyReport:
     repo_name: str
     applied: list[Change] = field(default_factory=list)
     failed: list[tuple[Change, str]] = field(default_factory=list)
-    # Changes never attempted because an earlier write in the same domain failed. Distinct from
-    # ``failed``: these were abandoned deliberately, not rejected by the API.
-    abandoned: list[tuple[Change, str]] = field(default_factory=list)
 
 
 def plan_repo(
@@ -186,7 +184,7 @@ def preflight_plan(plan: RepoPlan) -> str | None:
     - A write payload won't resolve. Secret values resolve lazily at the write, so a missing one
       wouldn't otherwise surface until mid-apply; resolving them up front keeps a repository's
       own writes all-or-nothing *with respect to unresolvable payloads* — a write the API
-      rejects is isolated per domain (see :func:`apply_plan`), not per repository.
+      rejects costs only that change (see :func:`apply_plan`).
 
     Either way the cost is one repository, never the fleet. ``plan`` never calls this — secrets
     are write-only, resolved only when applying.
@@ -205,38 +203,19 @@ def preflight_plan(plan: RepoPlan) -> str | None:
 
 
 def apply_plan(plan: RepoPlan) -> ApplyReport:
-    """Apply a plan's actionable changes in order, isolating failures **per domain**.
+    """Apply a plan's actionable changes in order, each one independent of the others.
 
-    Domains are as independent as repositories — a 403 writing webhooks says nothing about
-    whether labels can be written — so one domain's failure never stops the others.
-
-    Within a domain it is the opposite, and the distinction is load-bearing rather than
-    fastidious. A domain's changes often depend on each other. Authoritative pruning emits its
-    deletes after the domain's creates and updates, so a renamed ruleset is a CREATE of the new
-    name followed by a DELETE of the old. If the CREATE is rejected — a plan tier without
-    rulesets, an invite cap, an org policy — running the DELETE anyway leaves the repository
-    *worse* than before the run: the branch protection is gone and nothing replaced it. So the
-    first failure in a domain abandons that domain's remaining changes, which are reported as
-    abandoned rather than silently dropped.
-
-    Deploy keys and autolinks are the exception to that ordering: GitHub can't update either in
-    place and won't hold two with the same key or prefix, so their replacement is DELETE then
-    CREATE. Abandonment still stops a CREATE whose DELETE failed; a CREATE rejected after its
-    DELETE succeeded leaves the item gone until the next apply.
+    A change GitHub rejects is reported and costs only itself: every other change in the plan is
+    still attempted. Nothing in a plan ties two changes together, so one failure says nothing
+    about whether the next write will succeed.
     """
     report = ApplyReport(plan.repo_name)
-    broken: set[str] = set()
     for change in plan.actionable:
-        if change.domain in broken:
-            reason = f"an earlier {change.domain} write failed"
-            report.abandoned.append((change, reason))
-            continue
         try:
             change.apply()
         except FLEET_FATAL:
-            raise  # dooms the run, not this domain — see client.FLEET_FATAL
+            raise  # dooms the run, not this change — see client.FLEET_FATAL
         except Exception as exc:  # noqa: BLE001 - fault isolation; see the module docstring
-            broken.add(change.domain)
             report.failed.append((change, _describe_failure(exc)))
         else:
             report.applied.append(change)

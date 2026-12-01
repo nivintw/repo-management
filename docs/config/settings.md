@@ -34,7 +34,7 @@ differs.
 | `merge_commit_message` | `PR_BODY` \| `PR_TITLE` \| `BLANK` | unmanaged | |
 | `web_commit_signoff_required` | bool | unmanaged | |
 | `is_template` | bool | unmanaged | |
-| `archived` | bool | unmanaged | Settings apply before every other section, and GitHub rejects writes to an archived repo, so archive in a run with no other changes; otherwise each other section's first write fails, the rest of that section is reported *not attempted*, and the run exits non-zero |
+| `archived` | bool | unmanaged | Settings apply before every other section, and GitHub rejects writes to an archived repo, so archive in a run with no other changes; otherwise those other writes fail and the run exits non-zero |
 
 ```yaml
 settings:

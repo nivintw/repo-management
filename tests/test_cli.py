@@ -1023,36 +1023,41 @@ def test_plan_rollup_escapes_a_repo_name_carrying_markup(
     assert name in result.stderr  # the whole name, brackets intact
 
 
-def test_apply_reports_the_writes_a_failed_domain_abandoned(
+def test_apply_attempts_every_change_and_reports_the_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A domain's abandoned writes are named and counted, through the real apply_plan.
+    """Through the real apply_plan, a rejected write costs only itself, across several repos.
 
-    Abandoning the rest of a domain after its first failure is what stops a CREATE+DELETE
-    replacement from deleting without replacing; the operator has to see which writes were
-    skipped for that reason, or a partial domain reads as fully applied.
+    The change after it in the same repo and section still runs, the other repo still applies,
+    and the run still exits non-zero naming the repo with the failure.
     """
-    deleted: list[str] = []
+    written: list[str] = []
 
     def _rejected() -> None:
         raise GithubException(403, {"message": "Upgrade to GitHub Pro"})
 
-    create = Change("rulesets", Action.CREATE, "ruleset:new", None, "new", _rejected)
-    delete = Change(
-        "rulesets", Action.DELETE, "ruleset:old", "old", None, lambda: deleted.append("old")
-    )
+    alpha = [
+        Change("rulesets", Action.CREATE, "ruleset:new", None, "new", _rejected),
+        Change(
+            "rulesets", Action.DELETE, "ruleset:old", "old", None, lambda: written.append("old")
+        ),
+    ]
+    beta = [Change("labels", Action.CREATE, "label:a", None, "a", lambda: written.append("a"))]
     monkeypatch.setattr(cli, "get_client", lambda _token: object())
     monkeypatch.setattr(
-        cli, "plan_config", lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", [create, delete])]
+        cli,
+        "plan_config",
+        lambda _c, _cfg, **_kw: [RepoPlan("owner/alpha", alpha), RepoPlan("owner/beta", beta)],
     )
 
-    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path)), "--yes"])
+    result = runner.invoke(cli.app, ["apply", "--config", str(write(tmp_path, FLEET)), "--yes"])
 
     assert result.exit_code == 1
-    assert deleted == []  # the old ruleset survives its replacement's failure
-    lines = result.stderr.splitlines()
-    assert "not attempted owner/alpha ruleset:old: an earlier rulesets write failed" in lines
-    assert "1 change(s) not attempted" in result.stderr
+    assert written == ["old", "a"]
+    assert "✓ applied 2 change(s) across 2 repo(s)" in result.stdout
+    assert "failed owner/alpha ruleset:new: GithubException:" in result.stderr
+    assert "1 change(s) failed across 1 repo(s) (owner/alpha)" in result.stderr
+    assert "not attempted" not in result.stderr
 
 
 def test_apply_prints_a_failure_traceback_unwrapped(

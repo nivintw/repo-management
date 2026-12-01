@@ -502,15 +502,13 @@ def test_apply_plan_keeps_the_traceback_for_an_unanticipated_write_failure() -> 
     assert "Must have admin rights" in errors["webhook:x"]  # the API's own message, not the repr
 
 
-def test_apply_plan_abandons_the_rest_of_a_domain_after_a_failure() -> None:
-    """A failed write must not let its own domain's later changes run — they may undo it.
+def test_apply_plan_attempts_every_change_after_a_failure() -> None:
+    """A rejected write costs only itself; every other change still runs.
 
-    Every authoritative manager emits creates/updates first and deletes last, so a rename is a
-    CREATE of the new name followed by a DELETE of the old. If the CREATE is rejected and the
-    DELETE runs anyway, the repository ends up WORSE than before the run: the old ruleset is
-    gone and nothing replaced it. Guards against per-change isolation being restored here.
+    Changes are independent, so a failure must stop neither a later change in the same section
+    nor one in another section.
     """
-    deleted: list[str] = []
+    applied: list[str] = []
     plan = RepoPlan(
         "o/r",
         [
@@ -528,32 +526,7 @@ def test_apply_plan_abandons_the_rest_of_a_domain_after_a_failure() -> None:
                 "ruleset:old",
                 None,
                 None,
-                lambda: deleted.append("ruleset:old"),
-            ),
-        ],
-    )
-
-    report = apply_plan(plan)
-
-    assert deleted == []  # the branch protection survives the failed replacement
-    assert [change.target for change, _ in report.failed] == ["ruleset:new"]
-    # Abandoned, not silently dropped — the operator is told it was never attempted.
-    assert [change.target for change, _ in report.abandoned] == ["ruleset:old"]
-
-
-def test_apply_plan_still_isolates_across_domains() -> None:
-    """A failure in one domain must not stop a different one — that isolation is the point."""
-    applied: list[str] = []
-    plan = RepoPlan(
-        "o/r",
-        [
-            Change(
-                "webhooks",
-                Action.CREATE,
-                "webhook:x",
-                None,
-                None,
-                _raiser(GithubException(403, {"message": "Must have admin rights"})),
+                lambda: applied.append("ruleset:old"),
             ),
             Change("labels", Action.CREATE, "label:a", None, None, lambda: applied.append("a")),
         ],
@@ -561,9 +534,9 @@ def test_apply_plan_still_isolates_across_domains() -> None:
 
     report = apply_plan(plan)
 
-    assert applied == ["a"]  # a different domain is unaffected
-    assert report.abandoned == []
-    assert [change.target for change, _ in report.failed] == ["webhook:x"]
+    assert applied == ["ruleset:old", "a"]  # same section and other section both still ran
+    assert [change.target for change in report.applied] == ["ruleset:old", "label:a"]
+    assert [change.target for change, _ in report.failed] == ["ruleset:new"]
 
 
 def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:

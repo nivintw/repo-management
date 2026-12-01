@@ -146,7 +146,7 @@ Read-only. Prints the changes needed to reconcile the board, in the same `+`/`~`
 repo-management projects apply -c CONFIG [--token TOKEN] [--yes]
 ```
 
-Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. Any `!` line refuses the whole apply with nothing written. A write GitHub rejects stops the run at that change with `error: applying {target}: …`; changes before it are already applied, so re-run to finish. Unlike the per-repo [`apply`](cli.md#a-failure-costs-one-repo-not-the-fleet), there's no per-domain isolation here. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
+Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. Any `!` line refuses the whole apply with nothing written. A write GitHub rejects stops the run at that change with `error: applying {target}: …`; changes before it are already applied, so re-run to finish. Unlike the per-repo [`apply`](cli.md#a-failure-costs-one-repo-not-the-fleet), which attempts every change independently, this stops at the first failure. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
 
 ### status
 

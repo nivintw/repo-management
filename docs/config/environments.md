@@ -110,5 +110,5 @@ its protection rules and its declared secrets/variables are folded into one `CRE
 applying it creates the environment first, then pushes each secret/variable against the
 newly-created environment. A missing secret value is caught before the environment is created,
 and the repo is skipped. If GitHub rejects one of the follow-up writes, the environment exists
-but is incomplete: the repo's remaining environment changes are reported *not attempted*, and
-the next `apply` finishes it.
+but is incomplete; the failure is reported, every other change still applies, and the next
+`apply` finishes it.

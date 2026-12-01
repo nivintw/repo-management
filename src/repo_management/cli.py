@@ -266,7 +266,6 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
     """
     applied = sum(len(report.applied) for report in reports)
     failed = sum(len(report.failed) for report in reports)
-    abandoned = sum(len(report.abandoned) for report in reports)
 
     if not reports and not skipped:
         console.print("\n[green]nothing to do[/green]")
@@ -284,12 +283,6 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
                 f"[red]failed[/red] {escape(report.repo_name)} {escape(change.target)}",
                 error,
             )
-        for change, reason in report.abandoned:
-            _detail(
-                f"[yellow]not attempted[/yellow] {escape(report.repo_name)} "
-                f"{escape(change.target)}",
-                reason,
-            )
 
     # Name the repos, as `plan`'s roll-up does. A partially-applied fleet is the state an
     # operator most needs to size, and a bare count doesn't say which repos to re-run.
@@ -297,8 +290,6 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
     if failed:
         broken = sorted({report.repo_name for report in reports if report.failed})
         parts.append(f"{failed} change(s) failed across {len(broken)} repo(s) ({_names(broken)})")
-    if abandoned:
-        parts.append(f"{abandoned} change(s) not attempted")
     if skipped:
         parts.append(f"{len(skipped)} repo(s) skipped ({_names(name for name, _ in skipped)})")
     if parts:
@@ -384,9 +375,8 @@ def apply(
     """Apply the planned changes to GitHub.
 
     Each repo stands alone. One that couldn't be fully planned, or whose payloads won't resolve,
-    is skipped and reported while every healthy repo still applies; a failed write costs its own
-    change and the rest of that domain, not the repo's other domains. Anything short of a clean
-    sweep exits non-zero.
+    is skipped and reported while every healthy repo still applies; a failed write costs only
+    that change. Anything short of a clean sweep exits non-zero.
     """
     selected = _select(_load(config), repo)
     plans = _plans(selected, token, force_secrets=force_secrets)

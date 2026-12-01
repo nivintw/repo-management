@@ -141,7 +141,7 @@ When any change was applied — even if others failed — it prints:
 ✓ applied {n} change(s) across {n} repo(s)
 ```
 
-followed by any failed and not-attempted writes and the roll-up line.
+followed by any failed writes and the roll-up line.
 
 ### A failure costs one repo, not the fleet
 
@@ -154,31 +154,20 @@ followed by any failed and not-attempted writes and the roll-up line.
   run** — so a missing value never leaves a repo half-written. That guarantee is specifically
   about payloads that can't be resolved; it is not a promise that a repo's writes are
   all-or-nothing in general (see the next point).
-- A **failed write** costs its own change and the rest of **that domain** for that repo — but
-  no other domain. A 403 on webhooks says nothing about whether labels can be written, so
-  labels still apply.
-
-Why a failure stops its own domain rather than just its own change: a section's changes often
-depend on each other. Under `*_mode: authoritative`, creates and updates run before the deletes
-of unlisted items, so a renamed ruleset is a create of the new name followed by a delete of the
-old. If the create is rejected (a plan tier without rulesets, an invite cap, an org policy) and
-the delete ran anyway, the repo would end up **worse than before the run**: the old ruleset
-gone and nothing in its place. So the changes after a failure in the same domain are reported
-as `not attempted` rather than run.
+- A **failed write** costs only that change. Every other change — in the same section or any
+  other — is still attempted.
 
 !!! warning "Deploy keys and autolinks replace delete-first"
     GitHub can't update a deploy key or an autolink in place, and won't hold two with the same
-    key or prefix, so changing one is a delete followed by a create. If the delete fails, the
-    create isn't attempted and the old item stays. If the delete succeeds and the create is
-    rejected, the item is gone until the next `apply` recreates it.
+    key or prefix, so changing one is a delete followed by a create. If the delete succeeds and
+    the create is rejected, the item is gone until the next `apply` recreates it.
 
 Skips and failures print to stderr, each naming the repo (and, for a write, the target):
 
 ```text
 skipped owner/beta: {n} problem(s) in its plan — see the ! line(s) above
 failed owner/alpha webhook:x: {ExceptionType}: {message}
-not attempted owner/alpha webhook:y: an earlier webhooks write failed
-error: {n} change(s) failed across {n} repo(s) ({names}); {n} change(s) not attempted; {n} repo(s) skipped ({names}).
+error: {n} change(s) failed across {n} repo(s) ({names}); {n} repo(s) skipped ({names}).
 ```
 
 Each clause of the roll-up appears only when its count is non-zero.
