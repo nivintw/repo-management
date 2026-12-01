@@ -36,7 +36,6 @@ FLEET_FATAL = (BadCredentialsException,)
 # because PyGithub's default leaves it out, which made a rate-limited PATCH fail immediately.
 RETRY = GithubRetry(
     total=None,
-    redirect=5,
     backoff_factor=1,
     status_forcelist=[429, *range(500, 600)],
     allowed_methods=Retry.DEFAULT_ALLOWED_METHODS | {"GET", "POST", "PATCH"},
