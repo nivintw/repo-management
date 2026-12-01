@@ -211,16 +211,18 @@ def apply_plan(plan: RepoPlan) -> ApplyReport:
     whether labels can be written — so one domain's failure never stops the others.
 
     Within a domain it is the opposite, and the distinction is load-bearing rather than
-    fastidious. An authoritative section expresses a *replacement* as two changes: every manager
-    emits its creates and updates first and its deletes last, so a renamed ruleset is a CREATE of
-    the new name followed by a DELETE of the old. Those two are halves of one operation. If the
-    CREATE is rejected — a plan tier without rulesets, an invite cap, an org policy — running the
-    DELETE anyway leaves the repository *worse* than before the run: the branch protection is
-    gone and nothing replaced it. So the first failure in a domain abandons that domain's
-    remaining changes, which are reported as abandoned rather than silently dropped.
+    fastidious. A domain's changes often depend on each other. Authoritative pruning emits its
+    deletes after the domain's creates and updates, so a renamed ruleset is a CREATE of the new
+    name followed by a DELETE of the old. If the CREATE is rejected — a plan tier without
+    rulesets, an invite cap, an org policy — running the DELETE anyway leaves the repository
+    *worse* than before the run: the branch protection is gone and nothing replaced it. So the
+    first failure in a domain abandons that domain's remaining changes, which are reported as
+    abandoned rather than silently dropped.
 
-    Diagnostics carry no write and are skipped; the CLI holds back any plan carrying one, so in
-    practice this only ever sees actionable changes.
+    Deploy keys and autolinks are the exception to that ordering: GitHub can't update either in
+    place and won't hold two with the same key or prefix, so their replacement is DELETE then
+    CREATE. Abandonment still stops a CREATE whose DELETE failed; a CREATE rejected after its
+    DELETE succeeded leaves the item gone until the next apply.
     """
     report = ApplyReport(plan.repo_name)
     broken: set[str] = set()
