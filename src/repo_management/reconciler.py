@@ -11,9 +11,9 @@ the end.
 
 from __future__ import annotations
 
+import queue
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -158,20 +158,45 @@ def plan_repos(
             changes = [Change.diagnostic("repo", "plan", error)]
         return Plan(name, changes)
 
-    pool = ThreadPoolExecutor(max_workers=_WORKERS)
-    futures = [pool.submit(plan_one, target) for target in targets]
+    return _run_concurrently(plan_one, targets)
+
+
+def _run_concurrently[T, R](work: Callable[[T], R], items: Sequence[T]) -> list[R]:
+    """Run ``work`` over ``items`` on up to ``_WORKERS`` threads, returning results in order.
+
+    The first exception any worker raises is re-raised at once, and workers are daemon threads,
+    so neither a failure nor Ctrl-C has to wait on a worker that is still retrying a request.
+    """
+    slots: dict[int, R] = {}
+    pending = iter(enumerate(items))
+    lock = threading.Lock()
+    stop = threading.Event()
+    finished: queue.Queue[BaseException | None] = queue.Queue()
+
+    def worker() -> None:
+        while not stop.is_set():
+            with lock:
+                item = next(pending, None)
+            if item is None:
+                return
+            index, value = item
+            try:
+                slots[index] = work(value)
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller's thread below
+                finished.put(exc)
+                return
+            finished.put(None)
+
+    for _ in range(min(_WORKERS, len(items))):
+        threading.Thread(target=worker, daemon=True).start()
     try:
-        # Completion order, so a rejected token surfaces as soon as any worker sees it rather
-        # than waiting behind an earlier repo that is still retrying.
-        for future in as_completed(futures):
-            future.result()
-        plans = [future.result() for future in futures]
-    except BaseException:
-        # Don't wait on repos still in flight (a retry can outlast the user's patience).
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise
-    pool.shutdown()
-    return plans
+        for _ in items:
+            error = finished.get()
+            if error is not None:
+                raise error
+    finally:
+        stop.set()
+    return [slots[index] for index in range(len(items))]
 
 
 def preflight_plan(plan: Plan) -> str | None:

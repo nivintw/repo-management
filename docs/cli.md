@@ -305,8 +305,7 @@ not reached: {names}
 ```
 
 A change counted as not confirmed may or may not have landed; the next `apply` plans whatever
-is still missing. Ctrl-C while repos are still being planned exits at once (status 130) with
-`interrupted while planning; nothing was written`.
+is still missing. Ctrl-C while repos are still being planned stops at once; nothing has been written yet.
 
 When a GitHub error stops the whole run — a rejected token, or an API error while reading a
 [`projects`](#projects) board — it prints as:

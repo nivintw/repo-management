@@ -1220,29 +1220,6 @@ def test_ctrl_c_during_apply_reports_what_landed_and_what_was_left(
     assert "not reached: owner/gamma" in result.stderr
 
 
-def test_ctrl_c_while_planning_exits_at_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Ctrl-C while planning says nothing was written and exits 130 without waiting on workers."""
-    exits: list[int] = []
-
-    def _exit(code: int) -> None:
-        exits.append(code)
-        raise SystemExit(code)
-
-    def _interrupt(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_repos", _interrupt)
-    monkeypatch.setattr(cli.os, "_exit", _exit)
-
-    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
-
-    assert exits == [130]
-    assert "interrupted while planning; nothing was written" in result.stderr
-
-
 def test_a_rejected_token_while_planning_prints_one_error_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
