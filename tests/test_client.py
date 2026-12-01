@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import make_secret
-from github import Auth, GithubException
+from github import Auth, BadCredentialsException, GithubException
 
 from repo_management.client import get_client, get_repo, source_secret_timestamps
 from repo_management.config import ConfigError
@@ -109,3 +109,13 @@ def test_source_secret_timestamps_unreadable_falls_back(monkeypatch: pytest.Monk
 
     with pytest.warns(UserWarning, match="force-secrets"):
         assert source_secret_timestamps(client) == {}
+
+
+def test_source_secret_timestamps_lets_a_dead_token_escape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rejected token is the run's failure, not a reason to suggest --force-secrets."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/source")
+    client = MagicMock()
+    client.get_repo.side_effect = BadCredentialsException(401, {"message": "Bad credentials"})
+
+    with pytest.raises(BadCredentialsException):
+        source_secret_timestamps(client)
