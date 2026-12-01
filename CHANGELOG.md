@@ -7,6 +7,36 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [5.0.0](https://github.com/nivintw/repo-management/compare/v4.0.0...v5.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** plan, apply and validate no longer accept -c/--config; pass --config-dir (default config). Config files are all .yml: base.yaml and projects.yaml are now base.yml and projects.yml.
+
+### Features
+
+* **cli:** Find the config files and run every repo in one command ([d176cc1](https://github.com/nivintw/repo-management/commit/d176cc1050a168e98309fc9ef2def7a77c302ac1))
+* **reconciler:** Isolate failures per repo and per manager ([79f0b6a](https://github.com/nivintw/repo-management/commit/79f0b6a998f30c7082074c788b7bfeddb5334c88))
+
+
+### Bug Fixes
+
+* **client:** Let fleet-fatal errors escape the repo fetch ([39f9a44](https://github.com/nivintw/repo-management/commit/39f9a44603909977772ff14a9e564fa57bd166cc))
+* **client:** Wait out rate limits and transient failures instead of failing ([875064f](https://github.com/nivintw/repo-management/commit/875064fc156bd7d7c70220ed252697273dd44e46))
+* **cli:** Report an interrupted apply and harden error output ([2485770](https://github.com/nivintw/repo-management/commit/24857701e5ea85f517fbedd8167584ef05bb102f))
+* **cli:** Report the unfinished repo when an apply is interrupted ([165fd83](https://github.com/nivintw/repo-management/commit/165fd83d0e50583695c9509dd57015a138d7d615))
+* **pages:** Report a failed Pages read like any other section ([c7720fc](https://github.com/nivintw/repo-management/commit/c7720fc5d389a03c6c68b9ffeb2f15085f82bc72))
+* **reconciler:** Attempt every change independently at apply ([294e5fb](https://github.com/nivintw/repo-management/commit/294e5fb04c94a637cd0ef0208fd9b309fbc1a0d9))
+* **reconciler:** Complete the fleet-fatal contract in preflight ([9052344](https://github.com/nivintw/repo-management/commit/905234466a14537fa1355e5e4c6f391f228cd3cd))
+* **reconciler:** Isolate failed writes per domain, not per change ([f9dbafe](https://github.com/nivintw/repo-management/commit/f9dbafecd58824eacc40be5b7839ca7cf31b61dc))
+* **reconciler:** Let fleet-fatal conditions escape apply, and escape repo names ([87f77c8](https://github.com/nivintw/repo-management/commit/87f77c8ed9a09b68525d9f3284959dc1e6c5de6b))
+* **reconciler:** Plan repos on daemon workers so a stuck one never holds the run open ([b6ede16](https://github.com/nivintw/repo-management/commit/b6ede16a07e9d28e6a48407ec7732940935858e1))
+* **reconciler:** Stop doubling the not-attempted label ([3329f7a](https://github.com/nivintw/repo-management/commit/3329f7a9fe8f89933930d243cf4726da86de00aa))
+* **reconciler:** Surface a rejected token from any worker as soon as it happens ([af5a423](https://github.com/nivintw/repo-management/commit/af5a423264619a0b880506f7a884f6765d051767))
+* Reject stray config files and stop catching the CLI's own exits ([bebf190](https://github.com/nivintw/repo-management/commit/bebf190600a9f3ac8df3dc112f9fcdbd5088f0ab))
+* Stop treating a rate limit as a missing grant ([bbda867](https://github.com/nivintw/repo-management/commit/bbda8679d1702837b8aa337b3ac879aa7e622fdf))
+
 ## [4.0.0](https://github.com/nivintw/repo-management/compare/v3.0.0...v4.0.0) (2026-11-30)
 
 
