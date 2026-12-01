@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # Mint a CI GitHub App installation token, scoped on BOTH axes to least privilege: the exact
-# managed fleet (repo names derived from the repos declared in config/ via repo_management.config.fleet_repo_names — the
-# same authoritative set apply/plan/renovate use) AND an explicit permissions object keyed off
+# managed fleet (repo names declared in config/, via repo_management.config.fleet_repo_names —
+# the same authoritative set apply/plan/renovate use) AND an explicit permissions object keyed off
 # `mode`. Minted by hand (PyGithub builds the App JWT + finds the installation; the REST
 # endpoint issues the token) rather than via actions/create-github-app-token, because that
 # action has no input for the Variables permission — whose API key is `actions_variables`, NOT

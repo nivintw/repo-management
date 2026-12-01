@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import datetime as dt
 import enum
+import os
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -31,9 +33,9 @@ from repo_management.reconciler import (
     ApplyReport,
     Plan,
     apply_plans,
+    describe_failure,
     plan_repos,
     preflight_plan,
-    summarize,
 )
 from repo_management.roadmap import (
     Board,
@@ -114,10 +116,17 @@ def _api_errors() -> Generator[None]:
     """Turn any failure escaping a command into one ``error:`` line, never a traceback."""
     try:
         yield
+    except typer.Exit, typer.Abort:
+        raise  # the CLI's own exits; typer derives them from RuntimeError
     except (ConfigError, ProjectError, OSError) as exc:
         raise _fail(str(exc)) from exc
     except Exception as exc:
-        raise _fail(summarize(exc)) from exc
+        # A bug outside any repo's containment: one error line, plus the traceback to find it.
+        head, _, stack = describe_failure(exc).partition("\n")
+        error = _fail(head)
+        if stack:
+            err_console.print(Text(stack), soft_wrap=True)
+        raise error from exc
 
 
 def _detail(line: str, detail: str) -> None:
@@ -234,7 +243,7 @@ def _targets(config_dir: Path, repo: str | None) -> list[tuple[str, Config]]:
     targets = [(name, item.config) for item in fleet for name in item.config.repos]
     if repo is None:
         return targets
-    selected = [target for target in targets if target[0] == repo]
+    selected = [target for target in targets if target[0].casefold() == repo.casefold()]
     if not selected:
         msg = f"repo {repo!r} not found in any config file in {config_dir}"
         raise _fail(msg)
@@ -246,7 +255,15 @@ def _plans(
 ) -> list[Plan]:
     with _api_errors():
         get_client(token)  # a missing or malformed token fails once, here, not per repo
-        return plan_repos(lambda: get_client(token), targets, force_secrets=force_secrets)
+        try:
+            return plan_repos(lambda: get_client(token), targets, force_secrets=force_secrets)
+        except KeyboardInterrupt:
+            # Nothing is written while planning, so leave at once instead of letting the
+            # interpreter join worker threads that may still be retrying.
+            err_console.print("[yellow]interrupted[/yellow] while planning; nothing was written")
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(130)
 
 
 @app.command()

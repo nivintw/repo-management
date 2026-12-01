@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-# Roadmap Part 1 (repo-management #135): post a weekly status update to the Fleet Roadmap
+# Roadmap Part 1: post a weekly status update to the Fleet Roadmap
 # board — a deterministic health label + shipped/blocked/up-next narrative, computed from the
 # board itself (no hand-clicked UI config). `projects status` dedupes within a 6-day window
 # and fails loud on auth, so a double-fired cron or an expired token never posts garbage.

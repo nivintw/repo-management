@@ -27,8 +27,8 @@ FLEET_FATAL = (BadCredentialsException,)
 
 # Rate limits, server errors and network failures clear up on their own, so they're retried
 # without limit (honouring Retry-After and the rate-limit reset, otherwise backing off up to two
-# minutes); the workflow job's timeout bounds a run that never recovers. PyGithub's default
-# leaves PATCH out of the retried methods.
+# minutes); the workflow job's timeout bounds a run that never recovers. PATCH is added because
+# PyGithub's default leaves it out.
 RETRY = GithubRetry(
     total=None,
     backoff_factor=1,

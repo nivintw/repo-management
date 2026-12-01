@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""The :class:`Change` type — one planned modification to a repository.
+"""The :class:`Change` type — one planned modification to a repository or Projects board.
 
 Managers return ``Change`` objects from their ``plan`` method. Each change carries a
 human-readable before/after for display plus an ``apply`` callable that performs the
@@ -10,14 +10,13 @@ during ``plan`` and invokes ``change.apply()`` during ``apply``.
 
 A change may also carry a ``preflight`` — a side-effect-free callable that resolves the
 write's payload (e.g. a secret value from the environment) so ``apply`` can validate every
-write *before* performing the first one, so no repository is left half-written because a
-value was missing. That guarantee is scoped to *unresolvable payloads*: a write the API
-rejects costs only that change — see :func:`~repo_management.reconciler.apply_plans`.
+write *before* performing the first one; a plan whose payload won't resolve isn't written at
+all. A write the API rejects costs only that change.
 
 And a *diagnostic* :class:`Change` (built via :meth:`Change.diagnostic`) stands in for
 something the plan can't act on — a desired value that wouldn't resolve or can't take effect,
 a domain whose read failed, a repository that couldn't be fetched. It is reported and blocks
-that repository, never applied.
+its plan, never applied.
 """
 
 from __future__ import annotations
@@ -54,8 +53,8 @@ class Change:
         secret: When true, ``before``/``after`` are redacted in :meth:`describe`.
         preflight: Optional side-effect-free callable that resolves this write's payload (e.g.
             reads a secret's value from the environment). ``apply`` runs every change's
-            ``preflight`` closures before that repository's first write, so a missing value
-            costs the whole repository rather than half of it. Other repositories still apply.
+            ``preflight`` closures before that plan's first write, so a missing value costs the
+            whole plan rather than half of it. Other plans still apply.
             ``None`` when there's no payload to resolve (deletes, already-resolved variables).
         error: When set, this is a *diagnostic*, not a change to apply — a desired value that
             can't be applied (see :attr:`unresolved` and :meth:`diagnostic`). Build one only
@@ -87,13 +86,12 @@ class Change:
         """Build a diagnostic: something the plan can't act on, not a change to apply.
 
         Carries desired values that wouldn't resolve or can't take effect, and reads that
-        failed (one domain's, or the whole repository's). They're the same thing downstream:
-        the repository's diff can't be trusted, so it must not be written to.
+        failed (one domain's, or the whole repository's). Either way the plan can't be trusted,
+        so it must not be written to.
 
         Renders as a ``!`` line (:meth:`describe`), partitions into ``Plan.problems``, and
-        costs its repository the apply — the CLI reports it and exits non-zero for ``plan``, and
-        skips that repository for ``apply``. Its ``apply`` re-raises: it is never invoked on the
-        happy path, but fails loud rather than silently writing if it ever is.
+        costs its plan the apply — ``plan`` exits non-zero and ``apply`` skips that plan. Its
+        ``apply`` raises, so if it is ever invoked it fails loud rather than writing.
         """
 
         def _apply() -> None:
