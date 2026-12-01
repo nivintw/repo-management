@@ -5,15 +5,23 @@
 
 from __future__ import annotations
 
+import http.server
+import json
+import threading
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from typing import ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 from conftest import make_secret
-from github import Auth, BadCredentialsException, GithubException
+from github import Auth, BadCredentialsException, Github, GithubException
 
+from repo_management import client as client_module
 from repo_management.client import get_client, get_repo, source_secret_timestamps
 from repo_management.config import ConfigError
+
+_Response = tuple[int, dict[str, str], dict[str, object]]
 
 
 def test_get_client_explicit_token() -> None:
@@ -139,3 +147,78 @@ def test_source_secret_timestamps_lets_a_dead_token_escape(monkeypatch: pytest.M
 
     with pytest.raises(BadCredentialsException):
         source_secret_timestamps(client)
+
+
+class _Scripted(http.server.BaseHTTPRequestHandler):
+    """Answers each request with the next scripted response, repeating the last one."""
+
+    script: ClassVar[list[_Response]] = []
+    hits: ClassVar[int] = 0
+
+    def do_GET(self) -> None:
+        status, headers, body = _Scripted.script[min(_Scripted.hits, len(_Scripted.script) - 1)]
+        _Scripted.hits += 1
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        for name, value in {"Content-Type": "application/json", **headers}.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib's name
+        """Keep request logs out of the test output."""
+
+
+@pytest.fixture
+def fake_github() -> Iterator[Callable[..., Github]]:
+    """A local server playing a script, and a client wired with the real RETRY policy."""
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Scripted)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def _client(*script: _Response) -> Github:
+        _Scripted.script, _Scripted.hits = list(script), 0
+        base = f"http://127.0.0.1:{server.server_port}"
+        # The real policy with its sleeps removed, so a dozen retries run in milliseconds.
+        retry = client_module.RETRY.new(backoff_factor=0)
+        return Github(auth=Auth.Token("t"), base_url=base, retry=retry)
+
+    yield _client
+    server.shutdown()
+
+
+_REPO: _Response = (200, {}, {"full_name": "o/r", "name": "r"})
+_NOW = {"Retry-After": "0"}
+
+
+@pytest.mark.parametrize(
+    "passing",
+    [
+        (403, _NOW, {"message": "You have exceeded a secondary rate limit."}),
+        (429, _NOW, {"message": "Too many requests"}),
+        (502, _NOW, {"message": "Server Error"}),
+    ],
+    ids=["secondary-rate-limit-403", "429", "5xx"],
+)
+def test_a_condition_that_clears_on_its_own_is_waited_out(
+    fake_github: Callable[..., Github], passing: _Response
+) -> None:
+    """A rate limit or server error is retried until it clears, never failed back to the caller.
+
+    PyGithub's default gives up after ten tries; here the bound is the workflow job's timeout,
+    so the request has to outlast more failures than that default allows.
+    """
+    gh = fake_github(*([passing] * 12), _REPO)
+
+    assert gh.get_repo("o/r").full_name == "o/r"
+    assert _Scripted.hits == 13
+
+
+def test_get_client_uses_the_unbounded_retry_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The client the CLI builds carries RETRY, not PyGithub's give-up-after-ten default."""
+    built: dict[str, object] = {}
+    monkeypatch.setattr(client_module, "Github", lambda **kwargs: built.update(kwargs))
+
+    get_client("tok")
+
+    assert built["retry"] is client_module.RETRY

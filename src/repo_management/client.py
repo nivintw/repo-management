@@ -9,13 +9,8 @@ import os
 import warnings
 from typing import TYPE_CHECKING
 
-from github import (
-    Auth,
-    BadCredentialsException,
-    Github,
-    GithubException,
-    RateLimitExceededException,
-)
+from github import Auth, BadCredentialsException, Github, GithubException, GithubRetry
+from urllib3.util import Retry
 
 from repo_management.config import ConfigError
 
@@ -27,11 +22,25 @@ if TYPE_CHECKING:
 TOKEN_ENV = "GITHUB_TOKEN"  # noqa: S105 — env var name, not a secret
 SOURCE_REPO_ENV = "GITHUB_REPOSITORY"
 
-# Conditions that doom the whole run rather than one repository: a token GitHub rejects, or an
-# exhausted rate limit. Isolating them per repository would report one problem N times and — as
-# PyGithub retries rate-limit responses with backoff — stall on every repo in turn. Every layer
-# that isolates or rewraps failures lets these through, so they surface once at the CLI boundary.
-FLEET_FATAL = (BadCredentialsException, RateLimitExceededException)
+# The one condition that ends the whole run rather than one repository: a token GitHub rejects.
+# It won't fix itself, and every repository would fail the same way, so every layer that isolates
+# or rewraps failures lets it through to surface once at the CLI boundary.
+FLEET_FATAL = (BadCredentialsException,)
+
+# Rate limits, GitHub server errors and network failures all clear up on their own, so a request
+# that hits one is retried without limit rather than failed: a rate limit waits as long as GitHub
+# says (its reset time or Retry-After), and anything else backs off exponentially, capped at two
+# minutes between tries. A run that never recovers is bounded by the workflow job's timeout.
+# PyGithub's own default gives up after ten tries, which surfaced a rate limit as a per-repo
+# failure — and the next repository then hit the same limit. PATCH joins the retried methods
+# because PyGithub's default leaves it out, which made a rate-limited PATCH fail immediately.
+RETRY = GithubRetry(
+    total=None,
+    redirect=5,
+    backoff_factor=1,
+    status_forcelist=[429, *range(500, 600)],
+    allowed_methods=Retry.DEFAULT_ALLOWED_METHODS | {"GET", "POST", "PATCH"},
+)
 
 
 def api_message(exc: GithubException) -> str:
@@ -82,7 +91,7 @@ def get_client(token: str | None = None) -> Github:
             "characters and can't be sent as an HTTP header; check how it was set"
         )
         raise ConfigError(msg)
-    return Github(auth=Auth.Token(token))
+    return Github(auth=Auth.Token(token), retry=RETRY)
 
 
 def get_repo(client: Github, full_name: str) -> Repository:
@@ -97,7 +106,7 @@ def get_repo(client: Github, full_name: str) -> Repository:
 
     Raises:
         ConfigError: If the repository cannot be fetched.
-        BadCredentialsException, RateLimitExceededException: Unwrapped — see ``FLEET_FATAL``.
+        BadCredentialsException: Unwrapped — see ``FLEET_FATAL``.
     """
     try:
         return client.get_repo(full_name)
