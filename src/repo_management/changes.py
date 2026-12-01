@@ -12,8 +12,7 @@ A change may also carry a ``preflight`` — a side-effect-free callable that res
 write's payload (e.g. a secret value from the environment) so ``apply`` can validate every
 write *before* performing the first one, so no repository is left half-written because a
 value was missing. That guarantee is scoped to *unresolvable payloads*: a write the API
-rejects costs its own change and, within its domain, the changes after it — see
-:func:`~repo_management.reconciler.apply_plan`.
+rejects costs only that change — see :func:`~repo_management.reconciler.apply_plan`.
 
 And a *diagnostic* :class:`Change` (built via :meth:`Change.diagnostic`) stands in for
 something the plan can't act on — a desired value that wouldn't resolve or can't take effect,

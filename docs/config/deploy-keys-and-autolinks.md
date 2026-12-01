@@ -38,9 +38,9 @@ differing only by comment/whitespace can't survive a merge as if they were diffe
     Changing `title` or `read_only` for the same key content is planned as a **delete of the
     old key paired with a create of the new one**, not a single in-place update — GitHub's
     deploy-key API has no update endpoint. The delete runs first, since GitHub won't hold the
-    same key twice: if the delete fails, the create isn't attempted and the old key stays; if
-    the create is rejected, the key is gone and the run exits non-zero until the next `apply`
-    recreates it.
+    same key twice. If the delete is rejected the old key stays (and the create fails too); if
+    the create is rejected after the delete succeeded, the key is gone and the run exits
+    non-zero until the next `apply` recreates it.
 
 ### deploy_keys_mode
 

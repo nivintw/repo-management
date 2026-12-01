@@ -78,7 +78,7 @@ GitHub partitions rule types by target. A `push` ruleset accepts *only* the four
 
 A push ruleset selects no refs, so it must *not* carry a `conditions.ref_name` include/exclude — declaring one is rejected at load.
 
-GitHub only allows push rulesets on repositories owned by an organization. On a personal repository the config still loads, and GitHub rejects the ruleset at apply: that write fails, the repo's remaining ruleset changes are reported *not attempted*, its other sections still apply, and the run exits non-zero.
+GitHub only allows push rulesets on repositories owned by an organization. On a personal repository the config still loads, and GitHub rejects the ruleset at apply: that write fails, every other change still applies, and the run exits non-zero.
 
 ```yaml
 rulesets:
@@ -111,7 +111,7 @@ An update line in `plan` shows only what differs, as `live -> config`. Rules are
 Rulesets inherited from an organization or enterprise are never matched or deleted: the listing call uses `includes_parents=false`, so only rulesets defined directly on the repo are ever in scope.
 
 !!! warning
-    `rulesets:` is [add-only](config.md#add-only-sections-and-their-modes) by default: a repo-level ruleset whose name isn't in the config is left alone, and `rulesets: []` manages nothing. Under `rulesets_mode: authoritative`, any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Under either mode, a listed ruleset marked `absent: true` is deleted if it exists, and listing one name twice is a load error. Omitting the `rulesets:` key entirely leaves existing rulesets untouched whatever the mode. Creates and updates run before authoritative deletes, and a rejected write stops the rest of that repo's ruleset changes, so a failed replacement never deletes the old ruleset.
+    `rulesets:` is [add-only](config.md#add-only-sections-and-their-modes) by default: a repo-level ruleset whose name isn't in the config is left alone, and `rulesets: []` manages nothing. Under `rulesets_mode: authoritative`, any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Under either mode, a listed ruleset marked `absent: true` is deleted if it exists, and listing one name twice is a load error. Omitting the `rulesets:` key entirely leaves existing rulesets untouched whatever the mode.
 
 ## Conditions
 
