@@ -159,11 +159,7 @@ def plan_config(client: Github, config: Config, *, force_secrets: bool = False) 
                 repo, config, force_secrets=force_secrets, source_secrets=source_secrets
             )
         except FLEET_FATAL:
-            # A dead token or an exhausted rate limit is a fact about the *run*, not this repo.
-            # Isolating it would repeat the same failure for every repository — and, because
-            # PyGithub retries rate-limit responses with backoff, would turn one fast failure
-            # into a long stall that deepens the secondary-rate-limit penalty.
-            raise
+            raise  # dooms the run, not this repo — see client.FLEET_FATAL
         except Exception as exc:  # noqa: BLE001 - fault isolation; see the module docstring
             changes = [Change.diagnostic(_REPO_DOMAIN, name, _describe_failure(exc))]
         plans.append(RepoPlan(name, changes))
