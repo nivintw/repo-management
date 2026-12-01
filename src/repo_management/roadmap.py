@@ -5,8 +5,7 @@
 
 Where :class:`~repo_management.managers.projects.ProjectsManager` reconciles the board's
 *schema*, this module operates on its *contents* — the behaviours GitHub's UI-only Workflows
-and Insights tabs can't be codified into, moved into versioned code (nivintw/repo-management
-#135):
+and Insights tabs can't be codified into, moved into versioned code:
 
 - :func:`build_status_update` — a deterministic weekly health label + narrative
   (``projects status``).
@@ -19,8 +18,7 @@ and Insights tabs can't be codified into, moved into versioned code (nivintw/rep
   (``projects insights``).
 
 All three read the board once through :func:`fetch_board`, sharing the same
-:class:`~repo_management.graphql.GraphQL` client and auth as the schema manager (no duplicate
-GraphQL layer, per #135's acceptance criteria).
+:class:`~repo_management.graphql.GraphQL` client and auth as the schema manager.
 """
 
 from __future__ import annotations

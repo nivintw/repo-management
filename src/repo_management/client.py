@@ -22,19 +22,13 @@ if TYPE_CHECKING:
 TOKEN_ENV = "GITHUB_TOKEN"  # noqa: S105 — env var name, not a secret
 SOURCE_REPO_ENV = "GITHUB_REPOSITORY"
 
-# The one condition that ends the whole run rather than one repository: a token GitHub rejects.
-# It won't fix itself, and every repository would fail the same way, so every layer that isolates
-# or rewraps failures lets it through to surface once at the CLI boundary.
+# Ends the whole run instead of one repo: a rejected token won't recover and fails every repo alike.
 FLEET_FATAL = (BadCredentialsException,)
 
-# Rate limits, GitHub server errors and network failures all clear up on their own, so a request
-# that hits one is retried without limit rather than failed. A response carrying Retry-After waits
-# that long, and a rate-limited 403 waits until GitHub's reset time; anything else — including a
-# 429 without Retry-After — backs off exponentially, capped at two minutes between tries. A run
-# that never recovers is bounded by the workflow job's timeout.
-# PyGithub's own default gives up after ten tries, which surfaced a rate limit as a per-repo
-# failure — and the next repository then hit the same limit. PATCH joins the retried methods
-# because PyGithub's default leaves it out, which made a rate-limited PATCH fail immediately.
+# Rate limits, server errors and network failures clear up on their own, so they're retried
+# without limit (honouring Retry-After and the rate-limit reset, otherwise backing off up to two
+# minutes); the workflow job's timeout bounds a run that never recovers. PyGithub's default
+# leaves PATCH out of the retried methods.
 RETRY = GithubRetry(
     total=None,
     backoff_factor=1,
@@ -44,18 +38,7 @@ RETRY = GithubRetry(
 
 
 def api_message(exc: GithubException) -> str:
-    """Render a GitHub API rejection for an operator.
-
-    PyGithub parses the API's response body into ``data``; ``str(exc)`` is the
-    status-plus-repr form, which is noise in front of an operator. Every surface that reports an
-    API failure renders it through here, so the same 403 reads the same way wherever it was
-    caught — at the CLI boundary, or isolated to one repo mid-fleet.
-
-    This returns the whole payload rather than digging out ``data["message"]``, which would read
-    more cleanly but drop detail that matters: a 422's actual explanation lives in its ``errors``
-    array, not its message (``{"message": "Validation Failed", "errors": [...]}``). Falls back to
-    ``str(exc)`` when the response carried no body at all.
-    """
+    """Render a GitHub API rejection: the whole response body (a 422's detail is in ``errors``)."""
     return str(exc.data or exc)
 
 
@@ -73,18 +56,12 @@ def get_client(token: str | None = None) -> Github:
         ConfigError: If no token is available, or the token isn't header-safe.
     """
     source = "--token" if token else TOKEN_ENV
-    # A token read from a file or a here-doc routinely carries a trailing newline. Surrounding
-    # whitespace is unambiguously not part of the credential, so strip it rather than fail —
-    # before the emptiness check, so a whitespace-only value reads as no token at all.
+    # A token read from a file often carries a trailing newline; it's never part of the credential.
     token = (token or os.environ.get(TOKEN_ENV) or "").strip()
     if not token:
         msg = f"no GitHub token: pass one explicitly or set {TOKEN_ENV}"
         raise ConfigError(msg)
-    # Anything left that can't go in an HTTP header must be rejected *here*, where the message
-    # can name the source without quoting the value. Left to `requests`/`http.client`, it raises
-    # an error that either embeds the whole `Authorization` value or repeats once per repository
-    # as an unexpected failure. GitHub tokens are plain ASCII, so anything else (a pasted em dash,
-    # a smart quote) is a copy-paste accident.
+    # Rejected here: `requests` would otherwise put the whole Authorization header in its error.
     if not token.isascii() or not token.isprintable() or any(char.isspace() for char in token):
         msg = (
             f"the GitHub token from {source} contains whitespace, non-ASCII or non-printable "
