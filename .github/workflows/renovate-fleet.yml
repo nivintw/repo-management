@@ -25,7 +25,7 @@
 # check. The Renovate App is on NO ruleset's bypass list, so with automerge + platformAutomerge
 # off, Renovate merges its own PRs and GitHub still enforces the required CI checks on it.
 # actions/create-github-app-token auto-revokes the token at job end. The token is SCOPED to
-# exactly the fleet (`repositories:` derived from config/ (every file declaring repos:), same set apply-config
+# exactly the fleet (`repositories:` derived from the repos declared in config/, same set apply-config
 # reconciles), so it is the hard boundary on which repos Renovate can touch: a repo the App
 # happens to be installed on but that ISN'T in config/ is unreachable. Renovate's
 # `autodiscover` then simply enumerates the repos that scoped token can see.
@@ -118,7 +118,7 @@ jobs:
         if: steps.preflight.outputs.enabled == 'true'
         run: |
           set -euo pipefail
-          # The fleet is the union of repos: across config/ (every file declaring repos:) — the same set apply-config
+          # The fleet is every repo declared in config/ — the same set apply-config
           # reconciles. Scoping the token to exactly these names is what bounds Renovate to the
           # fleet (and excludes a stray installed repo like cxxserv/cxxtests).
           names="$(uv run repo-management list-repos --format names)"

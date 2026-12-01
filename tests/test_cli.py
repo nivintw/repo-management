@@ -16,7 +16,7 @@ from repo_management import cli, reconciler
 from repo_management.changes import Action, Change
 from repo_management.config import ConfigError
 from repo_management.managers.projects import AmbiguousProjectError, ProjectNotFoundError
-from repo_management.reconciler import Plan
+from repo_management.reconciler import ApplyReport, Plan
 from repo_management.roadmap import BoardItem, StatusFieldInfo
 
 if TYPE_CHECKING:
@@ -231,7 +231,7 @@ def test_plan_github_error_is_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert "error: GitHub API error" in result.stderr
+    assert "error: GithubException:" in result.stderr
 
 
 @pytest.mark.parametrize("command", ["plan", "apply"])
@@ -534,7 +534,7 @@ def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
     assert "✓ applied 2 change(s) in 2 repo(s)" in result.stdout
     assert "not finished: owner/beta (1 change(s) not confirmed)" in result.stderr
     assert "not reached: owner/gamma" in result.stderr
-    assert "error: GitHub API error: {'message': 'Bad credentials'}" in result.stderr
+    assert "error: BadCredentialsException: {'message': 'Bad credentials'}" in result.stderr
 
 
 def test_apply_skips_a_repo_whose_secret_value_cannot_be_resolved(
@@ -608,13 +608,15 @@ def test_apply_prints_a_failure_traceback_unwrapped(
 ) -> None:
     """An unexpected write failure's traceback prints one frame per line, never hard-wrapped."""
     frame = '  File "/a/very/long/path/' + "x" * 120 + '/reconciler.py", line 1, in apply'
-    monkeypatch.setattr(
-        cli,
-        "apply_plan",
-        lambda _plan, report: report.failed.append(
+
+    def _apply_plans(plans: list[Plan], reports: list[ApplyReport]) -> None:
+        report = ApplyReport(plans[0])
+        report.failed.append(
             (_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")
-        ),
-    )
+        )
+        reports.append(report)
+
+    monkeypatch.setattr(cli, "apply_plans", _apply_plans)
     _github(monkeypatch, {"owner/repo": [_change()]})
 
     result = runner.invoke(cli.app, _args("apply", write(tmp_path), "--yes"))

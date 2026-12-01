@@ -149,7 +149,7 @@ def test_force_overrides_a_source_older_than_target(
 ) -> None:
     """Force wins over the timestamp verdict: an older source is still re-pushed under force.
 
-    plan_config always threads source_secrets (possibly {}), so force and the timestamp policy
+    plan_repos always threads source_secrets (possibly {}), so force and the timestamp policy
     coexist on the real --force-secrets path — pin that force takes precedence.
     """
     monkeypatch.setenv("TOKEN_SRC", "v")
