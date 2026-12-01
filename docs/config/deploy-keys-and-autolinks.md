@@ -37,7 +37,10 @@ differing only by comment/whitespace can't survive a merge as if they were diffe
 !!! warning
     Changing `title` or `read_only` for the same key content is planned as a **delete of the
     old key paired with a create of the new one**, not a single in-place update — GitHub's
-    deploy-key API has no update endpoint.
+    deploy-key API has no update endpoint. The delete runs first, since GitHub won't hold the
+    same key twice: if the delete fails, the create isn't attempted and the old key stays; if
+    the create is rejected, the key is gone and the run exits non-zero until the next `apply`
+    recreates it.
 
 ### deploy_keys_mode
 
@@ -81,7 +84,8 @@ autolinks:
 !!! warning
     Like deploy keys, GitHub's autolinks API has no update endpoint — a changed
     `url_template`/`is_alphanumeric` for an existing `key_prefix` is a delete-and-recreate,
-    not an in-place update.
+    not an in-place update. As with deploy keys the delete runs first, so a rejected create
+    leaves the prefix unlinked until the next `apply`.
 
 ### autolinks_mode
 

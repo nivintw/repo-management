@@ -412,8 +412,8 @@ for that repo: `plan` exits non-zero and `apply` skips that repo, while every ot
 applies. Keep `teams:` out of shared bases that configs listing personal repos inherit.
 
 Add-only by default: a team grant present on the repo but absent from config is left alone.
-Set `teams_mode: authoritative` to revoke it — under which `teams: []` revokes every managed
-team grant. Omitting the section entirely leaves team access unmanaged either way.
+Set `teams_mode: authoritative` to revoke it — under which `teams: []` revokes every team's
+grant on the repo. Omitting the section entirely leaves team access unmanaged either way.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -450,7 +450,9 @@ text, given without a leading `#` (rendered as a `# `-prefixed line). It only ap
 `codeowners` writes a file, so it's inert when the section is unset or authoritative-empty.
 
 The file is written as a direct commit to the default branch. A ruleset that requires pull
-requests on that branch rejects the write unless the token's actor can bypass it.
+requests on that branch rejects the write unless the token's actor can bypass it. That failure
+costs only the CODEOWNERS change: the repo's other sections still apply, and the run exits
+non-zero naming the repo.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -481,8 +483,8 @@ overlap, so a hook is identified by its `url` plus its `events`:
 - **An `absent: true` entry deletes the live hooks on its URL whose events overlap its
   `events`**, and leaves the others. It must list `events`; use `["*"]` to delete every hook
   on the URL.
-- **Ambiguity is a problem, not a guess.** An entry whose events overlap two live hooks, or a
-  live hook that two entries both overlap, plans a `!` line: `plan` exits non-zero and `apply`
+- **Ambiguity is a problem, not a guess.** A present entry whose events overlap two live hooks,
+  or a live hook that two entries both overlap, plans a `!` line: `plan` exits non-zero and `apply`
   skips that repo until the hooks' events are split so each entry matches one hook.
 
 The URL match is on the exact string, with no normalisation: a trailing slash or a different
@@ -493,7 +495,7 @@ retire a hook across the fleet, see the [recipe](config/secrets-and-variables.md
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `url` | string | **required** | Identifies the hook, together with `events` |
-| `events` | list[string] | `[push]` | Required on an `absent` entry; `["*"]` is every event |
+| `events` | list[string] | `[push]` | Must be non-empty; required on an `absent` entry; `["*"]` is every event |
 | `active` | bool | `true` | |
 | `content_type` | `json` \| `form` | `json` | |
 | `insecure_ssl` | bool | `false` | |
@@ -517,14 +519,17 @@ in place; list the old one with `absent: true` (and its events) to remove it.
     changed — the GitHub API never returns a webhook's existing secret, so there's no value
     to diff against. Plans show it as `(set)` rather than printing it. So a repo with such a
     hook always plans a `~` line for it and never reports `✓ in sync`, and every `apply`
-    needs its `secret_from_env` variable set.
+    needs its `secret_from_env` variable set — without it, `apply` skips that repo, writes
+    nothing to it, and exits non-zero.
 
 ## GitHub Pages
 
 GitHub Pages configuration. Omitting `pages:` entirely leaves it unmanaged; declaring it
 with `enabled: false` disables Pages if it's currently on. If the token lacks the Pages
-permission, the read returns 403: Pages is skipped for that repo with a warning, and every
-other section still reconciles.
+permission, the read returns 403: Pages is skipped for that repo with a warning, every other
+section still reconciles, and the run's exit status is unaffected. A 403 that is really an
+exhausted rate limit is not treated this way — it stops the whole run. Any other read error
+becomes a `! [pages]` line for that repo, which `apply` then skips.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -684,19 +689,22 @@ because `plan` and `apply` differ only in writes:
 
 - **Secret values** — Actions secrets and webhook secrets — are write-only payload: never
   shown, never diffed (create/update/delete is decided by name presence and the re-push
-  policy). So they're resolved only when `apply` performs the write. A read-only `plan` shows
+  policy). So they're resolved only by `apply`, which checks every one a repo needs before its
+  first write to that repo. A read-only `plan` shows
   every would-set / would-update / would-delete line **without any secret value present**, and
   never fails on a missing one.
 - **Variable values** are shown in the plan and compared against the repo's current value to
   decide update-vs-no-op, so they're resolved at `plan` time. A variable whose value can't be
   resolved becomes a per-item error that still lets the rest of the plan print (see below) —
-  it never aborts the whole diff.
+  it never aborts the whole diff. `apply` skips a repo with such an error and still applies
+  every other repo.
 
 !!! warning
     An env var that's **unset or empty** is a hard error, and the two are treated identically
     on purpose: in GitHub Actions, `${{ secrets.X }}` for an unset secret expands to an empty
     string rather than failing the expression, so a presence-only check would silently propagate
     an empty value to every managed repo instead of failing loudly. **Where** that error
-    surfaces follows the resolution point above: for a **secret**, at `apply` (the write); for a
-    **variable**, at `plan` — as a `!` line that makes the plan exit non-zero while still
-    printing every resolvable change.
+    surfaces follows the resolution point above: for a **secret**, at `apply`, which skips that
+    repo with nothing written and exits non-zero naming it; for a **variable**, at `plan` — as a
+    `!` line that makes the plan exit non-zero while still printing every resolvable change, and
+    that `apply` then skips the repo for.

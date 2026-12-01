@@ -93,14 +93,15 @@ run still exits non-zero, naming which repos had problems — isolating a fault 
 reported, not whether it counts:
 
 ```text
-error: {n} problem(s) across {n} repo(s) (owner/beta) — see the ! line(s) above.
+error: {p} problem(s) across {n} repo(s) ({names}) — see the ! line(s) above.
 ```
 
 !!! note
-    A failure whose type this tool anticipates — a GitHub API rejection, a config problem — is
-    reported as a single line, because its message already says everything useful. Any other
-    type is a bug in this tool rather than a fact about your repo, so it keeps its full
-    traceback in the `!` line instead of being flattened into one sentence.
+    A failure whose type this tool anticipates — a GitHub API rejection, a config problem, a
+    network error — is reported as a single line (`{ExceptionType}: {message}`), because its
+    message already says everything useful. Any other type is a bug in this tool rather than a
+    fact about your repo, so it keeps its full traceback in the `!` line instead of being
+    flattened into one sentence.
 
 !!! note
     Secret values are always redacted in output as `***`, regardless of `--force-secrets` — the redaction is unconditional on the change itself, not a function of the flag. `--force-secrets` only controls whether an already-present secret is re-planned for rotation in the first place; it never controls whether a secret's value is printed. Variable values, by contrast, are shown in plaintext, so don't put anything sensitive in a `variables:` entry — use a secret instead.
@@ -121,7 +122,7 @@ Applies the same diff [`plan`](#plan) would show. Prints the plan first, then wr
 | `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
 | `--yes` / `-y` | Skip the confirmation prompt. |
 
-If every repo is already in sync, it prints `nothing to do` and exits without prompting. Otherwise, unless `--yes` is given, it asks:
+If every repo is already in sync, it prints `nothing to do` and exits without prompting. If every repo with changes is skipped (see below), it doesn't prompt either: it reports the skips and exits 1. Otherwise, unless `--yes` is given, it asks:
 
 ```text
 Apply {total} change(s)?
@@ -130,23 +131,17 @@ Apply {total} change(s)?
 !!! warning
     Declining the prompt exits with `error: aborted` and applies nothing.
 
-Before prompting or writing anything, `apply` checks each repo for two things, and holds back
-only the repo that fails — every other repo still applies:
+Before prompting or writing anything, `apply` decides which repos to hold back (the rules are
+[below](#a-failure-costs-one-repo-not-the-fleet)). Skipped repos are named on stderr before the
+prompt, and the prompt's count covers only the repos that will actually be written.
 
-- **Problems.** A repo whose plan contains any `!` line is skipped.
-- **Secret values.** Every secret value that repo will write is resolved up front. A missing or
-  empty `value_from_env` variable skips that repo before any of its writes, so it never
-  half-applies for that reason.
-
-Skipped repos are named on stderr before the prompt, and the prompt's count covers only the
-repos that will actually be written. What happens when a write itself fails is covered
-[below](#a-failure-costs-one-repo-not-the-fleet).
-
-On success:
+When any change was applied — even if others failed — it prints:
 
 ```text
 ✓ applied {n} change(s) across {n} repo(s)
 ```
+
+followed by any failed and not-attempted writes and the roll-up line.
 
 ### A failure costs one repo, not the fleet
 
@@ -163,21 +158,30 @@ On success:
   no other domain. A 403 on webhooks says nothing about whether labels can be written, so
   labels still apply.
 
-Why a failure stops its own domain rather than just its own change: a declared section is
-authoritative, and a *replacement* is expressed as two changes — a create of the new thing,
-then a delete of the old. If the create is rejected (a plan tier without rulesets, an invite
-cap, an org policy) and the delete ran anyway, the repo would end up **worse than before the
-run**: the old ruleset gone and nothing in its place. So the changes after a failure in the
-same domain are reported as `not attempted` rather than run.
+Why a failure stops its own domain rather than just its own change: a section's changes often
+depend on each other. Under `*_mode: authoritative`, creates and updates run before the deletes
+of unlisted items, so a renamed ruleset is a create of the new name followed by a delete of the
+old. If the create is rejected (a plan tier without rulesets, an invite cap, an org policy) and
+the delete ran anyway, the repo would end up **worse than before the run**: the old ruleset
+gone and nothing in its place. So the changes after a failure in the same domain are reported
+as `not attempted` rather than run.
+
+!!! warning "Deploy keys and autolinks replace delete-first"
+    GitHub can't update a deploy key or an autolink in place, and won't hold two with the same
+    key or prefix, so changing one is a delete followed by a create. If the delete fails, the
+    create isn't attempted and the old item stays. If the delete succeeds and the create is
+    rejected, the item is gone until the next `apply` recreates it.
 
 Skips and failures print to stderr, each naming the repo (and, for a write, the target):
 
 ```text
 skipped owner/beta: {n} problem(s) in its plan — see the ! line(s) above
-failed owner/alpha webhook:x: {reason the write was rejected}
+failed owner/alpha webhook:x: {ExceptionType}: {message}
 not attempted owner/alpha webhook:y: an earlier webhooks write failed
-error: {n} change(s) failed across {n} repo(s) ({names}); {n} repo(s) skipped ({names}).
+error: {n} change(s) failed across {n} repo(s) ({names}); {n} change(s) not attempted; {n} repo(s) skipped ({names}).
 ```
+
+Each clause of the roll-up appears only when its count is non-zero.
 
 !!! warning
     Anything short of a clean sweep exits non-zero. A partially-applied fleet is a **failed**
@@ -246,13 +250,15 @@ tokens always include.
 | `variables` | Variables | `repo` |
 | `environments` | Actions (read), Administration (write) and Environments; organization **Members: read** for `Team` reviewers | `repo` (+ `read:org` for team reviewers) |
 | `rulesets` | Administration; organization **Members: read** to resolve `Team` bypass actors | `repo` (+ `read:org` for `Team` bypass actors) |
-| `pages` | Pages, plus Administration to change. Without Pages, the read returns 403 and Pages is skipped for that repo with a warning; every other section still reconciles | `repo` |
+| `pages` | Pages, plus Administration to change. Without Pages, the read returns 403 and Pages is skipped for that repo with a warning; every other section still reconciles. A 403 that is really an exhausted rate limit is not skipped — it stops the run | `repo` |
 
 Two more reads happen outside a section:
 
 - **Source-secret timestamps.** Under GitHub Actions, `plan` and `apply` read the Actions
   secrets of the repo they run in (`$GITHUB_REPOSITORY`), which needs **Secrets: read** there.
-  If the read fails, they warn and leave existing secrets alone.
+  The read is skipped under `--force-secrets` and when no secret uses `value_from_env`. If
+  GitHub refuses it, they warn and leave existing secrets alone; an invalid token or exhausted
+  rate limit stops the run instead.
 - **Custom-role bypass actors.** Resolving a `RepositoryRole` bypass actor by `actor_slug` lists
   the organization's custom repository roles. GitHub's fine-grained permission tables don't
   cover that endpoint; its own docs require an organization admin, or an admin of one of the
@@ -276,9 +282,11 @@ An error while reading one repository (or resolving a reviewer or bypass actor) 
 repository's diff, or that one domain of it, and nothing else — see
 [Every repo is independent](#every-repo-is-independent). Two conditions still stop the whole
 run with a single `error:` line, because they would fail identically for every repository: a
-token GitHub rejects as invalid, and an exhausted rate limit.
+token GitHub rejects as invalid, and an exhausted rate limit. Writes already made before one of
+those are kept; re-run once it's resolved.
 
-Errors returned by the GitHub API surface as:
+When a GitHub error stops the whole run — one of those two, or any API error in the
+[`projects`](#projects) commands — it prints as:
 
 ```text
 error: GitHub API error: {detail}

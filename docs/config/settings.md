@@ -6,8 +6,9 @@ SPDX-License-Identifier: MIT
 # Settings
 
 Repository-level settings and merge options. Every field is optional; a field left unset is
-left unmanaged on the repo (not reset to a default). All the set fields batch into a single
-`Repository.edit()` call plus, when `topics` is set, one additional topics call.
+left unmanaged on the repo (not reset to a default). Every set field that differs from the live
+value is batched into a single `Repository.edit()` call, plus one topics call when `topics`
+differs.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -33,7 +34,7 @@ left unmanaged on the repo (not reset to a default). All the set fields batch in
 | `merge_commit_message` | `PR_BODY` \| `PR_TITLE` \| `BLANK` | unmanaged | |
 | `web_commit_signoff_required` | bool | unmanaged | |
 | `is_template` | bool | unmanaged | |
-| `archived` | bool | unmanaged | Settings apply before every other section, and GitHub rejects writes to an archived repo, so archive in a run with no other changes |
+| `archived` | bool | unmanaged | Settings apply before every other section, and GitHub rejects writes to an archived repo, so archive in a run with no other changes; otherwise each other section's first write fails, the rest of that section is reported *not attempted*, and the run exits non-zero |
 
 ```yaml
 settings:

@@ -85,6 +85,8 @@ would-set / would-update / would-delete line **without needing any secret value 
 the environment; a missing `value_from_env` source surfaces at `apply`, not `plan`. It's caught
 before any of that repo's writes run, so the repo is skipped whole rather than half-applied —
 and only that repo: every other one in the fleet still applies, and the run exits non-zero.
+The skip, and why, is listed before the confirm prompt, whose change count leaves that repo out.
+This covers environment secrets too, including those of a brand-new environment.
 
 Two things override that skip-if-exists default for an existing secret:
 
@@ -120,7 +122,8 @@ Both overrides apply the same way to environment-scoped secrets
 
 !!! warning "Uncertainty leaves the old value in place"
     Every path the comparison can't resolve — a source it can't read (a permission error logs
-    a warning but does **not** fail the run), a name mismatch, an undatable side — biases
+    a warning but does **not** fail the run; an invalid token or exhausted rate limit stops the
+    run like anywhere else), a name mismatch, an undatable side — biases
     toward *not* re-pushing. That protects a value someone rotated by hand, but it means a
     source rotation can silently fail to propagate. When you need a rotation to reach the fleet
     for certain, use **`--force-secrets`** rather than relying on the automatic comparison.
@@ -140,4 +143,5 @@ diff).
 A variable whose `value_from_env` source is unset or empty can't be diffed, so it's reported
 as a per-item `!` error line and makes the plan exit non-zero. It does **not** abort the rest
 of the plan — every other repo, section, and resolvable variable still prints, so one missing
-value never hides the whole diff.
+value never hides the whole diff. `apply` skips that repository entirely, and says so before
+prompting; every other repo still applies and the run exits non-zero.
