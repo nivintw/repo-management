@@ -47,7 +47,7 @@ from repo_management.roadmap import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable
 
     from repo_management.changes import Change
 
@@ -237,6 +237,15 @@ def _partition(plans: list[RepoPlan]) -> tuple[list[RepoPlan], list[tuple[str, s
     return ready, held
 
 
+def _names(repo_names: Iterable[str]) -> str:
+    """Join repo names for a roll-up line, escaped.
+
+    Names come from config, and Rich would read a `[...]` in one as markup — silently swallowing
+    part of the name on the very line that says which repos to re-run.
+    """
+    return ", ".join(escape(name) for name in repo_names)
+
+
 def _report_skipped(skipped: list[tuple[str, str]]) -> None:
     """Name every repo being held back, and why — *before* the operator is asked to confirm.
 
@@ -259,7 +268,7 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
     failed = sum(len(report.failed) for report in reports)
     abandoned = sum(len(report.abandoned) for report in reports)
 
-    if not applied and not failed and not abandoned and not skipped:
+    if not reports and not skipped:
         console.print("\n[green]nothing to do[/green]")
         return
 
@@ -282,23 +291,18 @@ def _report_apply(reports: list[ApplyReport], skipped: list[tuple[str, str]]) ->
                 reason,
             )
 
-    if not skipped and not failed and not abandoned:
-        return
     # Name the repos, as `plan`'s roll-up does. A partially-applied fleet is the state an
     # operator most needs to size, and a bare count doesn't say which repos to re-run.
     parts = []
-    # Escape every name: they come from config, and Rich would read a `[...]` in one as markup,
-    # silently swallowing part of the name on the line that says which repos to re-run.
     if failed:
         broken = sorted({report.repo_name for report in reports if report.failed})
-        names = ", ".join(escape(name) for name in broken)
-        parts.append(f"{failed} change(s) failed across {len(broken)} repo(s) ({names})")
+        parts.append(f"{failed} change(s) failed across {len(broken)} repo(s) ({_names(broken)})")
     if abandoned:
         parts.append(f"{abandoned} change(s) not attempted")
     if skipped:
-        names = ", ".join(escape(name) for name, _ in skipped)
-        parts.append(f"{len(skipped)} repo(s) skipped ({names})")
-    raise _fail("; ".join(parts) + ".")
+        parts.append(f"{len(skipped)} repo(s) skipped ({_names(name for name, _ in skipped)})")
+    if parts:
+        raise _fail("; ".join(parts) + ".")
 
 
 @app.command()
@@ -360,7 +364,7 @@ def plan(
     unhealthy = [item for item in plans if item.problems]
     if unhealthy:
         problems = sum(len(item.problems) for item in unhealthy)
-        names = ", ".join(escape(item.repo_name) for item in unhealthy)
+        names = _names(item.repo_name for item in unhealthy)
         msg = (
             f"{problems} problem(s) across {len(unhealthy)} repo(s) ({names}) "
             f"— see the ! line(s) above."
@@ -389,11 +393,8 @@ def apply(
     for repo_plan in plans:
         _print_plan(repo_plan)
 
-    # preflight_plan and apply_plan are total — they convert failures into reasons and reports
-    # rather than raising. _api_errors is the belt-and-braces boundary for anything that slips
-    # past them: an expected API/config failure still exits cleanly instead of tracebacking, and
-    # a genuine bug in this tool (typer.Exit is a RuntimeError, so it passes straight through)
-    # still surfaces loudly.
+    # preflight_plan and apply_plan isolate every per-repo failure, but deliberately let
+    # client.FLEET_FATAL through; _api_errors renders that as the run's single `error:` line.
     with _api_errors():
         ready, skipped = _partition(plans)
         # Disclose every held-back repo before asking. The prompt's count covers only what will
