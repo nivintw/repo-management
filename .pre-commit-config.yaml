@@ -153,7 +153,7 @@ repos:
 
   # ------------------------------- ✨ Spelling -------------------------------------- #
   - repo: https://github.com/crate-ci/typos
-    rev: v1.52.2
+    rev: v1.53.0
     hooks:
       - id: typos
         name: "✨ language · Check spelling with typos"
@@ -221,7 +221,7 @@ repos:
 
   # ----------------------------- ⚙️ Environment ------------------------------------- #
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.10
+    rev: 0.13.11
     hooks:
       - id: uv-lock
         name: "⚙️ uv · Keep uv.lock in sync with pyproject.toml"
