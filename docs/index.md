@@ -220,5 +220,5 @@ Clone [the repository](https://github.com/nivintw/repo-management), then:
 ```bash
 uv sync                      # create the venv + install everything
 uv run pytest                # tests + coverage (coverage gate: 90%)
-uvx prek@0.6.0 run --all-files     # the full quality gate (ruff, format, REUSE, typos, …)
+uvx prek@0.6.1 run --all-files     # the full quality gate (ruff, format, REUSE, typos, …)
 ```
