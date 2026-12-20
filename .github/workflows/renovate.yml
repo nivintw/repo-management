@@ -41,7 +41,7 @@ permissions: {}
 jobs:
   renovate:
     if: vars.RENOVATE_CLIENT_ID != ''
-    uses: nivintw/repo-management/.github/workflows/reusable-renovate.yml@28e206f248ea3935093be3bb083d166d64183b70 # v5.0.0
+    uses: nivintw/repo-management/.github/workflows/reusable-renovate.yml@28e29d7707b3c6951c75ac9801d07b3bb92af076 # v5.1.0
     with:
       client-id: ${{ vars.RENOVATE_CLIENT_ID }}
       dry-run: ${{ inputs.dry-run == true }}
