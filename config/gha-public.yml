@@ -10,17 +10,21 @@ extends: base.yml
 settings:
   private: false
 
-# Part of the fleet-wide migration to workflow-based mkdocs Pages sites (batched repo by
-# repo). Declaring `workflow` here stops GitHub's classic Pages builder from racing the
-# Actions deploy ahead of each repo's docs.yml landing.
 pages:
   enabled: true
   build_type: workflow
+
+environments:
+  - name: github-pages
+    deployment_branch_policy:
+      custom_branch_policies: true
+      protected_branches: false
+      patterns:
+        - {name: main, type: branch}
+  - name: copilot
 
 repos:
   - nivintw/nivintw-ai-plugins
   - nivintw/copier-everything
   - nivintw/dotfiles
   - nivintw/pirack-2u
-  # ddns is public too, but is managed via its own config (package.yml) — where it inherits
-  # this file's public + workflow-Pages settings — rather than being listed here.
