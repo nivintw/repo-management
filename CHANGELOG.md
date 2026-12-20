@@ -7,6 +7,18 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [5.1.0](https://github.com/nivintw/repo-management/compare/v5.0.0...v5.1.0) (2026-12-20)
+
+
+### Features
+
+* **docs:** Migrate reusable docs workflow and site to Starlight + Bun ([92e4414](https://github.com/nivintw/repo-management/commit/92e4414be9d3209dc67e00bc84a305fd8f1fa7e1)), closes [#316](https://github.com/nivintw/repo-management/issues/316) [#161](https://github.com/nivintw/repo-management/issues/161)
+
+
+### Bug Fixes
+
+* **copier:** Use HTTPS _src_path for native Renovate copier lookup ([f847ae0](https://github.com/nivintw/repo-management/commit/f847ae049d10401a3192c67fe7f02f31d5d9ccad)), closes [#160](https://github.com/nivintw/repo-management/issues/160)
+
 ## [5.0.0](https://github.com/nivintw/repo-management/compare/v4.0.0...v5.0.0) (2026-12-01)
 
 
