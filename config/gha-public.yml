@@ -18,7 +18,7 @@ pages:
   build_type: workflow
 
 repos:
-  - nivintw/nivintw-claude-skills
+  - nivintw/nivintw-ai-plugins
   - nivintw/copier-everything
   - nivintw/dotfiles
   # ddns is public too, but is managed via its own config (package.yml) — where it inherits
