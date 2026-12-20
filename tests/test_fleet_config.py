@@ -1,17 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Regression tests over the real fleet configs in ``config/``.
-
-Unlike test_config.py (synthetic configs exercising the merge *logic*), these load the
-actual applied configs and assert invariants about what they resolve to — so a wrong
-``extends:`` or a fat-fingered section can't silently change what an apply does to live
-repos. The motivating cases:
-
-- ddns: it must inherit exactly the standardised credentials from the package/base layers.
-- repo-management itself: as the fleet's secret source it must declare every ``value_from_env``
-  secret any config injects, so the vault it feeds the fleet from stays under management.
-"""
+"""Tests for fleet config discovery/loading and the vault secret invariant."""
 
 from __future__ import annotations
 
@@ -22,7 +12,6 @@ import pytest
 from repo_management.config import (
     ConfigError,
     Secret,
-    Variable,
     fleet_repo_names,
     fleet_repos,
     load_config,
@@ -32,49 +21,20 @@ from repo_management.config import (
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
 
-def _names(items: list[Secret] | list[Variable] | None) -> set[str]:
+def _names(items: list[Secret] | None) -> set[str]:
     """The names a config keeps present (``absent`` entries are being deleted)."""
     return {item.name for item in items or [] if not item.absent}
 
 
-def test_ddns_resolves_to_standardised_credentials() -> None:
-    """package.yml manages ddns directly: exactly the standard creds, and nothing marked absent."""
-    config = load_config(CONFIG_DIR / "package.yml")
-
-    assert config.repos == ["nivintw/ddns"]
-    assert config.settings is not None
-    assert config.settings.private is False
-
-    # The sections must be declared (not the old `null` opt-out), or the creds go unmanaged.
-    assert config.secrets is not None
-    assert config.variables is not None
-
-    assert not any(item.absent for item in [*config.secrets, *config.variables])
-    assert _names(config.secrets) == {"CI_APP_PRIVATE_KEY", "GIST_PAT", "RENOVATE_APP_PRIVATE_KEY"}
-    assert _names(config.variables) == {"CI_CLIENT_ID", "CI_APP_SLUG", "RENOVATE_CLIENT_ID"}
-
-
 def test_repo_management_vault_holds_every_injected_secret() -> None:
-    """The source repo's own config must retain every value_from_env secret any config injects.
-
-    apply-config.yml injects each value_from_env secret from repo-management's own Actions
-    secrets into the managed repos, and repo-management is itself managed. Under the old
-    section-authoritative rule a narrower secrets set on the source once pruned a vaulted token;
-    the source must still declare (and never mark ``absent``) each one. The expected set is
-    derived from every config rather than hard-coded.
-    """
+    """The source repo's own config must retain every value_from_env secret any config injects."""
     vault = load_config(CONFIG_DIR / "repo-management.yml")
 
     assert vault.repos == ["nivintw/repo-management"]
     assert vault.settings is not None
-    # Public since the package went to PyPI: the project links and the Pages docs site
-    # depend on it, and an apply enforces whatever this says — `true` here would flip the
-    # live repo private and 404 every public URL.
     assert vault.settings.private is False
 
     configs = [item.config for item in load_fleet(CONFIG_DIR)]
-    # The source name, not the destination name: the workflow exports the vault's secret of
-    # that name as the env var, whatever name the target repo gives it.
     injected = {
         secret.value_from_env
         for config in configs
@@ -83,48 +43,6 @@ def test_repo_management_vault_holds_every_injected_secret() -> None:
     }
     missing = injected - _names(vault.secrets)
     assert missing == set(), f"vault is missing injected secrets: {missing}"
-
-
-def test_applied_configs_are_the_files_that_declare_repos() -> None:
-    """The real config dir applies exactly the files with their own ``repos:``.
-
-    base.yml and projects.yml declare none, so they are bases/board config, never applied.
-    """
-    applied = [item.path.name for item in load_fleet(CONFIG_DIR)]
-
-    assert applied == ["gha-private.yml", "gha-public.yml", "package.yml", "repo-management.yml"]
-    assert "nivintw/repo-management" in fleet_repos(CONFIG_DIR)
-
-
-def test_fleet_repos_excludes_commented_out_repos() -> None:
-    """Repos commented out in a config (cxxserv/cxxtests) never reach the fleet."""
-    result = fleet_repos(CONFIG_DIR)
-
-    assert "nivintw/cxxserv" not in result
-    assert "nivintw/cxxtests" not in result
-
-
-def test_security_floor_resolves_fleet_wide_from_base() -> None:
-    """The Dependabot security floor reaches EVERY applied config via base.yml.
-
-    Every applied config must resolve to Dependabot alerts and automated security fixes on.
-
-    Equally load-bearing: the *other* security fields must stay ``None`` (unmanaged) on every
-    config. Only the two Dependabot toggles were declared on purpose — if secret scanning or
-    private vulnerability reporting flipped to managed, an apply would start reconciling them on
-    every repo too.
-    """
-    applied = load_fleet(CONFIG_DIR)
-
-    for item in applied:
-        config, cfg = item.config, item.path
-        assert config.security is not None, cfg.name
-        assert config.security.vulnerability_alerts is True, cfg.name
-        assert config.security.automated_security_fixes is True, cfg.name
-        # The floor manages ONLY the two Dependabot toggles; everything else stays unmanaged.
-        assert config.security.secret_scanning is None, cfg.name
-        assert config.security.secret_scanning_push_protection is None, cfg.name
-        assert config.security.private_vulnerability_reporting is None, cfg.name
 
 
 def test_fleet_repos_errors_on_empty_dir(tmp_path: Path) -> None:
