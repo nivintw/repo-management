@@ -1,26 +1,23 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-# ddns's applied config. ddns is a public PyPI package repo, so it extends gha-public.yml —
-# inheriting `private: false` and the workflow-based Pages setup — and manages ddns directly
-# via the `repos:` below. It publishes via OIDC Trusted Publishing (no long-lived upload
-# token), so it needs no PyPI publish secrets of its own: the fleet-standard credentials
-# (CI_APP_PRIVATE_KEY, GIST_PAT) inherited from base.yml are all it carries.
-#
-# ddns already ships a full workflow-based docs pipeline (mkdocs.yml + docs.yml calling this
-# repo's reusable docs.yml) but Pages was never turned on for the repo — the GET /pages
-# endpoint 404s. Inheriting `pages: {enabled: true, build_type: workflow}` from gha-public.yml
-# creates it straight onto build_type: workflow, so GitHub's classic builder never races the
-# Actions deploy.
-#
-# The secrets/variables provisioned on an apply are CI_APP_PRIVATE_KEY + GIST_PAT (secrets,
-# inherited from base.yml) and CI_CLIENT_ID + CI_APP_SLUG (variables).
-#
-# NOTE: with the publish tokens retired, this file no longer adds anything over
-# gha-public.yml beyond its own `repos:` — it's kept as ddns's dedicated config (and a home
-# for any future ddns-specific settings).
+# Public Python package repos publishing to PyPI / TestPyPI via OIDC Trusted Publishing.
 
 extends: gha-public.yml
+
+environments:
+  - name: pypi
+    deployment_branch_policy:
+      custom_branch_policies: true
+      protected_branches: false
+      patterns:
+        - {name: "v*", type: tag}
+  - name: testpypi
+    deployment_branch_policy:
+      custom_branch_policies: true
+      protected_branches: false
+      patterns:
+        - {name: "v*", type: tag}
 
 repos:
   - nivintw/ddns
