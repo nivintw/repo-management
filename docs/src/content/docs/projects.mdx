@@ -1,11 +1,11 @@
-<!--
-SPDX-FileCopyrightText: © 2026 Tyler Nivin
-SPDX-License-Identifier: MIT
--->
+---
+title: "Projects board"
+description: "Declaratively manage a GitHub Projects v2 roadmap board: fields, status updates, and automations."
+---
 
-# Projects board
+import { Tabs, TabItem } from "@astrojs/starlight/components";
 
-`repo-management` can also manage a **GitHub [Projects v2](https://docs.github.com/en/issues/planning-and-tracking-with-projects) board** — declaratively, the same way it manages repositories. A board is a single owner-level entity (not a repo), and Projects v2 is GraphQL-only, so it lives under its own `projects` command group and its own config file, separate from the per-repo [`plan`/`apply`](cli.md) path.
+`repo-management` can also manage a **GitHub [Projects v2](https://docs.github.com/en/issues/planning-and-tracking-with-projects) board** — declaratively, the same way it manages repositories. A board is a single owner-level entity (not a repo), and Projects v2 is GraphQL-only, so it lives under its own `projects` command group and its own config file, separate from the per-repo [`plan`/`apply`](/repo-management/cli/) path.
 
 Two things are managed, at two different altitudes:
 
@@ -22,8 +22,9 @@ For a **user-owned** board (the common case), that means a **classic PAT with th
 
 `project` is the only scope needed to manage the board's schema and post status updates. The **one** case that needs more: `status`/`reconcile`/`insights` read each item's linked issue/PR (title, state, `status:*` labels), and reading that content for an item in a **private** repo requires the `repo` scope too — without it, private-repo items are invisible to the token and silently drop out of the board snapshot. A board that only tracks public-repo issues (like the Fleet Roadmap today) needs `project` alone; add `repo` if you put private-repo issues on it.
 
-!!! note "Why a classic PAT, not the CI App or a fine-grained token"
-    The fleet's CI GitHub App administers *repositories*, but org Apps don't cleanly reach *user-owned* Projects v2 boards — and fine-grained PATs offer no Projects permission for user-owned boards at all. So for the Fleet Roadmap (a user-owned board), the automations authenticate with a **classic PAT carrying the `project` scope**, stored as the `ROADMAP_PROJECT_TOKEN` repository secret. A classic PAT is broader and less-rotatable than the App or a fine-grained token — the pragmatic trade-off GitHub currently forces for a user-owned board; revisit (switch to a fine-grained `Projects: Read and write` PAT) if the board ever moves to an org.
+:::note[Why a classic PAT, not the CI App or a fine-grained token]
+The fleet's CI GitHub App administers *repositories*, but org Apps don't cleanly reach *user-owned* Projects v2 boards — and fine-grained PATs offer no Projects permission for user-owned boards at all. So for the Fleet Roadmap (a user-owned board), the automations authenticate with a **classic PAT carrying the `project` scope**, stored as the `ROADMAP_PROJECT_TOKEN` repository secret. A classic PAT is broader and less-rotatable than the App or a fine-grained token — the pragmatic trade-off GitHub currently forces for a user-owned board; revisit (switch to a fine-grained `Projects: Read and write` PAT) if the board ever moves to an org.
+:::
 
 ## Config file
 
@@ -64,39 +65,46 @@ Each **field** has a `name` and a `data_type` — `single_select` (the default i
 
 A field already present with a *different* `data_type` **can't be reconciled at all** — GitHub exposes no field-type mutation — so it's reported as an unresolved value (a `!` line) and **blocks the run**: `plan` exits non-zero and `apply` writes nothing. Rename or recreate the field by hand, or drop it from config. This is deliberately loud rather than a skipped field, because the alternative is `plan` reporting `✓ in sync` forever over a board that can never reach its declared state.
 
-!!! warning "GitHub's built-in fields have types you can't declare"
-    A board comes with built-ins — `Title`, `Assignees`, `Labels`, `Milestone`, `Repository` — whose types have no `data_type` counterpart here. Declaring one of those names hits the mismatch above. `Status` is the exception: it's an ordinary `single_select`, which is exactly why it's reconcilable (see [One status field](#one-status-field)).
+:::caution[GitHub's built-in fields have types you can't declare]
+A board comes with built-ins — `Title`, `Assignees`, `Labels`, `Milestone`, `Repository` — whose types have no `data_type` counterpart here. Declaring one of those names hits the mismatch above. `Status` is the exception: it's an ordinary `single_select`, which is exactly why it's reconcilable (see [One status field](#one-status-field)).
 
-    **On a newly created board, `apply` fails.** The built-ins only become visible once the board exists, so the plan can't warn you: the board is created and left in place, then the run fails with `error: board #N exists, but its schema can't be reconciled — …`. A field write that fails partway prints `error: board #N exists, but applying {target} failed: …`; re-run to finish reconciling it.
+**On a newly created board, `apply` fails.** The built-ins only become visible once the board exists, so the plan can't warn you: the board is created and left in place, then the run fails with `error: board #N exists, but its schema can't be reconciled — …`. A field write that fails partway prints `error: board #N exists, but applying {target} failed: …`; re-run to finish reconciling it.
+:::
 
 Each single-select **option** has a `name`, a `color` (one of `GRAY`, `BLUE`, `GREEN`, `YELLOW`, `ORANGE`, `RED`, `PINK`, `PURPLE`; default `GRAY`), and an optional `description` (default empty). The description is managed like the rest of the option, so omitting it **clears** any description already on the board. Options are **ordered** — that's their display order — and matched against the live board **by name**, so a same-named option keeps its id and the board items already assigned to it.
 
-!!! warning "Declared options are authoritative"
-    Within a single-select field you declare, the `options` list is the complete desired set: an option present on the board but absent from the list is **removed**, which drops it from every item that had it. A `plan` surfaces that as a destructive change before you apply — read it before confirming. A field you *don't* declare is left entirely alone.
+:::caution[Declared options are authoritative]
+Within a single-select field you declare, the `options` list is the complete desired set: an option present on the board but absent from the list is **removed**, which drops it from every item that had it. A `plan` surfaces that as a destructive change before you apply — read it before confirming. A field you *don't* declare is left entirely alone.
+:::
 
 ### Addressing the board
 
 A board is addressed by **exactly one** of `number` or `title` — declaring both, or neither, is a config error. A `title` is stripped of surrounding whitespace and can't be empty. The choice isn't cosmetic: it selects what an `apply` is allowed to do.
 
-=== "`number` — adopt"
+<Tabs>
+  <TabItem label="number — adopt">
 
-    ```yaml
-    owner: your-login
-    number: 1 # from the board's URL: …/projects/1
-    ```
+```yaml
+owner: your-login
+number: 1 # from the board's URL: …/projects/1
+```
 
-    GitHub assigns a board's number **when the board is created**, so a number always names a board that already exists. A number that doesn't resolve is an error — never an invitation to create something. Reach for this when you want the config pinned to one specific board and nothing else.
+GitHub assigns a board's number **when the board is created**, so a number always names a board that already exists. A number that doesn't resolve is an error — never an invitation to create something. Reach for this when you want the config pinned to one specific board and nothing else.
 
-=== "`title` — converge"
+  </TabItem>
+  <TabItem label="title — converge">
 
-    ```yaml
-    owner: your-login
-    title: Fleet Roadmap
-    ```
+```yaml
+owner: your-login
+title: Fleet Roadmap
+```
 
-    Finds the board with this exact title among the owner's **open** boards and adopts it — or **creates it** if there isn't one. This is the only way to declare a board that doesn't exist yet, precisely because you can't know its number in advance. Running `apply` twice is safe: the second run finds the board it made rather than making another.
+Finds the board with this exact title among the owner's **open** boards and adopts it — or **creates it** if there isn't one. This is the only way to declare a board that doesn't exist yet, precisely because you can't know its number in advance. Running `apply` twice is safe: the second run finds the board it made rather than making another.
 
-    **Closed boards are invisible here.** A closed board is never adopted by title (reconciling fields onto a board nobody uses isn't what you meant), and an abandoned same-titled board can't make the title ambiguous. Address a closed board by `number` if you really want to manage it.
+**Closed boards are invisible here.** A closed board is never adopted by title (reconciling fields onto a board nobody uses isn't what you meant), and an abandoned same-titled board can't make the title ambiguous. Address a closed board by `number` if you really want to manage it.
+
+  </TabItem>
+</Tabs>
 
 `title` is an **address, not a managed attribute**. Renaming the board in GitHub's UI doesn't rename it in config — it means the declared board is *gone*, and the next `apply` creates a new one alongside it. Pin with `number` when that matters. Renaming an existing board isn't something this tool does.
 
@@ -104,8 +112,9 @@ If two of the owner's **open** boards share the declared title, `plan` and `appl
 
 A `title`-addressed `plan` names the board it resolved to — `nivintw/'Fleet Roadmap' (#2)` — so you can check *which* board an apply is about to write to before confirming it.
 
-!!! note "What creating a board applies"
-    Creating a board is a **single change** in the plan, because the field mutations need a board id that doesn't exist until the board does. Its plan line therefore spells out every field it will write — the whole preview lives in that one line. GitHub seeds every new board with its own `Status` single-select, so a declared `Status` **reconciles** that built-in field rather than adding a second one.
+:::note[What creating a board applies]
+Creating a board is a **single change** in the plan, because the field mutations need a board id that doesn't exist until the board does. Its plan line therefore spells out every field it will write — the whole preview lives in that one line. GitHub seeds every new board with its own `Status` single-select, so a declared `Status` **reconciles** that built-in field rather than adding a second one.
+:::
 
 ### One status field
 
@@ -138,7 +147,7 @@ Validates the board config without contacting GitHub — including that the boar
 repo-management projects plan -c CONFIG [--token TOKEN]
 ```
 
-Read-only. Prints the changes needed to reconcile the board, in the same `+`/`~`/`-` format as the per-repo [`plan`](cli.md#plan), or `✓ {board}: in sync`. For a `title`-addressed board that doesn't exist yet, that's a single `+ [projects] board:{title}` line listing every field the apply would create.
+Read-only. Prints the changes needed to reconcile the board, in the same `+`/`~`/`-` format as the per-repo [`plan`](/repo-management/cli/#plan), or `✓ {board}: in sync`. For a `title`-addressed board that doesn't exist yet, that's a single `+ [projects] board:{title}` line listing every field the apply would create.
 
 ### apply
 
@@ -146,7 +155,7 @@ Read-only. Prints the changes needed to reconcile the board, in the same `+`/`~`
 repo-management projects apply -c CONFIG [--token TOKEN] [--yes]
 ```
 
-Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. It follows the same rules as the per-repo [`apply`](cli.md#a-failure-costs-one-repo-not-the-fleet): a board whose plan has any `!` line is skipped with nothing written (`skipped {board}: …`), and otherwise every change is attempted even if an earlier one fails. Each rejected write prints as `failed {board} {target}: …`, and the command exits 1 at the end if anything failed or was skipped. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
+Applies the plan. Prints it, then (unless `--yes`) prompts before writing. Declining exits with `error: aborted`. It follows the same rules as the per-repo [`apply`](/repo-management/cli/#a-failure-costs-one-repo-not-the-fleet): a board whose plan has any `!` line is skipped with nothing written (`skipped {board}: …`), and otherwise every change is attempted even if an earlier one fails. Each rejected write prints as `failed {board} {target}: …`, and the command exits 1 at the end if anything failed or was skipped. This is the only command that creates a board. `validate` never contacts GitHub and `plan` just previews the create, but `status`, `reconcile`, and `insights` only read a board that already exists and fail if a `title`-addressed board is missing.
 
 ### status
 
@@ -193,8 +202,9 @@ Brings the board's `Status` current from the source of truth — **issue state a
 
 The board must have a `Status` field, or the command fails; run `apply` first. Archived items are ignored by `status`, `reconcile`, and `insights` alike. A change is emitted only when an item's desired `Status` differs from its current value **and** that option exists on the board. Items closed longer ago than `--archive-after-days` (default 14; negative disables) are archived, keeping recently shipped work visible. Like `apply`, it prints the plan and prompts unless `--yes`, skips the write if the plan has a `!` line, attempts every other change even if one fails, and exits 1 at the end if anything failed; `--dry-run` prints the plan and skips the write.
 
-!!! note "Labels own `Status`"
-    Because the reconcile derives `Status` from state and labels, a manual `Status` edit in the Projects UI is reverted on the next run — but only on a *definitive* signal (an item with no `status:*` label is left alone, so a hand-set value survives where labels can't override it).
+:::note[Labels own `Status`]
+Because the reconcile derives `Status` from state and labels, a manual `Status` edit in the Projects UI is reverted on the next run — but only on a *definitive* signal (an item with no `status:*` label is left alone, so a hand-set value survives where labels can't override it).
+:::
 
 ### insights
 
@@ -216,5 +226,6 @@ Three workflows wire the commands to schedules and events. Each is gated behind 
 
 The reconcile has **two triggers, one operation**. A workflow only sees its own repo's issue events, but the PAT can read every fleet repo, so the **6-hourly sweep is the fleet-wide net** that actually retires the built-in Workflows tab. The issue-event triggers add low-latency updates for this repo's own items — and there's deliberately *no* `pull_request` trigger, because a merged PR that closes an issue via `Closes #N` fires an `issues: closed` event, covering "PR merged → Done" without running any PR-head code against the PAT.
 
-!!! note "Fleet-wide events are a follow-up"
-    Low-latency events for *every* fleet repo would mean templating these workflows into each repo via `copier-everything` — a separate rollout, not part of this feature. Until then, the scheduled sweep is the net.
+:::note[Fleet-wide events are a follow-up]
+Low-latency events for *every* fleet repo would mean templating these workflows into each repo via `copier-everything` — a separate rollout, not part of this feature. Until then, the scheduled sweep is the net.
+:::

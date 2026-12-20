@@ -8,7 +8,8 @@
 //
 // A repo-management release changes this file; Renovate then opens a PR in each repo to move
 // the tag, and that PR merges like any other update. Admin-only settings (allowedCommands,
-// customEnvVariables, onboarding) live in .github/workflows/reusable-renovate.yml, not here.
+// allowScripts, customEnvVariables, onboarding) live in .github/workflows/reusable-renovate.yml,
+// not here.
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: [
@@ -197,12 +198,6 @@
       // (a branch automerges only if every update in it does).
       groupName: "held commit-hash pins",
     },
-    {
-      description: "Hold the pin on this repo's reusable docs workflow. Every later revision needs an Astro site the consuming repos don't have yet. Scoped by file so other pins on nivintw/repo-management keep updating. Remove as part of the Astro migration.",
-      matchFileNames: [".github/workflows/docs.yml", ".github/workflows/docs-site.yml"],
-      matchPackageNames: ["nivintw/repo-management"],
-      enabled: false,
-    },
   ],
 
   customManagers: [
@@ -224,7 +219,7 @@
         "/^CONTRIBUTING\\.md$/",
         "/^\\.github/PULL_REQUEST_TEMPLATE\\.md$/",
         "/^\\.pre-commit-config\\.yaml$/",
-        "/^docs/.+\\.md$/",
+        "/^docs/.+\\.mdx?$/",
       ],
       matchStrings: ["uvx prek@(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"],
       datasourceTemplate: "pypi",

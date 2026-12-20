@@ -1,16 +1,19 @@
+---
+title: "CLI reference"
+description: "Commands, flags, permissions, and error handling for repo-management."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
 
-# CLI reference
-
-The `repo-management` command drives a directory of [YAML config files](config.md) against GitHub: validate them offline, preview the diff, or apply it. There are four repo subcommands — `validate`, `plan`, `apply`, and `list-repos` — plus a [`projects`](projects.md) command group for managing a GitHub Projects v2 roadmap board (documented separately, since a board is owner-level rather than per-repo).
+The `repo-management` command drives a directory of [YAML config files](/repo-management/config/) against GitHub: validate them offline, preview the diff, or apply it. There are four repo subcommands — `validate`, `plan`, `apply`, and `list-repos` — plus a [`projects`](/repo-management/projects/) command group for managing a GitHub Projects v2 roadmap board (documented separately, since a board is owner-level rather than per-repo).
 
 The four repo subcommands all read the same set of files: every `*.yml` and `*.yaml` file in the
 config directory (`--config-dir`, default `config`). A file that declares its own `repos:` is
 applied to those repos; a file without one is only a base for other files to `extends:`. See
-[The config directory](config.md#the-config-directory) for the rules. Every file is loaded
+[The config directory](/repo-management/config/#the-config-directory) for the rules. Every file is loaded
 before GitHub is contacted, and a file that fails to load stops the command.
 
 ## validate
@@ -65,7 +68,7 @@ or it lists the pending changes, one indented line per change (`, {p} problem(s)
   - [domain] target (was value)
 ```
 
-`+` marks a create, `~` an update, `-` a delete. Secrets, variables and webhooks are [managed per item](config.md#deleting-one-item-with-absent-true), and so are labels, autolinks and rulesets under their add-only default, so a `-` line for one of those appears only for an entry marked `absent: true` that exists on the repo, or, under `*_mode: authoritative`, for an item the config doesn't list. A listed autolink whose `url_template` or `is_alphanumeric` changed also shows a `-` and a `+`, because GitHub can't update one in place. The run ends with a summary line:
+`+` marks a create, `~` an update, `-` a delete. Secrets, variables and webhooks are [managed per item](/repo-management/config/#deleting-one-item-with-absent-true), and so are labels, autolinks and rulesets under their add-only default, so a `-` line for one of those appears only for an entry marked `absent: true` that exists on the repo, or, under `*_mode: authoritative`, for an item the config doesn't list. A listed autolink whose `url_template` or `is_alphanumeric` changed also shows a `-` and a `+`, because GitHub can't update one in place. The run ends with a summary line:
 
 ```text
 {total} change(s) across {n} repo(s).
@@ -82,7 +85,7 @@ and makes `plan` exit non-zero — without hiding the rest of the diff:
 ```
 
 The same line reports declared config that can never take effect on that repository, such as a
-ruleset [setting fork sync on a non-fork](rulesets.md#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) in {n} repo(s) ({names}) — see the ! lines.`
+ruleset [setting fork sync on a non-fork](/repo-management/rulesets/#update). When any `!` line exists, `plan` still prints the full diff, then exits 1 with `error: {p} problem(s) in {n} repo(s) ({names}) — see the ! lines.`
 
 ### Every repo is independent
 
@@ -105,16 +108,18 @@ reported, not whether it counts:
 error: {p} problem(s) in {n} repo(s) ({names}) — see the ! lines.
 ```
 
-!!! note
-    A failure whose type this tool anticipates — a GitHub API rejection, a config problem, a
-    network error — is reported as a single line (`{ExceptionType}: {message}`), because its
-    message already says everything useful. Any other type is a bug in this tool rather than a
-    fact about your repo, so it keeps its full traceback in the `!` line (or, during `apply`,
-    the `failed` line) instead of being
-    flattened into one sentence.
+:::note
+A failure whose type this tool anticipates — a GitHub API rejection, a config problem, a
+network error — is reported as a single line (`{ExceptionType}: {message}`), because its
+message already says everything useful. Any other type is a bug in this tool rather than a
+fact about your repo, so it keeps its full traceback in the `!` line (or, during `apply`,
+the `failed` line) instead of being
+flattened into one sentence.
+:::
 
-!!! note
-    Secret values are always redacted in output as `***`, regardless of `--force-secrets` — the redaction is unconditional on the change itself, not a function of the flag. `--force-secrets` only controls whether an already-present secret is re-planned for rotation in the first place; it never controls whether a secret's value is printed. Variable values, by contrast, are shown in plaintext, so don't put anything sensitive in a `variables:` entry — use a secret instead.
+:::note
+Secret values are always redacted in output as `***`, regardless of `--force-secrets` — the redaction is unconditional on the change itself, not a function of the flag. `--force-secrets` only controls whether an already-present secret is re-planned for rotation in the first place; it never controls whether a secret's value is printed. Variable values, by contrast, are shown in plaintext, so don't put anything sensitive in a `variables:` entry — use a secret instead.
+:::
 
 ## apply
 
@@ -138,8 +143,9 @@ If every repo is already in sync, it prints `nothing to do` and exits without pr
 Apply {total} change(s)?
 ```
 
-!!! warning
-    Declining the prompt exits with `error: aborted` and applies nothing.
+:::caution
+Declining the prompt exits with `error: aborted` and applies nothing.
+:::
 
 Before prompting or writing anything, `apply` decides which repos to hold back (the rules are
 [below](#a-failure-costs-one-repo-not-the-fleet)). Skipped repos are named on stderr before the
@@ -169,10 +175,11 @@ followed by any failed writes and the roll-up line.
 - A **failed write** costs only that change. Every other change — in the same section or any
   other — is still attempted.
 
-!!! warning "Deploy keys and autolinks replace delete-first"
-    GitHub can't update a deploy key or an autolink in place, and won't hold two with the same
-    key or prefix, so changing one is a delete followed by a create. If the delete succeeds and
-    the create is rejected, the item is gone until the next `apply` recreates it.
+:::caution[Deploy keys and autolinks replace delete-first]
+GitHub can't update a deploy key or an autolink in place, and won't hold two with the same
+key or prefix, so changing one is a delete followed by a create. If the delete succeeds and
+the create is rejected, the item is gone until the next `apply` recreates it.
+:::
 
 Skips and failures print to stderr, each naming the repo (and, for a write, the target):
 
@@ -188,10 +195,11 @@ didn't resolve.
 
 Each clause of the roll-up appears only when its count is non-zero.
 
-!!! warning
-    Anything short of a clean sweep exits non-zero. A partially-applied fleet is a **failed**
-    run even though some repos were reconciled — re-run once the reported problems are fixed.
-    `apply` is idempotent, so the repos that already succeeded are no-ops on the next pass.
+:::caution
+Anything short of a clean sweep exits non-zero. A partially-applied fleet is a **failed**
+run even though some repos were reconciled — re-run once the reported problems are fixed.
+`apply` is idempotent, so the repos that already succeeded are no-ops on the next pass.
+:::
 
 ## list-repos
 
@@ -221,13 +229,13 @@ Lists every managed repo, sorted: the `repos:` lists of every file in the config
 repo-management projects {validate|plan|apply|status|reconcile|insights} [-c CONFIG]
 ```
 
-Manages a GitHub Projects v2 board — its field schema (`plan`/`apply`), a weekly status update (`status`), each item's `Status` (`reconcile`), and a committed insights chart (`insights`). A board is a single owner-level entity, not a repo, so these commands take their own config file and a token with Projects access — a classic PAT with the `project` scope for a user-owned board (fine-grained tokens only cover org-owned boards). See **[Projects board](projects.md)** for the full reference and auth details.
+Manages a GitHub Projects v2 board — its field schema (`plan`/`apply`), a weekly status update (`status`), each item's `Status` (`reconcile`), and a committed insights chart (`insights`). A board is a single owner-level entity, not a repo, so these commands take their own config file and a token with Projects access — a classic PAT with the `project` scope for a user-owned board (fine-grained tokens only cover org-owned boards). See **[Projects board](/repo-management/projects/)** for the full reference and auth details.
 
 ## Global behavior
 
 ### Authentication
 
-Commands that talk to GitHub ([`plan`](#plan), [`apply`](#apply), and every [`projects`](#projects) subcommand except `validate`) need a token, from `--token` or the `$GITHUB_TOKEN` environment variable. The token needs scopes covering whatever the config manages on the target repos. [`validate`](#validate), [`projects validate`](projects.md) and [`list-repos`](#list-repos) never contact GitHub and don't need a token.
+Commands that talk to GitHub ([`plan`](#plan), [`apply`](#apply), and every [`projects`](#projects) subcommand except `validate`) need a token, from `--token` or the `$GITHUB_TOKEN` environment variable. The token needs scopes covering whatever the config manages on the target repos. [`validate`](#validate), [`projects validate`](/repo-management/projects/) and [`list-repos`](#list-repos) never contact GitHub and don't need a token.
 
 #### Permissions by section
 
@@ -269,7 +277,7 @@ Two more reads happen outside a section:
   cover that endpoint; its own docs require an organization admin, or an admin of one of the
   organization's repositories, and `admin:org` or `repo` on a classic token.
 
-The `projects` commands use a separate token; see [Projects board](projects.md) for its scopes.
+The `projects` commands use a separate token; see [Projects board](/repo-management/projects/) for its scopes.
 Sources: GitHub's
 [fine-grained token permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 and [GitHub App permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)

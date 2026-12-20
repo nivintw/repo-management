@@ -37,7 +37,11 @@ excludes = [
   ".claude/hooks/**",
   # Licensed via REUSE.toml instead of an inline header.
   "**/.gitignore",
-  "docs/assets/favicon.svg",
+  "docs/bun.lock",
+  "docs/public/**",
+  "docs/src/assets/**",
+  "docs/src/content/docs/404.md",
+  "**/*.mdx",
 ]
 
 [git]

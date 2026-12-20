@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: © 2026 Tyler Nivin
+# SPDX-License-Identifier: MIT
+
+[env]
+ASTRO_TELEMETRY_DISABLED = "1"
+
+[tools]
+bun = "1.5.0"
+
+[tasks."docs:dev"]
+description = "Start the local Astro Starlight docs dev server"
+dir = "docs"
+run = "bun --bun run dev"
+
+[tasks."docs:build"]
+description = "Build the Astro Starlight docs site into docs/dist/"
+dir = "docs"
+run = "bun --bun run build"
+
+[tasks."docs:preview"]
+description = "Preview the built Astro Starlight docs site locally"
+dir = "docs"
+run = "bun --bun run preview"

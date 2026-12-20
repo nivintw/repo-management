@@ -1,22 +1,26 @@
+---
+title: "Environments"
+description: "Deployment environments, protection rules, and environment-scoped secrets/variables."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
 
-# Environments
-
 Deployment environments, matched by `name` (case-insensitively): protection rules plus
 environment-scoped `secrets`/`variables`.
 
-!!! warning "The environment list is authoritative; its secrets and variables are not"
-    A live environment the config doesn't list is **deleted**, along with its secrets. Within a
-    listed environment, `secrets` and `variables` have the same shape and the same per-item rule
-    as the top-level [secrets and variables](secrets-and-variables.md): an unlisted one is never
-    touched, `absent: true` deletes one, and `secrets: []` manages nothing. But
-    `environments: []` deletes **every** environment on the repo.
+:::caution[The environment list is authoritative; its secrets and variables are not]
+A live environment the config doesn't list is **deleted**, along with its secrets. Within a
+listed environment, `secrets` and `variables` have the same shape and the same per-item rule
+as the top-level [secrets and variables](/repo-management/config/secrets-and-variables/): an unlisted one is never
+touched, `absent: true` deletes one, and `secrets: []` manages nothing. But
+`environments: []` deletes **every** environment on the repo.
+:::
 
 Listing one environment twice, or one secret/variable twice within an environment (names ignore
-case), is a load error. Through [`extends:`](../config.md#composing-with-extends) environments
+case), is a load error. Through [`extends:`](/repo-management/config/#composing-with-extends) environments
 merge field by field, and their secrets/variables merge per item by name.
 
 | Field | Type | Default | Notes |
@@ -53,13 +57,14 @@ Each entry in `patterns` has a `name` (required, non-empty — a branch/tag name
 `v*` or `releases/*`) and a `type` (`branch` \| `tag`, default `branch`). The same
 `(name, type)` pair listed twice is a load error.
 
-!!! note
-    `custom_branch_policies: true` alone enables custom policies but registers no patterns, so
-    nothing can deploy until at least one pattern is declared. `patterns` is an authoritative
-    set — the manager creates/deletes to match it exactly (patterns have no update, only
-    create/delete); an empty list removes all patterns, and leaving `patterns` unset leaves them
-    unmanaged. Declaring `patterns` requires `custom_branch_policies: true` (a config-load error
-    otherwise).
+:::note
+`custom_branch_policies: true` alone enables custom policies but registers no patterns, so
+nothing can deploy until at least one pattern is declared. `patterns` is an authoritative
+set — the manager creates/deletes to match it exactly (patterns have no update, only
+create/delete); an empty list removes all patterns, and leaving `patterns` unset leaves them
+unmanaged. Declaring `patterns` requires `custom_branch_policies: true` (a config-load error
+otherwise).
+:::
 
 ```yaml
 environments:
@@ -76,7 +81,7 @@ GitHub's API requires when the plan runs — a `Team` reviewer requires an org-o
 repository. On a personal repo, or for a login or slug that doesn't resolve, that repo's whole
 environments plan fails as one `! [environments] plan: …` line; every other section and repo
 still plans, `plan` exits non-zero, and `apply` skips that repo (see
-[Every repo is independent](../cli.md#every-repo-is-independent)). `login`/`slug` must be a valid GitHub identifier (letters, digits, and internal
+[Every repo is independent](/repo-management/cli/#every-repo-is-independent)). `login`/`slug` must be a valid GitHub identifier (letters, digits, and internal
 hyphens only — no `/`), since the value is used directly in the resolution request. That is
 stricter than the `teams:` section's slug rule, so a team slug containing `_` or `.` can't be a
 reviewer.
@@ -96,14 +101,15 @@ environments:
       - {name: REGION, value: us-east-1}
 ```
 
-!!! note
-    GitHub's create-environment endpoint is a single call covering wait timer, reviewers,
-    self-review prevention, and branch policy together — there's no partial-update form. An
-    unset field on an *existing* environment is preserved at its current live value rather
-    than reset, the same policy [settings](settings.md) and [actions](actions.md) use for
-    their own unmanaged fields. For a brand-new environment, an unset field falls back to
-    GitHub's own defaults (`wait_timer: 0`, no reviewers, `prevent_self_review: false`, no
-    branch policy) instead.
+:::note
+GitHub's create-environment endpoint is a single call covering wait timer, reviewers,
+self-review prevention, and branch policy together — there's no partial-update form. An
+unset field on an *existing* environment is preserved at its current live value rather
+than reset, the same policy [settings](/repo-management/config/settings/) and [actions](/repo-management/config/actions/) use for
+their own unmanaged fields. For a brand-new environment, an unset field falls back to
+GitHub's own defaults (`wait_timer: 0`, no reviewers, `prevent_self_review: false`, no
+branch policy) instead.
+:::
 
 For a brand-new environment there's nothing yet to diff its secrets/variables against, so
 its protection rules and its declared secrets/variables are folded into one `CREATE` change:

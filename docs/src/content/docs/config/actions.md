@@ -1,9 +1,12 @@
+---
+title: "Actions"
+description: "GitHub Actions enablement, permissions, fork-PR policies, and retention."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
-
-# Actions
 
 Actions enablement, policy, workflow permissions, and the fork-PR / access / retention
 settings — seven separate GitHub API endpoints under `/actions/permissions`. Every field is

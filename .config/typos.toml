@@ -9,7 +9,7 @@
 # control — a commit SHA's hex prefix colliding with a dictionary word (e.g. "caf" in
 # "21caf01" reading as "calf") would otherwise block release-please's own auto-merge on an
 # unrelated, unfixable false positive.
-extend-exclude = ["CHANGELOG.md"]
+extend-exclude = ["CHANGELOG.md", "docs/bun.lock"]
 
 [default]
 # Ignore whole syntactic categories that are never typos but frequently get mangled.

@@ -66,7 +66,7 @@ runner, scoped via `repo-management list-repos --format names`, covers repos tha
 adopted that yet. See
 [Fleet automation in the docs][docs-fleet-automation] for how the pieces fit together.
 The repo also ships reusable (`workflow_call`) workflows: `ci.yml` (the lint/format/test
-gate), `docs.yml` (the Astro + Starlight docs build fleet repos call) and
+gate), `reusable-docs.yml` (the Astro + Starlight docs build fleet repos call) and
 `reusable-renovate.yml`; each file documents its inputs in its header comment and `inputs:` descriptions.
 
 ## Development
