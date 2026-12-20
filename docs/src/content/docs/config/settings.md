@@ -1,9 +1,12 @@
+---
+title: "Settings"
+description: "Repository-level settings and merge options."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
-
-# Settings
 
 Repository-level settings and merge options. Every field is optional; a field left unset is
 left unmanaged on the repo (not reset to a default). Every set field that differs from the live

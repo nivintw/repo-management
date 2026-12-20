@@ -1,0 +1,20 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tyler Nivin
+ * SPDX-License-Identifier: MIT
+ */
+
+:root {
+  --sl-color-accent-low: #12263a;
+  --sl-color-accent: #388bfd;
+  --sl-color-accent-high: #79c0ff;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #ddf4ff;
+  --sl-color-accent: #0969da;
+  --sl-color-accent-high: #0550ae;
+}
+
+.sl-markdown-content table code {
+  white-space: nowrap;
+}

@@ -95,29 +95,14 @@
     },
     {
       "description": [
-        "Hold bare commit-hash pins for a human (fleet update plan D13). A `uses: owner/repo/...@<sha> # main`",
-        "pin tracks a branch, so Renovate looks it up via the github-digest (or git-refs) datasource and",
-        "proposes digest updates that carry no version and no changelog to vet. Versioned SHA pins",
-        "(`@<sha> # v4.0.0`) resolve via github-tags and keep automerging. This also holds the docs.yml",
-        "pin on nivintw/repo-management in the downstream repos, which would otherwise move them onto",
-        "the Astro docs workflow they can't build. Ordered last so it overrides the automerge rules."
+        "Hold bare commit-hash pins for a human. A `uses: owner/repo/...@<sha> # main`",
+        "pin tracks a branch with no version or changelog to vet; versioned SHA pins",
+        "(`@<sha> # v4.0.0`) resolve via github-tags and keep automerging. Ordered last."
       ],
       "matchDatasources": ["github-digest", "git-refs"],
       "matchUpdateTypes": ["digest"],
       "automerge": false,
       "addLabels": ["hash-pin"]
-    },
-    {
-      "description": [
-        "Hold the downstream docs.yml pin on this repo's reusable docs workflow, fleet-wide. Every later",
-        "revision needs an Astro site the downstream repos (copier-everything, ddns, dotfiles,",
-        "nivintw-claude-skills) don't have yet. Scoped to docs.yml only, so other pins on",
-        "nivintw/repo-management (such as a future reusable Renovate workflow) still update. Remove",
-        "this rule as part of the Astro migration."
-      ],
-      "matchFileNames": [".github/workflows/docs.yml"],
-      "matchPackageNames": ["nivintw/repo-management"],
-      "enabled": false
     }
   ]
 }

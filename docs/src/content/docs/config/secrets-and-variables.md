@@ -1,13 +1,16 @@
+---
+title: "Secrets and variables"
+description: "Actions secrets and repository variables."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
 
-# Secrets and variables
-
 Actions secrets and repository variables share the same config shape — a `name` plus
 exactly one of `value` or `value_from_env` — and the same diff/reconciliation logic, reused
-again by [environments](environments.md) for environment-scoped secrets/variables. They
+again by [environments](/repo-management/config/environments/) for environment-scoped secrets/variables. They
 differ only in how GitHub exposes their
 values, which changes how each is diffed.
 
@@ -35,7 +38,7 @@ variables:
     value: production
 ```
 
-Both sections are [managed per item](../config.md#deleting-one-item-with-absent-true):
+Both sections are [managed per item](/repo-management/config/#deleting-one-item-with-absent-true):
 a secret or variable the config doesn't list is never touched, and one listed with
 `absent: true` is deleted if it exists.
 
@@ -71,7 +74,7 @@ secrets:
 2. Under GitHub Actions, the next `apply` re-pushes it automatically, because the source's
    timestamp is newer. Rotating the source doesn't start an apply by itself: in the reference
    deployment, dispatch the `apply-config` workflow (or wait for the next config change). To
-   be certain, run `apply --force-secrets` (see the [CLI flags](../cli.md#apply)).
+   be certain, run `apply --force-secrets` (see the [CLI flags](/repo-management/cli/#apply)).
 
 ## secrets
 
@@ -118,20 +121,22 @@ Two things override that skip-if-exists default for an existing secret:
     default.
 
 Both overrides apply the same way to environment-scoped secrets
-([environments](environments.md)).
+([environments](/repo-management/config/environments/)).
 
-!!! warning "Uncertainty leaves the old value in place"
-    Every path the comparison can't resolve — a source it can't read (a permission error logs
-    a warning but does **not** fail the run; a token GitHub rejects stops the run like
-    anywhere else), a name mismatch, an undatable side — biases
-    toward *not* re-pushing. That protects a value someone rotated by hand, but it means a
-    source rotation can silently fail to propagate. When you need a rotation to reach the fleet
-    for certain, use **`--force-secrets`** rather than relying on the automatic comparison.
+:::caution[Uncertainty leaves the old value in place]
+Every path the comparison can't resolve — a source it can't read (a permission error logs
+a warning but does **not** fail the run; a token GitHub rejects stops the run like
+anywhere else), a name mismatch, an undatable side — biases
+toward *not* re-pushing. That protects a value someone rotated by hand, but it means a
+source rotation can silently fail to propagate. When you need a rotation to reach the fleet
+for certain, use **`--force-secrets`** rather than relying on the automatic comparison.
+:::
 
-!!! warning
-    Literal `value:` is supported for convenience, but a secret's value in plain YAML is a
-    secret in your git history. Prefer `value_from_env` and keep the actual value out of the
-    repo entirely.
+:::caution
+Literal `value:` is supported for convenience, but a secret's value in plain YAML is a
+secret in your git history. Prefer `value_from_env` and keep the actual value out of the
+repo entirely.
+:::
 
 ## variables
 

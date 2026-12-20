@@ -1,9 +1,12 @@
+---
+title: "Config reference"
+description: "YAML config schema, section authority, extends composition, and environment-sourced values."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
-
-# Config reference
 
 A config file names the repositories to manage and a shared block of sections applied to
 every one of them. Every key is validated, so a typo becomes a load error, not a silent
@@ -75,7 +78,7 @@ extension means nothing, and files with other extensions are ignored.
 - A file without its own `repos:` is a **base**, used when an applied file names it in
   [`extends:`](#composing-with-extends). Extending an applied file inherits its settings, not
   its repos.
-- A [Projects board config](projects.md) may sit in the same directory; the repo commands
+- A [Projects board config](/repo-management/projects/) may sit in the same directory; the repo commands
   check that it's valid and otherwise leave it to the `projects` commands.
 - Any other file is a config error — usually a misspelled `repos:`, or a file that inherits
   `repos:` without declaring its own, whose settings would never apply.
@@ -112,11 +115,12 @@ deletion:
 `settings`, `actions`, `security` and `pages` are mappings, not lists of items; each section's
 reference says which of its fields are managed when left unset.
 
-!!! warning "Whether you declare a section matters as much as what you put in it"
-    An omitted section is never touched, whatever its mode. A declared `environments` or
-    `codeowners` section is the complete desired set, and so is any section whose mode is
-    `authoritative`: declaring three labels under `labels_mode: authoritative` when the repo
-    has five deletes the other two. Run `plan` and read its `-` lines before you `apply`.
+:::caution[Whether you declare a section matters as much as what you put in it]
+An omitted section is never touched, whatever its mode. A declared `environments` or
+`codeowners` section is the complete desired set, and so is any section whose mode is
+`authoritative`: declaring three labels under `labels_mode: authoritative` when the repo
+has five deletes the other two. Run `plan` and read its `-` lines before you `apply`.
+:::
 
 ### Add-only sections and their modes
 
@@ -152,15 +156,16 @@ or access granted through the GitHub UI, is no longer undone at the next apply. 
 nothing about unlisted items under add-only. In `labels`, `autolinks` and `rulesets`, a listed
 item marked [`absent: true`](#deleting-one-item-with-absent-true) is deleted under either mode.
 
-!!! note "Why the default is add-only"
-    Under `authoritative`, adding a collaborator required a PR — anyone added out-of-band was
-    silently revoked on the next reconcile — and a label or ruleset another tool created was
-    deleted at the next apply. That made this tool the only legitimate path to granting access.
-    The default now assumes the opposite: manage what you name, and leave everything else to
-    the humans and processes that created it.
+:::note[Why the default is add-only]
+Under `authoritative`, adding a collaborator required a PR — anyone added out-of-band was
+silently revoked on the next reconcile — and a label or ruleset another tool created was
+deleted at the next apply. That made this tool the only legitimate path to granting access.
+The default now assumes the opposite: manage what you name, and leave everything else to
+the humans and processes that created it.
 
-    If you *want* config to be the sole source of truth for a section — a strong posture, and a
-    reasonable one, especially for access — set its `*_mode` to `authoritative` explicitly.
+If you *want* config to be the sole source of truth for a section — a strong posture, and a
+reasonable one, especially for access — set its `*_mode` to `authoritative` explicitly.
+:::
 
 ### Deleting one item with `absent: true`
 
@@ -214,10 +219,11 @@ case-insensitively, since GitHub stores them uppercase: `TOKEN` and `token` are 
 a config `gist_pat` matches the live `GIST_PAT` when planning. Environment and label names
 compare case-insensitively too.
 
-!!! note "`environments` is a hybrid"
-    The `environments` list itself is authoritative: a live environment the config doesn't list
-    is deleted, along with its secrets. Inside each listed environment, though, `secrets` and
-    `variables` are per item, exactly as above.
+:::note[`environments` is a hybrid]
+The `environments` list itself is authoritative: a live environment the config doesn't list
+is deleted, along with its secrets. Inside each listed environment, though, `secrets` and
+`variables` are per item, exactly as above.
+:::
 
 ### An empty list manages nothing
 
@@ -228,27 +234,29 @@ empty list with `authoritative` (see [below](#asserting-nobody-needs-authoritati
 exceptions are `environments: []`, which deletes **every** environment on the repo, with its
 secrets and variables, and `codeowners: []`, which deletes the CODEOWNERS file.
 
-!!! warning "Upgrading from 3.x"
-    Before 4.0, a declared `labels`, `autolinks` or `rulesets` section was the complete set: an
-    apply deleted every unlisted item, and an empty list deleted them all. From 4.0 those items
-    are kept, and neither `plan` nor `apply` mentions them. To keep the old behaviour for a
-    section, set its `*_mode: authoritative`. To remove only some items, list each one with
-    `absent: true`.
+:::caution[Upgrading from 3.x]
+Before 4.0, a declared `labels`, `autolinks` or `rulesets` section was the complete set: an
+apply deleted every unlisted item, and an empty list deleted them all. From 4.0 those items
+are kept, and neither `plan` nor `apply` mentions them. To keep the old behaviour for a
+section, set its `*_mode: authoritative`. To remove only some items, list each one with
+`absent: true`.
+:::
 
-!!! warning "Upgrading from 2.x"
-    Before 3.0, a declared `secrets`, `variables` or `webhooks` section was the complete set:
-    an apply deleted every unlisted item, and an empty list deleted them all. From 3.0 those
-    items are kept, and neither `plan` nor `apply` mentions them. If you relied on that pruning:
+:::caution[Upgrading from 2.x]
+Before 3.0, a declared `secrets`, `variables` or `webhooks` section was the complete set:
+an apply deleted every unlisted item, and an empty list deleted them all. From 3.0 those
+items are kept, and neither `plan` nor `apply` mentions them. If you relied on that pruning:
 
-    1. Before upgrading, run `plan` with 2.x and note every `-` line for a secret, variable or
-       webhook.
-    2. Add an entry with `absent: true` for each one you still want removed.
-    3. Upgrade, then run `plan`: the same `-` lines should reappear, now from the `absent`
-       entries.
+1. Before upgrading, run `plan` with 2.x and note every `-` line for a secret, variable or
+   webhook.
+2. Add an entry with `absent: true` for each one you still want removed.
+3. Upgrade, then run `plan`: the same `-` lines should reappear, now from the `absent`
+   entries.
 
-    `environments: []` still deletes every environment. See the
-    [changelog](https://github.com/nivintw/repo-management/blob/main/CHANGELOG.md) for the
-    full list of changes.
+`environments: []` still deletes every environment. See the
+[changelog](https://github.com/nivintw/repo-management/blob/main/CHANGELOG.md) for the
+full list of changes.
+:::
 
 ### Asserting "nobody" needs `authoritative`
 
@@ -285,10 +293,11 @@ their sections — a base can set a mode for a section a child never declares.
 `collaborators`, `teams` and `deploy_keys` grant access, and revoking access is not the same
 kind of act as deleting a label, so they have no `absent: true`.
 
-!!! warning "Under add-only, removing a line doesn't revoke access"
-    Deleting someone from `collaborators:` or a team from `teams:` leaves their access in place,
-    and the plan says nothing about them. Rotating a deploy key adds the new key and leaves the
-    **old key live**, so a compromised key stays usable until you delete it.
+:::caution[Under add-only, removing a line doesn't revoke access]
+Deleting someone from `collaborators:` or a team from `teams:` leaves their access in place,
+and the plan says nothing about them. Rotating a deploy key adds the new key and leaves the
+**old key live**, so a compromised key stays usable until you delete it.
+:::
 
 **How do I revoke a collaborator, team grant or deploy key?**
 
@@ -298,17 +307,18 @@ kind of act as deleting a label, so they have no `absent: true`.
    `*_mode: authoritative`. With `authoritative`, `plan` shows `-` lines for every unlisted
    principal and `apply` removes them **on every repo in that config**, so read the plan first.
 
-!!! warning "An escalation inherited from a team or org role can't be walked back this way"
-    GitHub reports a collaborator's **effective** permission — the highest of their direct,
-    team, and org grants. So if someone listed here as `pull` is *also* an org owner, or sits
-    in a team holding `admin`, this section will keep planning `admin → pull` on every run: the
-    direct grant it writes never lowers the effective one. The plan never converges.
+:::caution[An escalation inherited from a team or org role can't be walked back this way]
+GitHub reports a collaborator's **effective** permission — the highest of their direct,
+team, and org grants. So if someone listed here as `pull` is *also* an org owner, or sits
+in a team holding `admin`, this section will keep planning `admin → pull` on every run: the
+direct grant it writes never lowers the effective one. The plan never converges.
 
-    Under `teams_mode: authoritative`, the escalating team's grant is revoked only if that team
-    isn't listed in `teams:`; a listed team is reasserted at its declared permission, and an
-    org-owner role is out of reach entirely. Under the `add-only` default nothing is revoked, so
-    the two compose into a never-converging plan. Fix the escalation at its source (the team's
-    permission or the org role), or drop the unlisted team with `teams_mode: authoritative`.
+Under `teams_mode: authoritative`, the escalating team's grant is revoked only if that team
+isn't listed in `teams:`; a listed team is reasserted at its declared permission, and an
+org-owner role is out of reach entirely. Under the `add-only` default nothing is revoked, so
+the two compose into a never-converging plan. Fix the escalation at its source (the team's
+permission or the org role), or drop the unlisted team with `teams_mode: authoritative`.
+:::
 
 ## The sections
 
@@ -318,19 +328,19 @@ reference page:
 
 | Section | Purpose |
 | --- | --- |
-| [rulesets](rulesets.md) | Repository rulesets — target, enforcement, bypass actors, conditions, and rule types |
-| [settings](config/settings.md) | Repository-level settings and merge options |
-| [actions](config/actions.md) | Actions enablement, allowed-actions policy, workflow permissions, fork-PR settings, external access, and retention |
+| [rulesets](/repo-management/rulesets/) | Repository rulesets — target, enforcement, bypass actors, conditions, and rule types |
+| [settings](/repo-management/config/settings/) | Repository-level settings and merge options |
+| [actions](/repo-management/config/actions/) | Actions enablement, allowed-actions policy, workflow permissions, fork-PR settings, external access, and retention |
 | [security](#security) | Secret scanning, Dependabot, and private vulnerability reporting |
 | [labels](#labels) | Issue and PR labels |
 | [collaborators](#collaborators) | Direct collaborators and their permission level |
 | [teams](#teams) | Team → repository permission grants (org-owned repos only) |
 | [CODEOWNERS](#codeowners) | Declarative .github/CODEOWNERS file management |
 | [webhooks](#webhooks) | Repository webhooks |
-| [deploy_keys and autolinks](config/deploy-keys-and-autolinks.md) | Deploy keys and autolink references |
+| [deploy_keys and autolinks](/repo-management/config/deploy-keys-and-autolinks/) | Deploy keys and autolink references |
 | [GitHub Pages](#github-pages) | GitHub Pages configuration |
-| [secrets and variables](config/secrets-and-variables.md) | Actions secrets and repository variables |
-| [environments](config/environments.md) | Deployment environments, protection rules, and environment-scoped secrets/variables |
+| [secrets and variables](/repo-management/config/secrets-and-variables/) | Actions secrets and repository variables |
+| [environments](/repo-management/config/environments/) | Deployment environments, protection rules, and environment-scoped secrets/variables |
 
 ## Security
 
@@ -408,13 +418,14 @@ collaborators:
     permission: admin
 ```
 
-!!! note
-    Only **direct** collaborators (GitHub affiliation `direct`) can be removed. Access
-    inherited from an organization or a team is never touched, so this section can't
-    accidentally revoke org-level access.
+:::note
+Only **direct** collaborators (GitHub affiliation `direct`) can be removed. Access
+inherited from an organization or a team is never touched, so this section can't
+accidentally revoke org-level access.
 
-    By default (`collaborators_mode: add-only`) a direct collaborator this section doesn't list
-    is also left alone — see [Add-only sections](#add-only-sections-and-their-modes).
+By default (`collaborators_mode: add-only`) a direct collaborator this section doesn't list
+is also left alone — see [Add-only sections](#add-only-sections-and-their-modes).
+:::
 
 GitHub's legacy permission field collapses `maintain` into `write` and `triage` into
 `read`, which would never converge as those roles; the manager instead reads each
@@ -426,9 +437,10 @@ Usernames match case-insensitively, as they do on GitHub, and so do team slugs u
 `Alice` in config is the live `alice`, an override through `extends:` replaces the entry whatever
 its case, and listing one person twice is a load error.
 
-!!! warning "Personal-account repositories don't have per-collaborator permissions"
-    GitHub documents the add-collaborator `permission` value as valid only on organization-owned
-    repositories. On a personal repo, don't expect a declared level such as `pull` to hold.
+:::caution[Personal-account repositories don't have per-collaborator permissions]
+GitHub documents the add-collaborator `permission` value as valid only on organization-owned
+repositories. On a personal repo, don't expect a declared level such as `pull` to hold.
+:::
 
 ## Teams
 
@@ -460,7 +472,7 @@ teams:
 Slugs match case-insensitively, as on GitHub, and listing one team twice is a load error. A slug
 containing `_` or `.` is valid here, but an environment `Team` reviewer uses the stricter login
 charset (letters, digits, internal hyphens), so such a team can be granted access but can't be
-named as a [reviewer](config/environments.md).
+named as a [reviewer](/repo-management/config/environments/).
 
 ## CODEOWNERS
 
@@ -519,7 +531,7 @@ overlap, so a hook is identified by its `url` plus its `events`:
 The URL match is on the exact string, with no normalisation: a trailing slash or a different
 host case is a different URL. Copy it from the live hook, especially for an `absent: true`
 entry, which otherwise matches nothing and leaves the hook in place without a plan line. To
-retire a hook across the fleet, see the [recipe](config/secrets-and-variables.md#recipes).
+retire a hook across the fleet, see the [recipe](/repo-management/config/secrets-and-variables/#recipes).
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -543,13 +555,14 @@ that no entry matches is never touched. Changing a listed hook's `url`, or chang
 `events` to ones that don't overlap the old, therefore creates a new hook and leaves the old one
 in place; list the old one with `absent: true` (and its events) to remove it.
 
-!!! note
-    A webhook with a secret is re-sent on *every* apply, whether or not anything else
-    changed — the GitHub API never returns a webhook's existing secret, so there's no value
-    to diff against. Plans show it as `(set)` rather than printing it. So a repo with such a
-    hook always plans a `~` line for it and never reports `✓ in sync`, and every `apply`
-    needs its `secret_from_env` variable set — without it, `apply` skips that repo, writes
-    nothing to it, and exits non-zero.
+:::note
+A webhook with a secret is re-sent on *every* apply, whether or not anything else
+changed — the GitHub API never returns a webhook's existing secret, so there's no value
+to diff against. Plans show it as `(set)` rather than printing it. So a repo with such a
+hook always plans a `~` line for it and never reports `✓ in sync`, and every `apply`
+needs its `secret_from_env` variable set — without it, `apply` skips that repo, writes
+nothing to it, and exits non-zero.
+:::
 
 ## GitHub Pages
 
@@ -577,16 +590,18 @@ pages:
 `build_type` is required whenever `enabled` is true (the default) — a config error at load
 time, not a deferred API rejection, if it's left out.
 
-!!! note
-    Build type and source must cohere, enforced at config load: a `legacy` build *requires* a
-    `source`, and a `workflow` build must *not* carry a `source` (either mismatch is a
-    config-load error). When a `source` is present, `source.branch` must be non-empty.
+:::note
+Build type and source must cohere, enforced at config load: a `legacy` build *requires* a
+`source`, and a `workflow` build must *not* carry a `source` (either mismatch is a
+config-load error). When a `source` is present, `source.branch` must be non-empty.
+:::
 
-!!! note
-    GitHub's create-Pages-site endpoint only accepts `build_type`/`source` —
-    `cname`/`https_enforced` are update-only. Creating a new site with those already set
-    takes a create call followed immediately by an update call, both inside one planned
-    change.
+:::note
+GitHub's create-Pages-site endpoint only accepts `build_type`/`source` —
+`cname`/`https_enforced` are update-only. Creating a new site with those already set
+takes a create call followed immediately by an update call, both inside one planned
+change.
+:::
 
 ## Composing with extends
 
@@ -666,9 +681,10 @@ To opt a child out of an item its base declares:
   unmanaged for that config, or move the item out of the shared base into the configs that
   want it.
 
-!!! note "Known limitation: diamonds"
-    With `extends: [A, B]` where both extend `C`, `C` is applied again after `A`, so `C`'s
-    values can override `A`'s.
+:::note[Known limitation: diamonds]
+With `extends: [A, B]` where both extend `C`, `C` is applied again after `A`, so `C`'s
+values can override `A`'s.
+:::
 
 A circular `extends` chain (A extends B extends A) is detected and rejected as a config
 error rather than looping forever.
@@ -676,34 +692,51 @@ error rather than looping forever.
 This repo's own `config/` directory follows the [config directory](#the-config-directory)
 rules. `config/base.yml` declares no `repos:`, so it's only the shared baseline that
 `config/gha-public.yml` and `config/gha-private.yml` extend. `config/projects.yml` is the
-separate board config read by the [`projects`](projects.md) commands; it has no `repos:` either,
+separate board config read by the [`projects`](/repo-management/projects/) commands; it has no `repos:` either,
 so `plan` and `apply` never apply it. `config/package.yml`
-is `ddns`'s applied config: it builds on `gha-public.yml` (rather than `base.yml` directly,
-since publishing to PyPI means the code is inherently public) and manages `ddns` via its own
-`repos:`. It carries no publish secrets — `ddns` publishes via OIDC Trusted Publishing:
+extends `gha-public.yml`, adds the `pypi` and `testpypi` OIDC Trusted Publishing environments
+(inheriting `github-pages` and `copilot`), and manages `ddns`. `config/repo-management.yml`
+extends `package.yml` (inheriting its environments without its `repos:`) and adds
+`ROADMAP_PROJECT_TOKEN`:
 
 ```yaml
-# config/package.yml — ddns's config; extends gha-public.yml (no publish-token secrets).
+# config/package.yml (excerpt) — public PyPI package layer
 extends: gha-public.yml
+
+environments:
+  - name: pypi
+    deployment_branch_policy:
+      custom_branch_policies: true
+      protected_branches: false
+      patterns:
+        - {name: "v*", type: tag}
+  - name: testpypi
+    deployment_branch_policy:
+      custom_branch_policies: true
+      protected_branches: false
+      patterns:
+        - {name: "v*", type: tag}
 
 repos:
   - nivintw/ddns
 ```
 
 ```yaml
-# config/repo-management.yml (excerpt) — the control-plane repo; extends gha-public.yml
-# directly and adds ROADMAP_PROJECT_TOKEN, a secret scoped to this repo only (the fleet-wide
-# secrets come from base.yml).
-extends: gha-public.yml
+# config/repo-management.yml
+extends: package.yml
+
+secrets:
+  - {name: ROADMAP_PROJECT_TOKEN, value_from_env: ROADMAP_PROJECT_TOKEN}
 
 repos:
   - nivintw/repo-management
 ```
 
-!!! warning
-    `extends:` reads local files by relative path with no sandboxing — treat a base file
-    with exactly the same scrutiny you'd give the config that includes it. It's a full peer
-    of the file that extends it, not an inert template.
+:::caution
+`extends:` reads local files by relative path with no sandboxing — treat a base file
+with exactly the same scrutiny you'd give the config that includes it. It's a full peer
+of the file that extends it, not an inert template.
+:::
 
 ## Environment-sourced values
 
@@ -724,12 +757,13 @@ because `plan` and `apply` differ only in writes:
   it never aborts the whole diff. `apply` skips a repo with such an error and still applies
   every other repo.
 
-!!! warning
-    An env var that's **unset or empty** is a hard error, and the two are treated identically
-    on purpose: in GitHub Actions, `${{ secrets.X }}` for an unset secret expands to an empty
-    string rather than failing the expression, so a presence-only check would silently propagate
-    an empty value to every managed repo instead of failing loudly. **Where** that error
-    surfaces follows the resolution point above: for a **secret**, at `apply`, which skips that
-    repo with nothing written and exits non-zero naming it; for a **variable**, at `plan` — as a
-    `!` line that makes the plan exit non-zero while still printing every resolvable change, and
-    that `apply` then skips the repo for.
+:::caution
+An env var that's **unset or empty** is a hard error, and the two are treated identically
+on purpose: in GitHub Actions, `${{ secrets.X }}` for an unset secret expands to an empty
+string rather than failing the expression, so a presence-only check would silently propagate
+an empty value to every managed repo instead of failing loudly. **Where** that error
+surfaces follows the resolution point above: for a **secret**, at `apply`, which skips that
+repo with nothing written and exits non-zero naming it; for a **variable**, at `plan` — as a
+`!` line that makes the plan exit non-zero while still printing every resolvable change, and
+that `apply` then skips the repo for.
+:::

@@ -1,9 +1,12 @@
+---
+title: "Rulesets reference"
+description: "Branch, tag, and push repository rulesets: conditions, bypass actors, and rule types."
+---
+
 <!--
 SPDX-FileCopyrightText: © 2026 Tyler Nivin
 SPDX-License-Identifier: MIT
 -->
-
-# Rulesets reference
 
 Repository rulesets — branch, tag, or push protection rules — are declared under a config's `rulesets:` section. Each entry is matched to a live ruleset by `name` and updated to exactly the declared spec.
 
@@ -42,7 +45,7 @@ rulesets:
           strict_required_status_checks_policy: true
 ```
 
-Rulesets merge across `extends:` layers the same way as the config's other keyed lists — by `name`, same-key item replaces in place, new items append. See [composing with extends](config.md#composing-with-extends) in the config reference.
+Rulesets merge across `extends:` layers the same way as the config's other keyed lists — by `name`, same-key item replaces in place, new items append. See [composing with extends](/repo-management/config/#composing-with-extends) in the config reference.
 
 ## Tag rulesets
 
@@ -110,8 +113,9 @@ An update line in `plan` shows only what differs, as `live -> config`. Rules are
 
 Rulesets inherited from an organization or enterprise are never matched or deleted: the listing call uses `includes_parents=false`, so only rulesets defined directly on the repo are ever in scope.
 
-!!! warning
-    `rulesets:` is [add-only](config.md#add-only-sections-and-their-modes) by default: a repo-level ruleset whose name isn't in the config is left alone, and `rulesets: []` manages nothing. Under `rulesets_mode: authoritative`, any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Under either mode, a listed ruleset marked `absent: true` is deleted if it exists, and listing one name twice is a load error. Omitting the `rulesets:` key entirely leaves existing rulesets untouched whatever the mode.
+:::caution
+`rulesets:` is [add-only](/repo-management/config/#add-only-sections-and-their-modes) by default: a repo-level ruleset whose name isn't in the config is left alone, and `rulesets: []` manages nothing. Under `rulesets_mode: authoritative`, any repo-level ruleset whose name isn't in the config gets deleted, and an explicit empty list (`rulesets: []`) deletes every one of them. Under either mode, a listed ruleset marked `absent: true` is deleted if it exists, and listing one name twice is a load error. Omitting the `rulesets:` key entirely leaves existing rulesets untouched whatever the mode.
+:::
 
 ## Conditions
 
@@ -138,31 +142,33 @@ conditions:
 | `actor_slug` | string | unset | A human-readable name resolved to `actor_id` at plan time — an App slug (`Integration`), a team slug (`Team`), or a **custom** repository-role name (`RepositoryRole`). Set exactly one of `actor_id`/`actor_slug` for those types |
 | `bypass_mode` | `always` \| `pull_request` | `always` | |
 
-!!! tip "Name a bypass actor by slug, not a hidden id"
-    You rarely know an App's or team's numeric id off-hand. Give `actor_slug` instead and the
-    tool looks the id up via the GitHub API when it plans:
+:::tip[Name a bypass actor by slug, not a hidden id]
+You rarely know an App's or team's numeric id off-hand. Give `actor_slug` instead and the
+tool looks the id up via the GitHub API when it plans:
 
-    - `Integration` → the App's slug (`GET /apps/{slug}`)
-    - `Team` → the team's slug within the repo's org (`GET /orgs/{org}/teams/{slug}`)
-    - `RepositoryRole` → a **custom** repository role's name (matched case-insensitively). GitHub's
-      built-in base roles (read/triage/write/maintain/admin) have no name→id endpoint, so those
-      still need a literal `actor_id`.
+- `Integration` → the App's slug (`GET /apps/{slug}`)
+- `Team` → the team's slug within the repo's org (`GET /orgs/{org}/teams/{slug}`)
+- `RepositoryRole` → a **custom** repository role's name (matched case-insensitively). GitHub's
+  built-in base roles (read/triage/write/maintain/admin) have no name→id endpoint, so those
+  still need a literal `actor_id`.
 
-    A slug that doesn't resolve is never silently dropped: that repo's whole `rulesets` plan
-    becomes one `! [rulesets] plan: ConfigError: …` line, `plan` exits non-zero, and `apply` skips
-    the repo, while other repos and that repo's other sections still plan. A custom-role name that
-    matches more than one role once case is ignored fails the same way, rather than guessing.
+A slug that doesn't resolve is never silently dropped: that repo's whole `rulesets` plan
+becomes one `! [rulesets] plan: ConfigError: …` line, `plan` exits non-zero, and `apply` skips
+the repo, while other repos and that repo's other sections still plan. A custom-role name that
+matches more than one role once case is ignored fails the same way, rather than guessing.
 
-    A slug must be non-empty, can't contain `/` or a line break, and can't be `.` or `..`; any of
-    those is rejected when the config loads. (This keeps a slug from steering the lookup to a
-    different path.)
+A slug must be non-empty, can't contain `/` or a line break, and can't be `.` or `..`; any of
+those is rejected when the config loads. (This keeps a slug from steering the lookup to a
+different path.)
+:::
 
-!!! note
-    The `actor_type`/`actor_id` coherence is validated at config load, following GitHub's own
-    rule: "Required for Integration, RepositoryRole, Team, and User actor types. If actor_type
-    is OrganizationAdmin, actor_id is ignored. If actor_type is DeployKey, this should be null."
-    Supplying `actor_slug` satisfies the "required" half without a literal id. This model does
-    not include the `User` actor type.
+:::note
+The `actor_type`/`actor_id` coherence is validated at config load, following GitHub's own
+rule: "Required for Integration, RepositoryRole, Team, and User actor types. If actor_type
+is OrganizationAdmin, actor_id is ignored. If actor_type is DeployKey, this should be null."
+Supplying `actor_slug` satisfies the "required" half without a literal id. This model does
+not include the `User` actor type.
+:::
 
 ## Rule types
 
@@ -318,11 +324,12 @@ A branch-target rule that requests an automatic Copilot review on the PR flow. I
 | `review_on_push` | bool | `false` | Re-review when new commits are pushed |
 | `review_draft_pull_requests` | bool | `false` | Also review draft PRs |
 
-!!! note "Not supported yet"
-    A few settings in GitHub's API aren't modelled yet, and a config using one fails to load:
+:::note[Not supported yet]
+A few settings in GitHub's API aren't modelled yet, and a config using one fails to load:
 
-    - the `code_quality`, `code_coverage`, and `license_compliance_scanning` rule types
-    - the `pull_request` parameters `required_reviewers`, `dismissal_restriction`, and
-      `require_extra_approval_for_unattributed_changes`
-    - the `ignored_file_paths` parameter on `file_path_restriction` and `max_file_size`
-    - the `exempt` bypass mode and the `User` bypass actor type
+- the `code_quality`, `code_coverage`, and `license_compliance_scanning` rule types
+- the `pull_request` parameters `required_reviewers`, `dismissal_restriction`, and
+  `require_extra_approval_for_unattributed_changes`
+- the `ignored_file_paths` parameter on `file_path_restriction` and `max_file_size`
+- the `exempt` bypass mode and the `User` bypass actor type
+:::
