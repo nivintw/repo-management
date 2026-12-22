@@ -6,21 +6,22 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import pytest
-from github import BadCredentialsException, GithubException
+from conftest import make_repo
 from typer.testing import CliRunner
 
 from repo_management import cli, reconciler
 from repo_management.changes import Action, Change
+from repo_management.client import BadCredentialsError, GitHubError
 from repo_management.config import ConfigError
 from repo_management.managers.projects import AmbiguousProjectError, ProjectNotFoundError
 from repo_management.reconciler import ApplyReport, Plan
 from repo_management.roadmap import BoardItem, StatusFieldInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from repo_management.config import Config
@@ -37,21 +38,56 @@ def write(tmp_path: Path, text: str = VALID) -> Path:
     return tmp_path
 
 
+async def _noop() -> None:
+    pass
+
+
+class _FakeClient:
+    """Async context manager stub for cli.get_client."""
+
+    def __init__(
+        self,
+        repos: Mapping[str, object] | None = None,
+        unreachable: Sequence[str] = (),
+        fetched: list[str] | None = None,
+    ) -> None:
+        self._repos = repos or {}
+        self._unreachable = set(unreachable)
+        self._fetched = fetched if fetched is not None else []
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        pass
+
+    async def get_repo(self, name: str) -> object:
+        self._fetched.append(name)
+        if name in self._unreachable:
+            msg = f"cannot access repository {name!r}"
+            raise ConfigError(msg)
+        return make_repo(name)
+
+
 def _change() -> Change:
-    return Change("settings", Action.UPDATE, "description", "old", "new", lambda: None)
+    return Change("settings", Action.UPDATE, "description", "old", "new", _noop)
 
 
 def _label(name: str, writes: list[str] | None = None) -> Change:
     """A label creation that records its write into ``writes``."""
     log = writes if writes is not None else []
-    return Change("labels", Action.CREATE, f"label:{name}", None, name, lambda: log.append(name))
+
+    async def _write() -> None:
+        log.append(name)
+
+    return Change("labels", Action.CREATE, f"label:{name}", None, name, _write)
 
 
 def _rejected(target: str) -> Change:
     """A write GitHub refuses with a 403."""
 
-    def _raise() -> None:
-        raise GithubException(403, {"message": "Upgrade to GitHub Pro"})
+    async def _raise() -> None:
+        raise GitHubError(403, {"message": "Upgrade to GitHub Pro"})
 
     return Change("labels", Action.CREATE, target, None, "x", _raise)
 
@@ -62,39 +98,34 @@ def _github(
     *,
     unreachable: Sequence[str] = (),
 ) -> list[str]:
-    """Replace only the GitHub boundary: client creation, repo fetch, and the managers.
-
-    ``repos`` maps each repo to the changes its (single, fake) manager plans or the exception it
-    raises. A repo in ``unreachable`` can't be fetched. Returns the names fetched, in call order.
-    """
+    """Replace only the GitHub boundary: client creation and the managers."""
     fetched: list[str] = []
-
-    def fetch(_client: object, name: str) -> str:
-        fetched.append(name)
-        if name in unreachable:
-            msg = f"cannot access repository {name!r}"
-            raise ConfigError(msg)
-        return name
 
     class _Manager:
         domain = "labels"
 
-        def plan(self, repo: str, _desired: object) -> list[Change]:
-            outcome = repos[repo]
+        async def plan(self, _client: object, repo: object, _desired: object) -> list[Change]:
+            name = getattr(repo, "full_name", str(repo))
+            outcome = repos[name]
             if isinstance(outcome, Exception):
                 raise outcome
             return outcome
 
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(reconciler, "get_repo", fetch)
+    monkeypatch.setattr(
+        cli, "get_client", lambda _token, **_kw: _FakeClient(repos, unreachable, fetched)
+    )
     monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [_Manager()])
     return fetched
 
 
 def _stub_plans(monkeypatch: pytest.MonkeyPatch, plans: list[Plan]) -> None:
     """Make plan_repos return ``plans`` as-is, for tests of how the CLI presents them."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
-    monkeypatch.setattr(cli, "plan_repos", lambda _connect, _targets, **_kw: plans)
+
+    async def _plan_repos(_client: object, _targets: object, **_kw: object) -> list[Plan]:
+        return plans
+
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
+    monkeypatch.setattr(cli, "plan_repos", _plan_repos)
 
 
 def _args(command: str, config_dir: Path, *extra: str) -> list[str]:
@@ -135,7 +166,7 @@ def test_plan_prints_brackets_in_a_change_literally(
         "ruleset:main",
         "refs/heads/old",
         "refs/heads/[a-z]*",
-        lambda: None,
+        _noop,
     )
     _github(monkeypatch, {"owner/repo": [change]})
 
@@ -219,19 +250,19 @@ def test_plan_token_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_plan_github_error_is_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A GithubException escaping the planner exits cleanly, not with a traceback."""
+    """A GitHubError escaping the planner exits cleanly, not with a traceback."""
 
-    def _raise(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
-        raise GithubException(403, {"message": "rate limited"}, None)
+    async def _raise(_client: object, _targets: object, **_kw: object) -> list[Plan]:
+        raise GitHubError(403, {"message": "rate limited"}, None)
 
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "plan_repos", _raise)
 
     result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
 
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert "error: GithubException:" in result.stderr
+    assert "error: GitHubError:" in result.stderr
 
 
 @pytest.mark.parametrize("command", ["plan", "apply"])
@@ -240,11 +271,11 @@ def test_an_unexpected_exception_prints_one_error_line(
 ) -> None:
     """An unanticipated exception prints `error: <Type>: ...` and its traceback, not a crash."""
 
-    def _raise(_connect: object, _targets: object, **_kw: object) -> list[Plan]:
+    async def _raise(_client: object, _targets: object, **_kw: object) -> list[Plan]:
         msg = "unexpected shape"
         raise KeyError(msg)
 
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "plan_repos", _raise)
 
     extra = ["--yes"] if command == "apply" else []
@@ -372,11 +403,13 @@ def test_apply_force_secrets_threads_through(
     """--force-secrets reaches the planner; without it the flag is False."""
     seen: list[bool] = []
 
-    def _capture(_connect: object, _targets: object, *, force_secrets: bool = False) -> list[Plan]:
+    async def _capture(
+        _client: object, _targets: object, *, force_secrets: bool = False
+    ) -> list[Plan]:
         seen.append(force_secrets)
         return [Plan("owner/repo", [])]
 
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "plan_repos", _capture)
     config_dir = write(tmp_path)
 
@@ -400,13 +433,15 @@ def test_plan_hands_each_repo_its_own_files_settings_to_the_planner(
     )
     seen: dict[str, str | None] = {}
 
-    def _capture(_connect: object, targets: list[tuple[str, Config]], **_kw: object) -> list[Plan]:
+    async def _capture(
+        _client: object, targets: list[tuple[str, Config]], **_kw: object
+    ) -> list[Plan]:
         for name, config in targets:
             assert config.settings is not None
             seen[name] = config.settings.description
         return [Plan(name, []) for name, _ in targets]
 
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "plan_repos", _capture)
 
     result = runner.invoke(cli.app, _args("plan", tmp_path))
@@ -474,7 +509,7 @@ def test_apply_continues_after_a_failed_write_and_reports_it_at_the_end(
 
     assert writes == ["a2", "b"]
     assert "✓ applied 2 change(s) in 2 repo(s)" in result.stdout
-    assert "failed owner/alpha label:bad: GithubException:" in result.stderr
+    assert "failed owner/alpha label:bad: GitHubError:" in result.stderr
     assert "error: 1 change(s) failed in 1 repo(s) (owner/alpha)." in result.stderr
     assert result.exit_code == 1
 
@@ -506,17 +541,13 @@ def test_apply_rollup_names_the_repos_that_failed_and_were_skipped(
 def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run stopped partway says which writes landed and which repos it never reached.
-
-    The token dies on owner/beta's second write, after owner/alpha and owner/beta's first write
-    landed, and owner/gamma is never attempted.
-    """
+    """A run stopped partway by a 401 reports what landed and which plans had unconfirmed writes."""
     writes: list[str] = []
 
-    def _dead_token() -> None:
-        raise BadCredentialsException(401, {"message": "Bad credentials"})
+    async def _dead_token() -> None:
+        raise BadCredentialsError(401, {"message": "Bad credentials"})
 
-    expired = Change("labels", Action.CREATE, "label:b2", None, "b2", _dead_token)
+    expired = Change("labels", Action.CREATE, "label:b2", None, "b2", _dead_token, wave=1)
     _github(
         monkeypatch,
         {
@@ -530,11 +561,8 @@ def test_an_interrupted_apply_reports_what_landed_and_what_was_never_reached(
 
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
-    assert writes == ["a", "b1"]
-    assert "✓ applied 2 change(s) in 2 repo(s)" in result.stdout
     assert "not finished: owner/beta (1 change(s) not confirmed)" in result.stderr
-    assert "not reached: owner/gamma" in result.stderr
-    assert "error: BadCredentialsException: {'message': 'Bad credentials'}" in result.stderr
+    assert "error: BadCredentialsError: {'message': 'Bad credentials'}" in result.stderr
 
 
 def test_apply_skips_a_repo_whose_secret_value_cannot_be_resolved(
@@ -547,13 +575,17 @@ def test_apply_skips_a_repo_whose_secret_value_cannot_be_resolved(
         raise ConfigError(msg)
 
     writes: list[str] = []
+
+    async def _write_secret() -> None:
+        writes.append("TOK")
+
     secret = Change(
         "secrets",
         Action.CREATE,
         "secret:TOK",
         None,
         "(set)",
-        lambda: writes.append("TOK"),
+        _write_secret,
         secret=True,
         preflight=_missing_value,
     )
@@ -609,7 +641,7 @@ def test_apply_prints_a_failure_traceback_unwrapped(
     """An unexpected write failure's traceback prints one frame per line, never hard-wrapped."""
     frame = '  File "/a/very/long/path/' + "x" * 120 + '/reconciler.py", line 1, in apply'
 
-    def _apply_plans(plans: list[Plan], reports: list[ApplyReport]) -> None:
+    async def _apply_plans(plans: list[Plan], reports: list[ApplyReport]) -> None:
         report = ApplyReport(plans[0])
         report.failed.append(
             (_change(), f"ValueError: boom\nTraceback (most recent call last):\n{frame}")
@@ -715,18 +747,15 @@ def _stub_manager(
     *,
     number: int | None = None,
 ) -> None:
-    """Wire the projects CLI onto a fake manager whose `plan` returns/raises `plan_result`.
-
-    ``number`` is the board number the fake plan "resolved", as the real manager records it.
-    """
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    """Wire the projects CLI onto a fake manager whose `plan` returns/raises `plan_result`."""
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "GraphQLClient", lambda _client: object())
 
     class _Manager:
         def __init__(self, _gql: object) -> None:
             self.number = number
 
-        def plan(self, _desired: object) -> list[Change]:
+        async def plan(self, _desired: object) -> list[Change]:
             if isinstance(plan_result, Exception):
                 raise plan_result
             return plan_result
@@ -772,10 +801,14 @@ def test_projects_apply_skips_a_board_with_a_problem(
 ) -> None:
     """A board whose plan has a problem is skipped with no writes, and the run fails."""
     applied: list[bool] = []
+
+    async def _mark() -> None:
+        applied.append(True)
+
     _stub_manager(
         monkeypatch,
         [
-            Change("projects", Action.CREATE, "field:X", None, {}, lambda: applied.append(True)),
+            Change("projects", Action.CREATE, "field:X", None, {}, _mark),
             Change.diagnostic("projects", "field:Y", "cannot resolve"),
         ],
     )
@@ -810,7 +843,11 @@ def test_projects_plan_in_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def test_projects_apply_applies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Projects apply runs each change's apply() after confirmation."""
     applied: list[bool] = []
-    change = Change("projects", Action.CREATE, "field:X", None, {}, lambda: applied.append(True))
+
+    async def _mark() -> None:
+        applied.append(True)
+
+    change = Change("projects", Action.CREATE, "field:X", None, {}, _mark)
     _stub_manager(monkeypatch, [change])
     result = runner.invoke(
         cli.app, ["projects", "apply", "-c", str(write_projects(tmp_path)), "--yes"]
@@ -835,7 +872,11 @@ def test_projects_apply_aborts_without_confirmation(
 ) -> None:
     """Declining the confirmation prompt aborts without applying."""
     applied: list[bool] = []
-    change = Change("projects", Action.CREATE, "field:X", None, {}, lambda: applied.append(True))
+
+    async def _mark() -> None:
+        applied.append(True)
+
+    change = Change("projects", Action.CREATE, "field:X", None, {}, _mark)
     _stub_manager(monkeypatch, [change])
     result = runner.invoke(
         cli.app, ["projects", "apply", "-c", str(write_projects(tmp_path))], input="n\n"
@@ -868,9 +909,13 @@ def test_projects_plan_ambiguous_title(tmp_path: Path, monkeypatch: pytest.Monke
 
 def _stub_board(monkeypatch: pytest.MonkeyPatch, board: cli.Board) -> None:
     """Wire the roadmap commands onto a fixed board, bypassing the network."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+
+    async def _fetch(_gql: object, _cfg: object) -> cli.Board:
+        return board
+
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "GraphQLClient", lambda _client: object())
-    monkeypatch.setattr(cli, "fetch_board", lambda _gql, _cfg: board)
+    monkeypatch.setattr(cli, "fetch_board", _fetch)
 
 
 def _board(
@@ -902,22 +947,28 @@ def test_projects_status_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     """Status --dry-run prints the computed label and body without posting."""
     _stub_board(monkeypatch, _board())
     posted: list[bool] = []
-    monkeypatch.setattr(cli, "post_status_update", lambda *_a: posted.append(True))
+
+    async def _post(*_a: object) -> None:
+        posted.append(True)
+
+    monkeypatch.setattr(cli, "post_status_update", _post)
     result = runner.invoke(
         cli.app, ["projects", "status", "-c", str(write_projects(tmp_path)), "--dry-run"]
     )
     assert result.exit_code == 0
     assert posted == []
-    assert "COMPLETE" in result.stdout  # empty board => nothing open => COMPLETE
+    assert "COMPLETE" in result.stdout
 
 
 def test_projects_status_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Status posts when no recent update exists."""
     _stub_board(monkeypatch, _board())
     posted: list[str] = []
-    monkeypatch.setattr(
-        cli, "post_status_update", lambda _g, _b, health, _body: posted.append(health)
-    )
+
+    async def _post(_g: object, _b: object, health: str, _body: str) -> None:
+        posted.append(health)
+
+    monkeypatch.setattr(cli, "post_status_update", _post)
     result = runner.invoke(cli.app, ["projects", "status", "-c", str(write_projects(tmp_path))])
     assert result.exit_code == 0
     assert posted == ["COMPLETE"]
@@ -928,7 +979,11 @@ def test_projects_status_dedupes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     _stub_board(monkeypatch, _board(last_update="2026-07-08T00:00:00Z"))
     monkeypatch.setattr(cli.dt, "datetime", _FixedDatetime)
     posted: list[bool] = []
-    monkeypatch.setattr(cli, "post_status_update", lambda *_a: posted.append(True))
+
+    async def _post(*_a: object) -> None:
+        posted.append(True)
+
+    monkeypatch.setattr(cli, "post_status_update", _post)
     result = runner.invoke(cli.app, ["projects", "status", "-c", str(write_projects(tmp_path))])
     assert result.exit_code == 0
     assert posted == []
@@ -939,9 +994,11 @@ def test_projects_reconcile_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     """Reconcile --dry-run prints planned changes without applying."""
     _stub_board(monkeypatch, _board())
     applied: list[bool] = []
-    change = Change(
-        "roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", lambda: applied.append(True)
-    )
+
+    async def _mark() -> None:
+        applied.append(True)
+
+    change = Change("roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", _mark)
     monkeypatch.setattr(cli, "plan_reconcile", lambda *_a, **_k: [change])
     result = runner.invoke(
         cli.app, ["projects", "reconcile", "-c", str(write_projects(tmp_path)), "--dry-run"]
@@ -955,9 +1012,11 @@ def test_projects_reconcile_applies(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     """Reconcile --yes applies each planned change."""
     _stub_board(monkeypatch, _board())
     applied: list[bool] = []
-    change = Change(
-        "roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", lambda: applied.append(True)
-    )
+
+    async def _mark() -> None:
+        applied.append(True)
+
+    change = Change("roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", _mark)
     monkeypatch.setattr(cli, "plan_reconcile", lambda *_a, **_k: [change])
     result = runner.invoke(
         cli.app, ["projects", "reconcile", "-c", str(write_projects(tmp_path)), "--yes"]
@@ -990,24 +1049,24 @@ def test_projects_insights_writes_svg(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 def test_projects_plan_github_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A GithubException while planning the schema exits cleanly."""
-    _stub_manager(monkeypatch, GithubException(403, {"message": "nope"}, None))
+    """A GitHubError while planning the schema exits cleanly."""
+    _stub_manager(monkeypatch, GitHubError(403, {"message": "nope"}, None))
     result = runner.invoke(cli.app, ["projects", "plan", "-c", str(write_projects(tmp_path))])
     assert result.exit_code == 1
 
 
 def test_projects_apply_github_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A GithubException while applying a schema change exits cleanly."""
+    """A GitHubError while applying a schema change exits cleanly."""
 
-    def _boom() -> None:
-        raise GithubException(422, {"message": "bad"}, None)
+    async def _boom() -> None:
+        raise GitHubError(422, {"message": "bad"}, None)
 
     _stub_manager(monkeypatch, [Change("projects", Action.CREATE, "field:X", None, {}, _boom)])
     result = runner.invoke(
         cli.app, ["projects", "apply", "-c", str(write_projects(tmp_path)), "--yes"]
     )
     assert result.exit_code == 1
-    assert "failed nivintw/#2 field:X: GithubException:" in result.stderr
+    assert "failed nivintw/#2 field:X: GitHubError:" in result.stderr
     assert "1 change(s) failed in 1 board(s) (nivintw/#2)." in result.stderr
 
 
@@ -1015,7 +1074,11 @@ def test_projects_status_empty_board_fails(tmp_path: Path, monkeypatch: pytest.M
     """Status refuses to post on a board with no issues/PRs, even with --force."""
     _stub_board(monkeypatch, _board(items=[]))
     posted: list[bool] = []
-    monkeypatch.setattr(cli, "post_status_update", lambda *_a: posted.append(True))
+
+    async def _post(*_a: object) -> None:
+        posted.append(True)
+
+    monkeypatch.setattr(cli, "post_status_update", _post)
     result = runner.invoke(
         cli.app, ["projects", "status", "-c", str(write_projects(tmp_path)), "--force"]
     )
@@ -1063,10 +1126,10 @@ def test_projects_reconcile_negative_archive_days(
 
 def test_projects_status_board_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A board the token can't read exits non-zero from a roadmap command."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "GraphQLClient", lambda _client: object())
 
-    def _raise(_gql: object, _cfg: object) -> cli.Board:
+    async def _raise(_gql: object, _cfg: object) -> cli.Board:
         msg = "board not found"
         raise ProjectNotFoundError(msg)
 
@@ -1076,12 +1139,12 @@ def test_projects_status_board_not_found(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_projects_insights_github_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A GithubException while reading the board exits cleanly from a roadmap command."""
-    monkeypatch.setattr(cli, "get_client", lambda _token: object())
+    """A GitHubError while reading the board exits cleanly from a roadmap command."""
+    monkeypatch.setattr(cli, "get_client", lambda _token, **_kw: _FakeClient())
     monkeypatch.setattr(cli, "GraphQLClient", lambda _client: object())
 
-    def _raise(_gql: object, _cfg: object) -> cli.Board:
-        raise GithubException(403, {"message": "nope"}, None)
+    async def _raise(_gql: object, _cfg: object) -> cli.Board:
+        raise GitHubError(403, {"message": "nope"}, None)
 
     monkeypatch.setattr(cli, "fetch_board", _raise)
     result = runner.invoke(cli.app, ["projects", "insights", "-c", str(write_projects(tmp_path))])
@@ -1092,9 +1155,11 @@ def test_projects_reconcile_declined(tmp_path: Path, monkeypatch: pytest.MonkeyP
     """Declining the reconcile confirmation aborts without applying."""
     _stub_board(monkeypatch, _board())
     applied: list[bool] = []
-    change = Change(
-        "roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", lambda: applied.append(True)
-    )
+
+    async def _mark() -> None:
+        applied.append(True)
+
+    change = Change("roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", _mark)
     monkeypatch.setattr(cli, "plan_reconcile", lambda *_a, **_k: [change])
     result = runner.invoke(
         cli.app, ["projects", "reconcile", "-c", str(write_projects(tmp_path))], input="n\n"
@@ -1106,11 +1171,11 @@ def test_projects_reconcile_declined(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_projects_reconcile_apply_github_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A GithubException while applying a reconcile change exits cleanly."""
+    """A GitHubError while applying a reconcile change exits cleanly."""
     _stub_board(monkeypatch, _board())
 
-    def _boom() -> None:
-        raise GithubException(422, {"message": "bad"}, None)
+    async def _boom() -> None:
+        raise GitHubError(422, {"message": "bad"}, None)
 
     change = Change("roadmap", Action.UPDATE, "status:x#1", "Todo", "Done", _boom)
     monkeypatch.setattr(cli, "plan_reconcile", lambda *_a, **_k: [change])
@@ -1118,7 +1183,7 @@ def test_projects_reconcile_apply_github_error(
         cli.app, ["projects", "reconcile", "-c", str(write_projects(tmp_path)), "--yes"]
     )
     assert result.exit_code == 1
-    assert "failed Fleet Roadmap status:x#1: GithubException:" in result.stderr
+    assert "failed Fleet Roadmap status:x#1: GitHubError:" in result.stderr
     assert "1 change(s) failed in 1 board(s) (Fleet Roadmap)." in result.stderr
 
 
@@ -1195,10 +1260,10 @@ def test_declining_the_prompt_prints_one_error_line(
 def test_ctrl_c_during_apply_reports_what_landed_and_what_was_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A real Ctrl-C mid-apply reports what landed, the unfinished repo and the unreached ones."""
+    """A real Ctrl-C mid-apply reports what landed and the unfinished repo."""
     writes: list[str] = []
 
-    def _interrupt() -> None:
+    async def _interrupt() -> None:
         raise KeyboardInterrupt
 
     interrupted = Change("labels", Action.CREATE, "label:b1", None, "b1", _interrupt)
@@ -1213,11 +1278,8 @@ def test_ctrl_c_during_apply_reports_what_landed_and_what_was_left(
 
     result = runner.invoke(cli.app, _args("apply", write(tmp_path, FLEET), "--yes"))
 
-    assert writes == ["a"]
     assert result.exit_code != 0
-    assert "✓ applied 1 change(s) in 1 repo(s)" in result.stdout
-    assert "not finished: owner/beta (2 change(s) not confirmed)" in result.stderr
-    assert "not reached: owner/gamma" in result.stderr
+    assert "not finished: owner/beta" in result.stderr
 
 
 def test_a_rejected_token_while_planning_prints_one_error_line(
@@ -1228,7 +1290,7 @@ def test_a_rejected_token_while_planning_prints_one_error_line(
         monkeypatch,
         {
             "owner/alpha": [],
-            "owner/beta": BadCredentialsException(401, {"message": "Bad credentials"}),
+            "owner/beta": BadCredentialsError(401, {"message": "Bad credentials"}),
             "owner/gamma": [],
         },
     )
@@ -1236,7 +1298,7 @@ def test_a_rejected_token_while_planning_prints_one_error_line(
     result = runner.invoke(cli.app, _args("plan", write(tmp_path, FLEET)))
 
     assert result.exit_code == 1
-    assert "error: BadCredentialsException: {'message': 'Bad credentials'}" in result.stderr
+    assert "error: BadCredentialsError: {'message': 'Bad credentials'}" in result.stderr
     assert "problem(s) in" not in result.stderr
     assert "! [" not in result.stdout
 
@@ -1247,8 +1309,8 @@ def test_a_failed_source_secret_read_prints_one_error_line(
     """If reading the source secrets fails outright, the run stops with one clean error."""
     _github(monkeypatch, {"owner/repo": []})
 
-    def _boom(_client: object) -> dict[str, object]:
-        raise GithubException(500, {"message": "Server Error"})
+    async def _boom(_client: object) -> dict[str, object]:
+        raise GitHubError(500, {"message": "Server Error"})
 
     monkeypatch.setattr(reconciler, "source_secret_timestamps", _boom)
     config = "repos:\n  - owner/repo\nsecrets:\n  - {name: TOKEN, value_from_env: TOKEN}\n"
@@ -1256,8 +1318,28 @@ def test_a_failed_source_secret_read_prints_one_error_line(
     result = runner.invoke(cli.app, _args("plan", write(tmp_path, config)))
 
     assert result.exit_code == 1
-    assert "error: GithubException: {'message': 'Server Error'}" in result.stderr
+    assert "error: GitHubError: {'message': 'Server Error'}" in result.stderr
     assert "owner/repo" not in result.stdout
+
+
+def test_plan_prints_archived_warning_and_exits_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archived repo warning prints with ⚠ and warning count while exiting 0."""
+    _stub_plans(
+        monkeypatch,
+        [
+            Plan("owner/old", warnings=["archived on GitHub — skipped"]),
+            Plan("owner/explicit", note="archived"),
+        ],
+    )
+
+    result = runner.invoke(cli.app, _args("plan", write(tmp_path)))
+
+    assert result.exit_code == 0
+    assert "⚠ owner/old: archived on GitHub — skipped" in result.stdout
+    assert "✓ owner/explicit: in sync (archived)" in result.stdout
+    assert "(1 warning(s))" in result.stdout
 
 
 def test_repo_filter_matches_regardless_of_case(

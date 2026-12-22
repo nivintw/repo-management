@@ -1,31 +1,41 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Tests for the reconciliation engine."""
+"""Tests for the async reconciliation engine: concurrency, repo creation, archived repos, waves."""
 
 from __future__ import annotations
 
-import subprocess
-import sys
-import threading
-import time
-from collections.abc import Callable
+import asyncio
 from datetime import UTC, datetime
-from typing import NoReturn
-from unittest.mock import MagicMock
 
 import pytest
-from conftest import make_environment, make_secret
-from github import BadCredentialsException, Github, GithubException
+from conftest import (
+    FakeGitHub,
+    make_environment_item,
+    make_public_key,
+    make_repo,
+    make_repo_payload,
+    make_secret_item,
+)
 
 from repo_management import reconciler
-from repo_management.changes import Action, Change
-from repo_management.config import ConfigError, Environment, Secret, Settings, SharedConfig
+from repo_management.changes import WAVE_ARCHIVE, WAVE_FOLLOW_UP, Action, Change
+from repo_management.client import BadCredentialsError, GitHubError
+from repo_management.config import (
+    ConfigError,
+    Environment,
+    Label,
+    Secret,
+    Settings,
+    SharedConfig,
+    Variable,
+)
 from repo_management.managers import build_managers
 from repo_management.reconciler import (
     ApplyReport,
     Plan,
     apply_plans,
+    describe_failure,
     plan_repo,
     plan_repos,
     preflight_plan,
@@ -55,675 +65,435 @@ def test_build_managers_registers_every_domain() -> None:
     }
 
 
-def test_plan_repo_aggregates_managers(repo: MagicMock) -> None:
-    """plan_repo collects changes from every manager that has work."""
-    repo.description = "old"
-    repo.get_topics.return_value = []
+async def test_plan_repo_aggregates_managers_concurrently(fake_gh: FakeGitHub) -> None:
+    """plan_repo runs all managers concurrently and collects changes."""
+    repo = make_repo(description="old", topics=[])
     desired = SharedConfig(settings=Settings(description="new", topics=["x"]))
 
-    changes = plan_repo(repo, desired)
+    changes = await plan_repo(fake_gh.client, repo, desired)
 
-    targets = {c.target for c in changes}
-    assert "settings" in targets
-    assert "topics" in targets
+    assert {c.target for c in changes} == {"settings", "topics"}
 
 
-def test_plan_repo_force_secrets_repushes(repo: MagicMock) -> None:
-    """force_secrets threads through build_managers so existing secrets are re-pushed."""
-    repo.get_secrets.return_value = [make_secret("EXISTING")]
-    desired = SharedConfig(secrets=[Secret(name="EXISTING", value="v")])
-
-    assert plan_repo(repo, desired) == []
-    assert [c.action for c in plan_repo(repo, desired, force_secrets=True)] == [Action.UPDATE]
-
-
-def test_plan_repo_force_secrets_reaches_environment_secrets(repo: MagicMock) -> None:
-    """force_secrets also reaches an existing environment's secrets through build_managers."""
-    env = make_environment("prod")
-    env.get_secrets.return_value = [make_secret("EXISTING")]
-    repo.get_environments.return_value = [env]
-    desired = SharedConfig(
-        environments=[Environment(name="prod", secrets=[Secret(name="EXISTING", value="v")])]
-    )
-
-    assert plan_repo(repo, desired) == []
-    changes = plan_repo(repo, desired, force_secrets=True)
-    assert [(c.action, c.target) for c in changes] == [
-        (Action.UPDATE, "environment:prod:secret:EXISTING")
-    ]
-
-
-@pytest.mark.parametrize(("source_day", "repushed"), [(2, True), (1, False)])
-def test_plan_repo_source_timestamps_reach_environment_secrets(
-    repo: MagicMock, monkeypatch: pytest.MonkeyPatch, source_day: int, *, repushed: bool
+async def test_plan_repo_force_and_source_timestamps_reach_secrets_and_envs(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Through build_managers, a newer source re-pushes an environment secret; equal doesn't."""
+    """force_secrets and source_secrets propagate to both repo and environment secrets."""
     monkeypatch.setenv("TOK_SRC", "v")
-    env = make_environment("prod")
-    env.get_secrets.return_value = [make_secret("TOK", datetime(2026, 6, 1, tzinfo=UTC))]
-    repo.get_environments.return_value = [env]
+    old = datetime(2026, 6, 1, tzinfo=UTC)
+    newer = datetime(2026, 6, 2, tzinfo=UTC)
+    fake_gh.on(
+        "GET", "/repos/org/repo/actions/secrets", {"secrets": [make_secret_item("TOK", old)]}
+    )
+    fake_gh.on(
+        "GET", "/repos/org/repo/environments", {"environments": [make_environment_item("prod")]}
+    )
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/environments/prod/secrets",
+        {"secrets": [make_secret_item("TOK", old)]},
+    )
     desired = SharedConfig(
+        secrets=[Secret(name="TOK", value_from_env="TOK_SRC")],
         environments=[
             Environment(name="prod", secrets=[Secret(name="TOK", value_from_env="TOK_SRC")])
-        ]
+        ],
     )
-    stamps = {"TOK_SRC": datetime(2026, 6, source_day, tzinfo=UTC)}
 
-    changes = plan_repo(repo, desired, source_secrets=stamps)
+    assert await plan_repo(fake_gh.client, make_repo(), desired) == []
+    forced = await plan_repo(fake_gh.client, make_repo(), desired, force_secrets=True)
+    assert {(c.action, c.target) for c in forced} == {
+        (Action.UPDATE, "secret:TOK"),
+        (Action.UPDATE, "environment:prod:secret:TOK"),
+    }
 
-    assert [c.action for c in changes] == ([Action.UPDATE] if repushed else [])
-
-
-def _fake_manager(domain: str, outcome: list[Change] | Exception) -> Callable[[], MagicMock]:
-    """A manager stand-in whose plan() returns ``outcome`` or raises it."""
-
-    def build() -> MagicMock:
-        manager = MagicMock(domain=domain)
-        if isinstance(outcome, Exception):
-            manager.plan.side_effect = outcome
-        else:
-            manager.plan.return_value = outcome
-        return manager
-
-    return build
+    dated = await plan_repo(fake_gh.client, make_repo(), desired, source_secrets={"TOK_SRC": newer})
+    assert {(c.action, c.target) for c in dated} == {
+        (Action.UPDATE, "secret:TOK"),
+        (Action.UPDATE, "environment:prod:secret:TOK"),
+    }
 
 
-def _label_change(name: str, writes: list[str] | None = None) -> Change:
-    log = writes if writes is not None else []
-    return Change("labels", Action.CREATE, f"label:{name}", None, name, lambda: log.append(name))
-
-
-def _use_managers(monkeypatch: pytest.MonkeyPatch, *builders: Callable[[], MagicMock]) -> None:
-    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [build() for build in builders])
-
-
-def _targets(*names: str) -> list[tuple[str, SharedConfig]]:
-    return [(name, SharedConfig()) for name in names]
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        GithubException(403, {"message": "Upgrade required"}),
-        ValueError("no bypass actor 'platform'"),
-        KeyError("missing"),
-        TypeError("expected a file"),
-    ],
-    ids=lambda exc: type(exc).__name__,
-)
-def test_plan_repos_isolates_a_failing_manager(
-    monkeypatch: pytest.MonkeyPatch, failure: Exception
+async def test_plan_repos_isolates_failing_manager(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A manager that raises yields a diagnostic for its domain while the others still plan."""
-    _use_managers(
-        monkeypatch,
-        _fake_manager("labels", [_label_change("bug")]),
-        _fake_manager("rulesets", failure),
-        _fake_manager(
-            "webhooks", [Change("webhooks", Action.CREATE, "webhook:x", None, "x", lambda: None)]
+    """A failing manager produces a diagnostic for its domain while sibling managers succeed."""
+    fake_gh.on("GET", "/repos/org/r", make_repo_payload("org/r"))
+
+    async def _noop() -> None:
+        pass
+
+    class _Good:
+        domain = "labels"
+
+        async def plan(self, *_args: object) -> list[Change]:
+            return [Change("labels", Action.CREATE, "label:bug", None, "bug", _noop)]
+
+    class _Bad:
+        domain = "rulesets"
+
+        async def plan(self, *_args: object) -> list[Change]:
+            raise GitHubError(403, {"message": "Upgrade required"})
+
+    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [_Good(), _Bad()])
+
+    [plan] = await plan_repos(fake_gh.client, [("org/r", SharedConfig())])
+    assert [c.target for c in plan.actionable] == ["label:bug"]
+    assert len(plan.problems) == 1
+    assert plan.problems[0].domain == "rulesets"
+    assert "Upgrade required" in (plan.problems[0].error or "")
+
+
+async def test_plan_repos_401_is_fleet_fatal(fake_gh: FakeGitHub) -> None:
+    """A 401 BadCredentialsError aborts plan_repos immediately rather than becoming a diagnostic."""
+    fake_gh.on("GET", "/repos/org/r", {"message": "Bad credentials"}, status=401)
+    with pytest.raises(BadCredentialsError):
+        await plan_repos(fake_gh.client, [("org/r", SharedConfig())])
+
+
+async def test_plan_repos_non_404_repo_error_becomes_diagnostic(fake_gh: FakeGitHub) -> None:
+    """A 403 permission error fetching a repo becomes a diagnostic while other repos plan."""
+    fake_gh.on("GET", "/repos/org/denied", {"message": "Forbidden"}, status=403)
+    fake_gh.on("GET", "/repos/org/ok", make_repo_payload("org/ok"))
+
+    plans = await plan_repos(
+        fake_gh.client,
+        [("org/denied", SharedConfig()), ("org/ok", SharedConfig())],
+    )
+    assert len(plans[0].problems) == 1
+    assert plans[1].changes == []
+
+
+async def test_missing_repo_plans_create_and_applies_full_reconcile(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 404 repo plans create, preflights secrets, creates the repo, and reconciles sections."""
+    monkeypatch.setenv("API_TOK", "secret-val")
+    _, pub_payload = make_public_key()
+    fake_gh.on("GET", "/users/org", {"login": "org", "type": "Organization"})
+    fake_gh.on(
+        "POST",
+        "/orgs/org/repos",
+        make_repo_payload(
+            "org/new-svc",
+            is_org=True,
+            size=0,
+            private=True,
+            description="brand new",
+            default_branch="main",
         ),
+        status=201,
     )
-    monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
+    fake_gh.on("GET", "/repos/org/new-svc/labels", [])
+    fake_gh.on("POST", "/repos/org/new-svc/labels", {}, status=201)
+    fake_gh.on("GET", "/repos/org/new-svc/actions/secrets", {"secrets": []})
+    fake_gh.on("GET", "/repos/org/new-svc/actions/secrets/public-key", pub_payload)
+    fake_gh.on("PUT", "/repos/org/new-svc/actions/secrets/API_TOK", None, status=201)
 
-    (plan,) = plan_repos(MagicMock, _targets("o/a"))
-
-    assert [c.target for c in plan.actionable] == ["label:bug", "webhook:x"]
-    (problem,) = plan.problems
-    assert problem.domain == "rulesets"
-    assert type(failure).__name__ in str(problem.error)
-    assert problem.describe().startswith("! [rulesets]")
-
-
-def test_plan_repos_isolates_a_repo_that_cannot_be_fetched(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A repo whose fetch fails gets a [repo] diagnostic; repos before and after plan normally."""
-
-    def fetch(_client: object, name: str) -> str:
-        if name == "o/gone":
-            msg = f"cannot access repository {name!r}"
-            raise ConfigError(msg)
-        return name
-
-    _use_managers(monkeypatch, _fake_manager("labels", [_label_change("bug")]))
-    monkeypatch.setattr(reconciler, "get_repo", fetch)
-
-    plans = plan_repos(MagicMock, _targets("o/first", "o/gone", "o/last"))
-
-    assert [plan.title for plan in plans] == ["o/first", "o/gone", "o/last"]
-    assert [bool(plan.problems) for plan in plans] == [False, True, False]
-    assert [len(plan.actionable) for plan in plans] == [1, 0, 1]
-    (problem,) = plans[1].problems
-    assert problem.domain == "repo"
-    assert "o/gone" in str(problem.error)
-
-
-def test_plan_repos_returns_plans_in_target_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Plans come back in target order even when later repos finish first."""
-
-    def fetch(_client: object, name: str) -> str:
-        if name == "o/slow":
-            time.sleep(0.2)
-        return name
-
-    monkeypatch.setattr(reconciler, "get_repo", fetch)
-    monkeypatch.setattr(reconciler, "plan_repo", lambda repo, *_a, **_kw: [_label_change(repo)])
-    names = ["o/slow", "o/b", "o/c", "o/d"]
-
-    plans = plan_repos(MagicMock, _targets(*names))
-
-    assert [plan.title for plan in plans] == names
-    assert [plan.changes[0].target for plan in plans] == [f"label:{n}" for n in names]
-
-
-def test_plan_repos_gives_each_worker_thread_its_own_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Every thread that plans uses a client from connect() that no other thread touches."""
-    lock = threading.Lock()
-    created: list[Github] = []
-    used_by: dict[int, set[int]] = {}
-    gate = threading.Barrier(2, timeout=5)
-
-    def connect() -> Github:
-        client = MagicMock()
-        with lock:
-            created.append(client)
-        return client
-
-    def fetch(client: object, name: str) -> str:
-        with lock:
-            used_by.setdefault(threading.get_ident(), set()).add(id(client))
-        if name in {"o/a", "o/b"}:
-            gate.wait()  # forces two repos onto two different threads at once
-        return name
-
-    _use_managers(monkeypatch)
-    monkeypatch.setattr(reconciler, "get_repo", fetch)
-
-    plans = plan_repos(connect, _targets("o/a", "o/b", "o/c", "o/d"))
-
-    assert [plan.title for plan in plans] == ["o/a", "o/b", "o/c", "o/d"]
-    assert len(used_by) >= 2
-    assert all(len(clients) == 1 for clients in used_by.values())
-    assert len(created) == len(used_by)
-    assert len({client for clients in used_by.values() for client in clients}) == len(created)
-
-
-def test_plan_repos_lets_a_rejected_token_escape(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A rejected token ends the run instead of becoming a per-repo diagnostic."""
-
-    def fetch(_client: object, _name: str) -> str:
-        raise BadCredentialsException(401, {"message": "Bad credentials"})
-
-    monkeypatch.setattr(reconciler, "get_repo", fetch)
-
-    with pytest.raises(BadCredentialsException):
-        plan_repos(MagicMock, _targets("o/a", "o/b"))
-
-
-def test_plan_repos_lets_a_rejected_token_escape_from_a_manager(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A rejected token raised mid-plan is not downgraded to a manager diagnostic."""
-    _use_managers(
-        monkeypatch,
-        _fake_manager("labels", BadCredentialsException(401, {"message": "Bad credentials"})),
-    )
-    monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
-
-    with pytest.raises(BadCredentialsException):
-        plan_repos(MagicMock, _targets("o/a"))
-
-
-def _capture_source_secrets(monkeypatch: pytest.MonkeyPatch, fetched: MagicMock) -> list[object]:
-    """Stub the GitHub boundary and capture the source secrets each repo's plan receives."""
-    monkeypatch.setattr(reconciler, "source_secret_timestamps", fetched)
-    monkeypatch.setattr(reconciler, "get_repo", lambda _client, name: name)
-    seen: list[object] = []
-    monkeypatch.setattr(
-        reconciler,
-        "plan_repo",
-        lambda _repo, _cfg, *, source_secrets=None, **_: seen.append(source_secrets) or [],
-    )
-    return seen
-
-
-def test_plan_repos_reads_source_secret_timestamps_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The source secret timestamps are read once and shared by every repo's plan."""
-    stamps = {"TOKEN_SRC": datetime(2026, 6, 1, tzinfo=UTC)}
-    fetched = MagicMock(return_value=stamps)
-    seen = _capture_source_secrets(monkeypatch, fetched)
-    config = SharedConfig(secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
-
-    plan_repos(MagicMock, [("o/r1", config), ("o/r2", config)])
-
-    fetched.assert_called_once()
-    assert seen == [stamps, stamps]
-
-
-def test_plan_repos_reads_source_timestamps_for_environment_secrets(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An env-sourced environment secret alone is enough to read the source timestamps."""
-    fetched = MagicMock(return_value={})
-    _capture_source_secrets(monkeypatch, fetched)
-    config = SharedConfig(
-        environments=[
-            Environment(name="prod", secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
-        ],
+    desired = SharedConfig(
+        settings=Settings(private=True, description="brand new", default_branch="main"),
+        labels=[Label(name="bug", color="d73a49")],
+        secrets=[Secret(name="API_TOK", value_from_env="API_TOK")],
     )
 
-    plan_repos(MagicMock, [("o/r1", config)])
+    [plan] = await plan_repos(fake_gh.client, [("org/new-svc", desired)])
 
-    fetched.assert_called_once()
-
-
-def test_plan_repos_skips_source_read_when_nothing_would_use_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Inline-only secrets, or --force-secrets, mean no source-timestamp read."""
-    fetched = MagicMock(return_value={})
-    seen = _capture_source_secrets(monkeypatch, fetched)
-    inline = SharedConfig(secrets=[Secret(name="T", value="literal")])
-    env_sourced = SharedConfig(secrets=[Secret(name="T", value_from_env="TOKEN_SRC")])
-
-    plan_repos(MagicMock, [("o/r1", inline)])
-    plan_repos(MagicMock, [("o/r1", env_sourced)], force_secrets=True)
-
-    fetched.assert_not_called()
-    assert seen == [{}, {}]
-
-
-def test_apply_plan_invokes_each_change() -> None:
-    """apply_plans calls apply() on every change in order."""
-    calls: list[str] = []
-    plan = Plan(
-        "o/r",
-        [
-            Change("x", Action.CREATE, "a", None, None, lambda: calls.append("a")),
-            Change("x", Action.UPDATE, "b", None, None, lambda: calls.append("b")),
-        ],
-    )
-    apply_plans([plan], [])
-    assert calls == ["a", "b"]
-
-
-class _NeverApply(BaseException):
-    """Raised by a test diagnostic's apply; a ``BaseException`` so apply_plans can't absorb it."""
-
-
-def _diagnostic(target: str) -> Change:
-    def _raise() -> None:
-        msg = "a diagnostic must never be applied"
-        raise _NeverApply(msg)
-
-    return Change("variables", Action.UPDATE, target, None, None, _raise, error="value unset")
-
-
-def test_repo_plan_partitions_actionable_and_problems() -> None:
-    """actionable/problems split real changes from unresolved-value diagnostics."""
-    good = Change("settings", Action.UPDATE, "description", "old", "new", lambda: None)
-    bad = _diagnostic("variable:REGION")
-    plan = Plan("o/r", [good, bad])
-
-    assert plan.actionable == [good]
-    assert plan.problems == [bad]
-
-
-def test_apply_plan_skips_diagnostics() -> None:
-    """apply_plans applies actionable changes and never attempts a diagnostic."""
-    calls: list[str] = []
-    good = Change("x", Action.CREATE, "a", None, None, lambda: calls.append("a"))
-    reports: list[ApplyReport] = []
-    apply_plans([Plan("o/r", [good, _diagnostic("variable:X")])], reports)
-    report = reports[0]
-    assert calls == ["a"]
-    assert report.failed == []
-
-
-def _raiser(exc: Exception) -> Callable[..., NoReturn]:
-    """A callable that raises ``exc`` whatever it's handed."""
-
-    def _raise(*_args: object, **_kwargs: object) -> NoReturn:
-        raise exc
-
-    return _raise
-
-
-def test_plan_repo_isolates_a_failing_manager(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One manager's plan() blowing up costs its own domain, not the other managers'."""
-    ok = MagicMock(domain="labels")
-    ok.plan.return_value = [Change("labels", Action.CREATE, "label:bug", None, "bug", lambda: None)]
-    broken = MagicMock(domain="rulesets")
-    broken.plan.side_effect = GithubException(403, {"message": "Upgrade required"})
-    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [broken, ok])
-
-    changes = plan_repo(MagicMock(), SharedConfig())
-
-    # The healthy domain still planned...
-    assert [change.target for change in changes if not change.unresolved] == ["label:bug"]
-    # ...and the broken one degraded to a diagnostic naming its own domain and its type.
-    (problem,) = [change for change in changes if change.unresolved]
-    assert problem.domain == "rulesets"
-    assert "GithubException" in str(problem.error)
-
-
-def test_plan_repo_isolates_an_unexpected_exception_type(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A ValueError from a manager becomes a diagnostic that keeps its traceback."""
-    broken = MagicMock(domain="rulesets")
-    broken.plan.side_effect = ValueError("no bypass actor 'platform'")
-    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [broken])
-
-    (problem,) = plan_repo(MagicMock(), SharedConfig())
-
-    assert problem.unresolved
-    assert "ValueError" in str(problem.error)
-    assert "Traceback" in str(problem.error)
-
-
-def test_plan_repo_keeps_an_expected_failure_to_one_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An anticipated failure is fully described by its message, so it carries no traceback."""
-    broken = MagicMock(domain="pages")
-    broken.plan.side_effect = ConfigError("cannot access repository 'o/gone'")
-    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [broken])
-
-    (problem,) = plan_repo(MagicMock(), SharedConfig())
-
-    assert "ConfigError" in str(problem.error)
-    assert "Traceback" not in str(problem.error)
-
-
-def test_apply_plan_isolates_a_failing_change() -> None:
-    """A failed write costs its own change; the repo's remaining changes still apply."""
-    calls: list[str] = []
-    plan = Plan(
-        "o/r",
-        [
-            Change("labels", Action.CREATE, "label:a", None, None, lambda: calls.append("a")),
-            Change(
-                "webhooks",
-                Action.CREATE,
-                "webhook:x",
-                None,
-                None,
-                _raiser(GithubException(403, {"message": "Must have admin rights"})),
-            ),
-            Change("labels", Action.CREATE, "label:b", None, None, lambda: calls.append("b")),
-        ],
-    )
+    assert len(plan.actionable) == 1
+    assert plan.problems == []
+    change = plan.actionable[0]
+    assert (change.domain, change.action, change.target) == ("repo", Action.CREATE, "org/new-svc")
+    assert change.after == {
+        "visibility": "private",
+        "sections": ["settings", "labels", "secrets"],
+        "description": "brand new",
+    }
+    assert preflight_plan(plan) is None
 
     reports: list[ApplyReport] = []
-    apply_plans([plan], reports)
-    report = reports[0]
-
-    # The webhooks 403 says nothing about labels, so both label writes still ran.
-    assert calls == ["a", "b"]
-    assert report.failed
-    assert [change.target for change in report.applied] == ["label:a", "label:b"]
-    (failed, error) = report.failed[0]
-    assert failed.target == "webhook:x"
-    assert "GithubException" in error
+    await apply_plans([plan], reports)
+    assert len(reports[0].applied) == 1
+    assert reports[0].failed == []
+    assert len(fake_gh.calls_to("POST", "/orgs/org/repos")) == 1
+    assert len(fake_gh.calls_to("POST", "/repos/org/new-svc/labels")) == 1
+    assert len(fake_gh.calls_to("PUT", "/repos/org/new-svc/actions/secrets/API_TOK")) == 1
 
 
-def test_apply_plan_reports_a_clean_run() -> None:
-    """Every change applying cleanly reports ok with each change recorded."""
-    plan = Plan("o/r", [Change("labels", Action.CREATE, "label:a", None, None, lambda: None)])
+async def test_missing_repo_preflight_blocks_creation_when_secret_unset(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing secret env var fails preflight before any repo creation happens."""
+    monkeypatch.delenv("MISSING_SECRET", raising=False)
+    desired = SharedConfig(secrets=[Secret(name="TOK", value_from_env="MISSING_SECRET")])
 
-    reports: list[ApplyReport] = []
-    apply_plans([plan], reports)
-    report = reports[0]
-
-    assert report.failed == []
-    assert report.plan.title == "o/r"
-    assert [change.target for change in report.applied] == ["label:a"]
-
-
-def test_preflight_isolates_a_non_config_error() -> None:
-    """A preflight raising something other than ConfigError holds back its plan with a traceback."""
-    change = Change(
-        "secrets",
-        Action.CREATE,
-        "secret:TOK",
-        None,
-        None,
-        lambda: None,
-        preflight=_raiser(ValueError("resolver blew up")),
-    )
-
-    reason = preflight_plan(Plan("o/r", [change]))
-
+    [plan] = await plan_repos(fake_gh.client, [("org/new-svc", desired)])
+    reason = preflight_plan(plan)
     assert reason is not None
-    assert "ValueError" in reason
-    assert "Traceback" in reason
+    assert "MISSING_SECRET" in reason
 
 
-def test_preflight_reports_an_expected_failure_without_a_traceback() -> None:
-    """A missing env var is fully described by its message, so it stays a one-liner."""
-    change = Change(
-        "secrets",
-        Action.CREATE,
-        "secret:TOK",
-        None,
-        None,
-        lambda: None,
-        preflight=_raiser(ConfigError("environment variable 'TOK_SRC' is not set or is empty")),
-    )
-
-    reason = preflight_plan(Plan("o/r", [change]))
-
-    assert reason is not None
-    assert "TOK_SRC" in reason
-    assert "Traceback" not in reason
-
-
-def test_preflight_holds_back_a_plan_carrying_problems() -> None:
-    """A plan with any diagnostic is held back before its payloads are even resolved."""
-    resolved: list[str] = []
-    change = Change(
-        "secrets",
-        Action.CREATE,
-        "secret:TOK",
-        None,
-        None,
-        lambda: None,
-        preflight=lambda: resolved.append("TOK"),
-    )
-
-    reason = preflight_plan(Plan("o/r", [change, _diagnostic("variable:X")]))
-
-    assert reason is not None
-    assert "problem(s)" in reason
-    assert resolved == []  # held back before any payload resolution
-
-
-def test_preflight_clears_a_healthy_plan() -> None:
-    """A plan whose payloads all resolve is cleared to write."""
-    resolved: list[str] = []
-    change = Change(
-        "secrets",
-        Action.CREATE,
-        "secret:TOK",
-        None,
-        None,
-        lambda: None,
-        preflight=lambda: resolved.append("TOK"),
-    )
-
-    assert preflight_plan(Plan("o/r", [change])) is None
-    assert resolved == ["TOK"]
-
-
-def test_apply_plan_keeps_the_traceback_for_an_unanticipated_write_failure() -> None:
-    """A change whose apply() raises an unexpected type keeps its traceback in the report.
-
-    The write path deserves the same treatment as the plan path: a TypeError mid-apply is a bug
-    in this tool, and flattening it to one line would cost the stack trace that explains it.
-    """
-    plan = Plan(
-        "o/r",
-        [
-            Change("labels", Action.CREATE, "label:a", None, None, _raiser(TypeError("nope"))),
-            Change(
-                "webhooks",
-                Action.CREATE,
-                "webhook:x",
-                None,
-                None,
-                _raiser(GithubException(403, {"message": "Must have admin rights"})),
-            ),
-        ],
-    )
-
-    reports: list[ApplyReport] = []
-    apply_plans([plan], reports)
-    report = reports[0]
-
-    errors = {change.target: error for change, error in report.failed}
-    assert "Traceback" in errors["label:a"]  # unanticipated -> keeps the stack
-    assert "Traceback" not in errors["webhook:x"]  # anticipated -> one line
-    assert "Must have admin rights" in errors["webhook:x"]  # the API's own message, not the repr
-
-
-def test_apply_plan_attempts_every_change_after_a_failure() -> None:
-    """A rejected write costs only itself; every other change still runs.
-
-    Changes are independent, so a failure must stop neither a later change in the same section
-    nor one in another section.
-    """
-    applied: list[str] = []
-    plan = Plan(
-        "o/r",
-        [
-            Change(
-                "rulesets",
-                Action.CREATE,
-                "ruleset:new",
-                None,
-                None,
-                _raiser(GithubException(422, {"message": "Upgrade to GitHub Team"})),
-            ),
-            Change(
-                "rulesets",
-                Action.DELETE,
-                "ruleset:old",
-                None,
-                None,
-                lambda: applied.append("ruleset:old"),
-            ),
-            Change("labels", Action.CREATE, "label:a", None, None, lambda: applied.append("a")),
-        ],
-    )
-
-    reports: list[ApplyReport] = []
-    apply_plans([plan], reports)
-    report = reports[0]
-
-    assert applied == ["ruleset:old", "a"]  # same section and other section both still ran
-    assert [change.target for change in report.applied] == ["ruleset:old", "label:a"]
-    assert [change.target for change, _ in report.failed] == ["ruleset:new"]
-
-
-def test_apply_plan_lets_a_fleet_fatal_condition_escape() -> None:
-    """A rejected token mid-apply ends the run; it must not be recorded as one failed change.
-
-    It won't fix itself, so isolating it would only repeat the same failure for every remaining
-    change in every remaining repository.
-    """
-    plan = Plan(
-        "o/r",
-        [
-            Change(
-                "labels",
-                Action.CREATE,
-                "label:a",
-                None,
-                None,
-                _raiser(BadCredentialsException(401, {"message": "Bad credentials"})),
-            )
-        ],
-    )
-
-    with pytest.raises(BadCredentialsException):
-        apply_plans([plan], [])
-
-
-def test_plan_repo_lets_a_fleet_fatal_condition_escape(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Same contract on the plan side: a rejected token is the run's problem, not a domain's."""
-    broken = MagicMock(domain="rulesets")
-    broken.plan.side_effect = BadCredentialsException(401, {"message": "Bad credentials"})
-    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [broken])
-
-    with pytest.raises(BadCredentialsException):
-        plan_repo(MagicMock(), SharedConfig())
-
-
-def test_preflight_lets_a_fleet_fatal_condition_escape() -> None:
-    """A rejected token raised by a preflight ends the run instead of holding back one plan."""
-    change = Change(
-        "secrets",
-        Action.CREATE,
-        "secret:TOK",
-        None,
-        None,
-        lambda: None,
-        preflight=_raiser(BadCredentialsException(401, {"message": "Bad credentials"})),
-    )
-
-    with pytest.raises(BadCredentialsException):
-        preflight_plan(Plan("o/r", [change]))
-
-
-def test_plan_repos_raises_a_rejected_token_without_waiting_on_earlier_repos(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_missing_repo_flags_unresolved_variable_at_plan_time(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A rejected token from a later repo surfaces while an earlier repo is still being planned."""
-    release = threading.Event()
+    """An unresolvable variable emits a diagnostic right at plan time for a missing repo."""
+    monkeypatch.delenv("MISSING_VAR", raising=False)
+    desired = SharedConfig(variables=[Variable(name="REGION", value_from_env="MISSING_VAR")])
 
-    def fetch(_client: object, name: str) -> str:
-        if name == "o/slow":
-            release.wait(timeout=5)
-        else:
-            raise BadCredentialsException(401, {"message": "Bad credentials"})
-        return name
-
-    monkeypatch.setattr(reconciler, "get_repo", fetch)
-    monkeypatch.setattr(reconciler, "build_managers", lambda **_kw: [])
-
-    started = time.monotonic()
-    with pytest.raises(BadCredentialsException):
-        plan_repos(MagicMock, _targets("o/slow", "o/bad"))
-    elapsed = time.monotonic() - started
-    release.set()
-
-    assert elapsed < 2
+    [plan] = await plan_repos(fake_gh.client, [("org/new-svc", desired)])
+    assert len(plan.problems) == 1
+    assert plan.problems[0].target == "variable:REGION"
 
 
-def test_a_worker_stuck_retrying_does_not_keep_the_process_alive() -> None:
-    """A rejected token in one repo lets the process exit though another repo never finishes."""
-    script = """
-import subprocess
-import sys
-import threading
-from github import BadCredentialsException
-from repo_management import reconciler
-from repo_management.config import SharedConfig
-
-def fetch(_client, name):
-    if name == "o/stuck":
-        threading.Event().wait()  # a request that never comes back
-    raise BadCredentialsException(401, {"message": "Bad credentials"})
-
-reconciler.get_repo = fetch
-reconciler.build_managers = lambda **_kw: []
-try:
-    reconciler.plan_repos(object, [("o/stuck", SharedConfig()), ("o/bad", SharedConfig())])
-except BadCredentialsException:
-    print("raised")
-"""
-    result = subprocess.run(  # noqa: S603 - runs this interpreter on a literal script
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=20, check=False
+async def test_archived_repo_unmanaged_warns_and_skips_with_zero_extra_calls(
+    fake_gh: FakeGitHub,
+) -> None:
+    """An archived repo with settings.archived unset warns and skips all managers cleanly."""
+    fake_gh.on("GET", "/repos/org/old", make_repo_payload("org/old", archived=True))
+    desired = SharedConfig(
+        settings=Settings(description="ignored"),
+        labels=[Label(name="bug", color="d73a49")],
     )
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "raised"
+    [plan] = await plan_repos(fake_gh.client, [("org/old", desired)])
+
+    assert plan.changes == []
+    assert plan.problems == []
+    assert len(plan.warnings) == 1
+    assert "archived on GitHub" in plan.warnings[0]
+    assert [c.path for c in fake_gh.calls] == ["/repos/org/old"]
+
+
+async def test_archived_repo_explicitly_archived_true_is_in_sync_without_warning(
+    fake_gh: FakeGitHub,
+) -> None:
+    """An archived repo with settings.archived: true reports in sync (archived) with no warning."""
+    fake_gh.on("GET", "/repos/org/old", make_repo_payload("org/old", archived=True))
+    desired = SharedConfig(
+        settings=Settings(archived=True),
+        labels=[Label(name="bug", color="d73a49")],
+    )
+
+    [plan] = await plan_repos(fake_gh.client, [("org/old", desired)])
+
+    assert plan.changes == []
+    assert plan.warnings == []
+    assert plan.note == "archived"
+    assert [c.path for c in fake_gh.calls] == ["/repos/org/old"]
+
+
+async def test_archived_repo_explicitly_unarchived_patches_and_reconciles(
+    fake_gh: FakeGitHub,
+) -> None:
+    """settings.archived: false previews all changes and unarchives in WAVE_UNARCHIVE."""
+    fake_gh.on("GET", "/repos/org/revive", make_repo_payload("org/revive", archived=True))
+    fake_gh.on("GET", "/repos/org/revive/labels", [])
+    fake_gh.on("PATCH", "/repos/org/revive", make_repo_payload("org/revive", archived=False))
+    fake_gh.on("POST", "/repos/org/revive/labels", {}, status=201)
+
+    desired = SharedConfig(
+        settings=Settings(archived=False),
+        labels=[Label(name="bug", color="d73a49")],
+    )
+
+    [plan] = await plan_repos(fake_gh.client, [("org/revive", desired)])
+    # Both unarchive AND post-unarchive changes are previewed upfront before confirmation.
+    assert [(c.target, c.wave) for c in plan.actionable] == [("archived", -1), ("label:bug", 0)]
+
+    reports: list[ApplyReport] = []
+    await apply_plans([plan], reports)
+    assert len(reports[0].applied) == 2
+    writes = [(c.method, c.path) for c in fake_gh.calls if c.method != "GET"]
+    assert writes == [("PATCH", "/repos/org/revive"), ("POST", "/repos/org/revive/labels")]
+    assert fake_gh.calls_to("PATCH", "/repos/org/revive")[0].json_body == {"archived": False}
+
+
+async def test_unarchive_failure_skips_subsequent_waves(fake_gh: FakeGitHub) -> None:
+    """If WAVE_UNARCHIVE fails, higher-wave writes are skipped cleanly."""
+    fake_gh.on("GET", "/repos/org/revive", make_repo_payload("org/revive", archived=True))
+    fake_gh.on("GET", "/repos/org/revive/labels", [])
+    fake_gh.on("PATCH", "/repos/org/revive", {"message": "Forbidden"}, status=403)
+    fake_gh.on("POST", "/repos/org/revive/labels", {}, status=201)
+
+    desired = SharedConfig(
+        settings=Settings(archived=False),
+        labels=[Label(name="bug", color="d73a49")],
+    )
+
+    [plan] = await plan_repos(fake_gh.client, [("org/revive", desired)])
+    reports: list[ApplyReport] = []
+    await apply_plans([plan], reports)
+    assert len(reports[0].failed) == 2
+    assert "skipped because unarchiving failed" in reports[0].failed[1][1]
+    assert fake_gh.calls_to("POST", "/repos/org/revive/labels") == []
+
+
+async def test_missing_repo_warns_when_archived_true_and_blocks_fork_only_ruleset(
+    fake_gh: FakeGitHub,
+) -> None:
+    """Missing repos warn when archived=True and diagnose fork-only rulesets before creating."""
+    desired = SharedConfig(
+        settings=Settings(archived=True),
+        rulesets=[
+            {
+                "name": "branch",
+                "rules": [
+                    {"type": "update", "parameters": {"update_allows_fetch_and_merge": True}}
+                ],
+            }
+        ],
+    )
+
+    [plan] = await plan_repos(fake_gh.client, [("org/brand-new", desired)])
+    assert len(plan.warnings) == 1
+    assert "immediately archived" in plan.warnings[0]
+    assert isinstance(plan.actionable[0].after, dict)
+    assert plan.actionable[0].after["archived"] is True
+    assert len(plan.problems) == 1
+    assert "update_allows_fetch_and_merge" in (plan.problems[0].error or "")
+
+
+async def test_apply_plans_respects_wave_order_and_skips_archive_on_prior_failure() -> None:
+    """Wave 0 runs before Wave 1; WAVE_ARCHIVE runs last and skips if an earlier wave failed."""
+    order: list[str] = []
+
+    async def step(name: str) -> None:
+        order.append(name)
+
+    plan_ok = Plan(
+        "org/ok",
+        [
+            Change(
+                "settings",
+                Action.UPDATE,
+                "archived",
+                before=False,
+                after=True,
+                apply=lambda: step("archive"),
+                wave=WAVE_ARCHIVE,
+            ),
+            Change(
+                "autolinks",
+                Action.CREATE,
+                "a",
+                None,
+                "a",
+                lambda: step("follow_up"),
+                wave=WAVE_FOLLOW_UP,
+            ),
+            Change("autolinks", Action.DELETE, "a", "a", None, lambda: step("delete"), wave=0),
+        ],
+    )
+    reports: list[ApplyReport] = []
+    await apply_plans([plan_ok], reports)
+    assert order == ["delete", "follow_up", "archive"]
+
+    # Now fail wave 0 -> archive must be skipped
+    archive_called = False
+
+    async def boom() -> None:
+        raise GitHubError(500, {"message": "nope"})
+
+    async def do_archive() -> None:
+        nonlocal archive_called
+        archive_called = True
+
+    plan_fail = Plan(
+        "org/fail",
+        [
+            Change("labels", Action.CREATE, "bug", None, "bug", boom, wave=0),
+            Change(
+                "settings",
+                Action.UPDATE,
+                "archived",
+                before=False,
+                after=True,
+                apply=do_archive,
+                wave=WAVE_ARCHIVE,
+            ),
+        ],
+    )
+    fail_reports: list[ApplyReport] = []
+    await apply_plans([plan_fail], fail_reports)
+    assert not archive_called
+    assert len(fail_reports[0].failed) == 2
+    assert "skipped archiving" in fail_reports[0].failed[1][1]
+
+
+async def test_apply_plans_runs_repos_concurrently() -> None:
+    """Multiple repo plans execute concurrently rather than one after another."""
+    in_flight = 0
+    peak = 0
+
+    async def work() -> None:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+
+    plans = [
+        Plan(f"org/r{i}", [Change("labels", Action.CREATE, "bug", None, "bug", work)])
+        for i in range(4)
+    ]
+    reports: list[ApplyReport] = []
+    await apply_plans(plans, reports)
+    assert peak == 4
+    assert [r.plan.title for r in reports] == [f"org/r{i}" for i in range(4)]
+
+
+def test_describe_failure_keeps_traceback_only_for_unexpected_bugs() -> None:
+    """Expected failures summarize to one line; unexpected bugs include traceback."""
+    assert "\n" not in describe_failure(ConfigError("bad config"))
+    assert "\n" not in describe_failure(GitHubError(422, {"message": "invalid"}))
+    try:
+        msg = "surprise"
+        raise RuntimeError(msg)  # noqa: TRY301
+    except RuntimeError as exc:
+        rendered = describe_failure(exc)
+    assert "RuntimeError: surprise" in rendered
+    assert "Traceback" in rendered
+
+
+async def test_apply_follow_up_failure_mentions_repo_was_created(fake_gh: FakeGitHub) -> None:
+    """If a follow-up write fails after repo creation, the error states the repo now exists."""
+    fake_gh.on("GET", "/users/org", {"login": "org", "type": "Organization"})
+    fake_gh.on(
+        "POST",
+        "/orgs/org/repos",
+        make_repo_payload("org/partial", is_org=True, size=0),
+        status=201,
+    )
+    fake_gh.on("GET", "/repos/org/partial/labels", [])
+    fake_gh.on("POST", "/repos/org/partial/labels", {"message": "Validation Failed"}, status=422)
+
+    desired = SharedConfig(labels=[Label(name="bug", color="d73a49")])
+    [plan] = await plan_repos(fake_gh.client, [("org/partial", desired)])
+    reports: list[ApplyReport] = []
+    await apply_plans([plan], reports)
+    assert len(reports[0].failed) == 1
+    assert "was created" in reports[0].failed[0][1]
+
+
+async def test_apply_plans_cancels_siblings_on_fleet_fatal() -> None:
+    """A FLEET_FATAL (401) cancels and drains sibling tasks before propagating."""
+    sibling_cancelled = False
+
+    async def _slow_sibling() -> None:
+        nonlocal sibling_cancelled
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            sibling_cancelled = True
+            raise
+
+    async def _fatal() -> None:
+        await asyncio.sleep(0.01)
+        raise BadCredentialsError(401, {"message": "Bad credentials"})
+
+    plans = [
+        Plan("org/slow", [Change("labels", Action.CREATE, "a", None, "a", _slow_sibling)]),
+        Plan("org/fatal", [Change("labels", Action.CREATE, "b", None, "b", _fatal)]),
+    ]
+    reports: list[ApplyReport] = []
+    with pytest.raises(BadCredentialsError):
+        await apply_plans(plans, reports)
+    assert sibling_cancelled is True

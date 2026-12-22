@@ -5,31 +5,40 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from conftest import make_autolink
+from conftest import FakeGitHub, make_repo
 from pydantic import ValidationError
 
-from repo_management.changes import Action
+from repo_management.changes import WAVE_FOLLOW_UP, Action
 from repo_management.config import Autolink, SharedConfig
 from repo_management.managers.autolinks import AutolinksManager
 
 
-def test_no_autolinks_is_noop(repo: MagicMock) -> None:
+def _autolink(
+    key_prefix: str, url_template: str, *, is_alphanumeric: bool = True, autolink_id: int = 1
+) -> dict[str, object]:
+    return {
+        "id": autolink_id,
+        "key_prefix": key_prefix,
+        "url_template": url_template,
+        "is_alphanumeric": is_alphanumeric,
+    }
+
+
+async def test_no_autolinks_is_noop(fake_gh: FakeGitHub) -> None:
     """A repo config without an autolinks section yields no changes."""
-    desired = SharedConfig()
-    assert AutolinksManager().plan(repo, desired) == []
+    assert await AutolinksManager().plan(fake_gh.client, make_repo(), SharedConfig()) == []
 
 
-def test_new_autolink_creates_change(repo: MagicMock) -> None:
+async def test_new_autolink_creates_change(fake_gh: FakeGitHub) -> None:
     """An autolink in config not present on repo yields one CREATE change."""
+    fake_gh.on("GET", "/repos/org/repo/autolinks", [])
+    fake_gh.on("POST", "/repos/org/repo/autolinks", {}, status=201)
     desired = SharedConfig(
-        autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")],
+        autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")]
     )
-    repo.get_autolinks.return_value = []
 
-    changes = AutolinksManager().plan(repo, desired)
+    changes = await AutolinksManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
@@ -40,52 +49,67 @@ def test_new_autolink_creates_change(repo: MagicMock) -> None:
         "url_template": "https://example.com/TICKET-<num>",
         "is_alphanumeric": True,
     }
-    change.apply()
-    repo.create_autolink.assert_called_once_with(
-        "TICKET-", "https://example.com/TICKET-<num>", is_alphanumeric=True
-    )
+    await change.apply()
+    assert fake_gh.calls_to("POST", "/repos/org/repo/autolinks")[0].json_body == {
+        "key_prefix": "TICKET-",
+        "url_template": "https://example.com/TICKET-<num>",
+        "is_alphanumeric": True,
+    }
 
 
-def test_existing_autolink_matches_exactly(repo: MagicMock) -> None:
+async def test_existing_autolink_matches_exactly(fake_gh: FakeGitHub) -> None:
     """An existing autolink that matches exactly yields no change."""
-    existing = make_autolink("TICKET-", "https://example.com/TICKET-<num>")
-    desired = SharedConfig(
-        autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")],
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/autolinks",
+        [_autolink("TICKET-", "https://example.com/TICKET-<num>")],
     )
-    repo.get_autolinks.return_value = [existing]
+    desired = SharedConfig(
+        autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")]
+    )
+    assert await AutolinksManager().plan(fake_gh.client, make_repo(), desired) == []
 
-    assert AutolinksManager().plan(repo, desired) == []
 
-
-def test_authoritative_mode_deletes_unlisted_autolink(repo: MagicMock) -> None:
-    """Under ``autolinks_mode: authoritative`` an autolink the section doesn't list is deleted."""
-    existing = make_autolink("STALE-", "https://example.com/STALE-<num>", autolink_id=42)
+async def test_authoritative_mode_deletes_unlisted_autolink(fake_gh: FakeGitHub) -> None:
+    """Under autolinks_mode: authoritative an unlisted autolink is deleted."""
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/autolinks",
+        [_autolink("STALE-", "https://example.com/STALE-<num>", autolink_id=42)],
+    )
+    fake_gh.on("DELETE", "/repos/org/repo/autolinks/42", None, status=204)
     desired = SharedConfig(
         autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")],
         autolinks_mode="authoritative",
     )
-    repo.get_autolinks.return_value = [existing]
 
-    changes = AutolinksManager().plan(repo, desired)
+    changes = await AutolinksManager().plan(fake_gh.client, make_repo(), desired)
 
-    actions = {change.target: change.action for change in changes}
-    assert actions == {"autolink:TICKET-": Action.CREATE, "autolink:STALE-": Action.DELETE}
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    delete.apply()
-    repo.remove_autolink.assert_called_once_with(42)
+    assert {c.target: c.action for c in changes} == {
+        "autolink:TICKET-": Action.CREATE,
+        "autolink:STALE-": Action.DELETE,
+    }
+    delete = next(c for c in changes if c.action is Action.DELETE)
+    await delete.apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/autolinks/42")) == 1
 
 
-def test_changed_autolink_is_delete_and_create_not_update(repo: MagicMock) -> None:
-    """GitHub's autolinks API has no update endpoint.
-
-    So a ``key_prefix`` that already exists but whose ``url_template`` or
-    ``is_alphanumeric`` differs from the desired config must be planned as a DELETE of
-    the stale autolink plus a CREATE of the new one -- never a single UPDATE, unlike
-    every other manager in this codebase.
-    """
-    existing = make_autolink(
-        "TICKET-", "https://old.example.com/TICKET-<num>", is_alphanumeric=False, autolink_id=7
+async def test_changed_autolink_is_delete_and_create_in_follow_up_wave(fake_gh: FakeGitHub) -> None:
+    """A changed autolink emits DELETE (wave 0) + CREATE (WAVE_FOLLOW_UP)."""
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/autolinks",
+        [
+            _autolink(
+                "TICKET-",
+                "https://old.example.com/TICKET-<num>",
+                is_alphanumeric=False,
+                autolink_id=7,
+            )
+        ],
     )
+    fake_gh.on("DELETE", "/repos/org/repo/autolinks/7", None, status=204)
+    fake_gh.on("POST", "/repos/org/repo/autolinks", {}, status=201)
     desired = SharedConfig(
         autolinks=[
             Autolink(
@@ -93,67 +117,57 @@ def test_changed_autolink_is_delete_and_create_not_update(repo: MagicMock) -> No
                 url_template="https://new.example.com/TICKET-<num>",
                 is_alphanumeric=True,
             )
-        ],
+        ]
     )
-    repo.get_autolinks.return_value = [existing]
 
-    changes = AutolinksManager().plan(repo, desired)
+    changes = await AutolinksManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 2
-    assert [change.action for change in changes] == [Action.DELETE, Action.CREATE]
+    assert [c.action for c in changes] == [Action.DELETE, Action.CREATE]
     delete, create = changes
-    assert delete.target == "autolink:TICKET-"
-    assert delete.before == {
-        "url_template": "https://old.example.com/TICKET-<num>",
-        "is_alphanumeric": False,
-    }
-    assert delete.after is None
-    assert create.target == "autolink:TICKET-"
-    assert create.before is None
-    assert create.after == {
+    assert delete.wave == 0
+    assert create.wave == WAVE_FOLLOW_UP
+    await delete.apply()
+    await create.apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/autolinks/7")) == 1
+    assert fake_gh.calls_to("POST", "/repos/org/repo/autolinks")[0].json_body == {
+        "key_prefix": "TICKET-",
         "url_template": "https://new.example.com/TICKET-<num>",
         "is_alphanumeric": True,
     }
 
-    delete.apply()
-    repo.remove_autolink.assert_called_once_with(7)
-    create.apply()
-    repo.create_autolink.assert_called_once_with(
-        "TICKET-", "https://new.example.com/TICKET-<num>", is_alphanumeric=True
+
+async def test_unlisted_autolink_is_left_alone(fake_gh: FakeGitHub) -> None:
+    """By default an unlisted autolink is never touched."""
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/autolinks",
+        [_autolink("OTHER-", "https://example.com/OTHER-<num>", autolink_id=7)],
     )
-
-
-def test_unlisted_autolink_is_left_alone(repo: MagicMock) -> None:
-    """By default an autolink the section doesn't list is never touched."""
-    repo.get_autolinks.return_value = [
-        make_autolink("OTHER-", "https://example.com/OTHER-<num>", autolink_id=7)
-    ]
     desired = SharedConfig(
         autolinks=[Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")]
     )
-
-    changes = AutolinksManager().plan(repo, desired)
-
-    assert [(change.action, change.target) for change in changes] == [
-        (Action.CREATE, "autolink:TICKET-")
-    ]
+    changes = await AutolinksManager().plan(fake_gh.client, make_repo(), desired)
+    assert [(c.action, c.target) for c in changes] == [(Action.CREATE, "autolink:TICKET-")]
 
 
-def test_absent_autolink_is_deleted(repo: MagicMock) -> None:
-    """``absent: true`` deletes the autolink with that prefix, and needs no url_template."""
-    repo.get_autolinks.return_value = [
-        make_autolink("OLD-", "https://example.com/OLD-<num>", autolink_id=9)
-    ]
+async def test_absent_autolink_is_deleted(fake_gh: FakeGitHub) -> None:
+    """absent: true deletes the autolink with that prefix."""
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/autolinks",
+        [_autolink("OLD-", "https://example.com/OLD-<num>", autolink_id=9)],
+    )
+    fake_gh.on("DELETE", "/repos/org/repo/autolinks/9", None, status=204)
 
-    changes = AutolinksManager().plan(
-        repo, SharedConfig(autolinks=[Autolink(key_prefix="OLD-", absent=True)])
+    changes = await AutolinksManager().plan(
+        fake_gh.client,
+        make_repo(),
+        SharedConfig(autolinks=[Autolink(key_prefix="OLD-", absent=True)]),
     )
 
-    assert [(change.action, change.target) for change in changes] == [
-        (Action.DELETE, "autolink:OLD-")
-    ]
-    changes[0].apply()
-    repo.remove_autolink.assert_called_once_with(9)
+    assert [(c.action, c.target) for c in changes] == [(Action.DELETE, "autolink:OLD-")]
+    await changes[0].apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/autolinks/9")) == 1
 
 
 def test_autolink_needs_url_template_unless_absent() -> None:
@@ -162,19 +176,18 @@ def test_autolink_needs_url_template_unless_absent() -> None:
         Autolink(key_prefix="X-")
 
 
-def test_authoritative_mode_deletes_an_absent_autolink_once(repo: MagicMock) -> None:
+async def test_authoritative_mode_deletes_an_absent_autolink_once(fake_gh: FakeGitHub) -> None:
     """An absent autolink counts as listed, so authoritative mode doesn't delete it twice."""
-    repo.get_autolinks.return_value = [
-        make_autolink("OLD-", "https://example.com/OLD-<num>", autolink_id=9)
-    ]
-
-    changes = AutolinksManager().plan(
-        repo,
+    fake_gh.on(
+        "GET",
+        "/repos/org/repo/autolinks",
+        [_autolink("OLD-", "https://example.com/OLD-<num>", autolink_id=9)],
+    )
+    changes = await AutolinksManager().plan(
+        fake_gh.client,
+        make_repo(),
         SharedConfig(
             autolinks=[Autolink(key_prefix="OLD-", absent=True)], autolinks_mode="authoritative"
         ),
     )
-
-    assert [(change.action, change.target) for change in changes] == [
-        (Action.DELETE, "autolink:OLD-")
-    ]
+    assert [(c.action, c.target) for c in changes] == [(Action.DELETE, "autolink:OLD-")]

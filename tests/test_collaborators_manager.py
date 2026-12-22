@@ -5,180 +5,187 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from conftest import make_user
+from conftest import FakeGitHub, make_repo
 
 from repo_management.changes import Action
 from repo_management.config import Collaborator, Permission, SectionMode, SharedConfig
 from repo_management.managers.collaborators import CollaboratorsManager
 
+_URL = "/repos/org/repo/collaborators"
 
-def test_no_collaborators_is_noop(repo: MagicMock) -> None:
+
+def _collab(login: str, role_name: str) -> dict[str, object]:
+    return {"login": login, "role_name": role_name}
+
+
+def _register_user(fake_gh: FakeGitHub, login: str, role_name: str | None) -> None:
+    """Stub GET /collaborators/{login} (204/404) and /permission for a point lookup."""
+    if role_name is None:
+        fake_gh.on("GET", f"{_URL}/{login}", {"message": "Not Found"}, status=404)
+        return
+    fake_gh.on("GET", f"{_URL}/{login}", None, status=204)
+    fake_gh.on("GET", f"{_URL}/{login}/permission", {"role_name": role_name})
+
+
+async def test_no_collaborators_is_noop(fake_gh: FakeGitHub) -> None:
     """A repo config without collaborators yields no changes."""
-    desired = SharedConfig()
-    assert CollaboratorsManager().plan(repo, desired) == []
+    assert await CollaboratorsManager().plan(fake_gh.client, make_repo(), SharedConfig()) == []
+    assert fake_gh.calls == []
 
 
-def test_new_collaborator_produces_create(repo: MagicMock) -> None:
-    """A non-collaborator yields a create that calls add_to_collaborators."""
-    repo.has_in_collaborators.return_value = False
-    desired = SharedConfig(
-        collaborators=[Collaborator(username="alice", permission="push")],
-    )
+async def test_new_collaborator_produces_create(fake_gh: FakeGitHub) -> None:
+    """A non-collaborator yields a CREATE that PUTs /collaborators/{username}."""
+    _register_user(fake_gh, "alice", None)
+    fake_gh.on("PUT", f"{_URL}/alice", {}, status=201)
+    desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="push")])
 
-    changes = CollaboratorsManager().plan(repo, desired)
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
     assert change.action is Action.CREATE
     assert change.target == "collaborator:alice"
     assert (change.before, change.after) == (None, "push")
-    repo.get_collaborator_role_name.assert_not_called()
-    change.apply()
-    repo.add_to_collaborators.assert_called_once_with("alice", "push")
+    await change.apply()
+    assert fake_gh.calls_to("PUT", f"{_URL}/alice")[0].json_body == {"permission": "push"}
 
 
 @pytest.mark.parametrize("permission", ["pull", "push"])
-def test_non_collaborator_on_a_public_repo_is_created(
-    repo: MagicMock, permission: Permission
-) -> None:
-    """A public repo reports anyone as "read", which mustn't pass for an existing grant."""
-    repo.has_in_collaborators.return_value = False
-    repo.get_collaborator_permission.return_value = "read"
-    repo.get_collaborator_role_name.return_value = "read"
+async def test_non_collaborator_is_created(fake_gh: FakeGitHub, permission: Permission) -> None:
+    """Someone returning 404 on collaborator membership is always planned as CREATE."""
+    _register_user(fake_gh, "alice", None)
     desired = SharedConfig(collaborators=[Collaborator(username="alice", permission=permission)])
 
-    changes = CollaboratorsManager().plan(repo, desired)
-
-    assert [(change.action, change.before, change.after) for change in changes] == [
-        (Action.CREATE, None, permission)
-    ]
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
+    assert [(c.action, c.before, c.after) for c in changes] == [(Action.CREATE, None, permission)]
 
 
-def test_existing_write_and_desired_push_produces_no_change(repo: MagicMock) -> None:
+async def test_existing_write_and_desired_push_produces_no_change(fake_gh: FakeGitHub) -> None:
     """An existing 'write' role with desired 'push' yields no change."""
-    repo.get_collaborator_role_name.return_value = "write"
-    desired = SharedConfig(
-        collaborators=[Collaborator(username="alice", permission="push")],
-    )
-    assert CollaboratorsManager().plan(repo, desired) == []
+    _register_user(fake_gh, "alice", "write")
+    desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="push")])
+    assert await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_existing_read_and_desired_push_produces_update(repo: MagicMock) -> None:
+async def test_existing_read_and_desired_push_produces_update(fake_gh: FakeGitHub) -> None:
     """An existing 'read' role with desired 'push' yields one update change."""
-    repo.get_collaborator_role_name.return_value = "read"
-    desired = SharedConfig(
-        collaborators=[Collaborator(username="alice", permission="push")],
-    )
-
-    changes = CollaboratorsManager().plan(repo, desired)
-
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.UPDATE
-    assert (change.before, change.after) == ("pull", "push")
-    change.apply()
-    repo.add_to_collaborators.assert_called_once_with("alice", "push")
-
-
-def test_existing_admin_and_desired_admin_produces_no_change(repo: MagicMock) -> None:
-    """An existing 'admin' role with desired 'admin' yields no change."""
-    repo.get_collaborator_role_name.return_value = "admin"
-    desired = SharedConfig(
-        collaborators=[Collaborator(username="alice", permission="admin")],
-    )
-    assert CollaboratorsManager().plan(repo, desired) == []
-
-
-def test_maintain_converges(repo: MagicMock) -> None:
-    """Regression: 'maintain' (legacy permission reports 'write') must converge via role_name."""
-    repo.get_collaborator_role_name.return_value = "maintain"
-    desired = SharedConfig(
-        collaborators=[Collaborator(username="alice", permission="maintain")],
-    )
-    assert CollaboratorsManager().plan(repo, desired) == []
-
-
-def test_existing_triage_and_desired_maintain_produces_update(repo: MagicMock) -> None:
-    """An existing 'triage' role with desired 'maintain' yields one update change."""
-    repo.get_collaborator_role_name.return_value = "triage"
-    desired = SharedConfig(
-        collaborators=[Collaborator(username="alice", permission="maintain")],
-    )
-
-    changes = CollaboratorsManager().plan(repo, desired)
-
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.UPDATE
-    assert (change.before, change.after) == ("triage", "maintain")
-    change.apply()
-    repo.add_to_collaborators.assert_called_once_with("alice", "maintain")
-
-
-def test_unlisted_direct_collaborator_is_left_alone_by_default(repo: MagicMock) -> None:
-    """collaborators_mode defaults to add-only: someone added via the UI keeps their access.
-
-    Also asserts the listing is never requested — nothing unlisted is acted on, so add-only
-    works with a token that can't enumerate collaborators at all.
-    """
-    repo.get_collaborator_role_name.return_value = "write"
-    repo.get_collaborators.return_value = [make_user("alice"), make_user("mallory")]
+    _register_user(fake_gh, "alice", "read")
+    fake_gh.on("PUT", f"{_URL}/alice", {})
     desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="push")])
 
-    assert CollaboratorsManager().plan(repo, desired) == []
-    repo.get_collaborators.assert_not_called()
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
+
+    assert len(changes) == 1
+    assert changes[0].action is Action.UPDATE
+    assert (changes[0].before, changes[0].after) == ("pull", "push")
+    await changes[0].apply()
+    assert fake_gh.calls_to("PUT", f"{_URL}/alice")[0].json_body == {"permission": "push"}
 
 
-def test_unlisted_direct_collaborator_is_removed_when_authoritative(repo: MagicMock) -> None:
-    """collaborators_mode=authoritative restores the complete-set behaviour."""
-    repo.get_collaborator_role_name.return_value = "write"
-    repo.get_collaborators.return_value = [make_user("alice"), make_user("mallory")]
+async def test_existing_admin_and_desired_admin_produces_no_change(fake_gh: FakeGitHub) -> None:
+    """An existing 'admin' role with desired 'admin' yields no change."""
+    _register_user(fake_gh, "alice", "admin")
+    desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="admin")])
+    assert await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired) == []
+
+
+async def test_maintain_converges(fake_gh: FakeGitHub) -> None:
+    """'maintain' converges via role_name."""
+    _register_user(fake_gh, "alice", "maintain")
+    desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="maintain")])
+    assert await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired) == []
+
+
+async def test_existing_triage_and_desired_maintain_produces_update(fake_gh: FakeGitHub) -> None:
+    """'triage' -> 'maintain' yields one UPDATE."""
+    _register_user(fake_gh, "alice", "triage")
+    fake_gh.on("PUT", f"{_URL}/alice", {})
+    desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="maintain")])
+
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
+    assert (changes[0].before, changes[0].after) == ("triage", "maintain")
+    await changes[0].apply()
+    assert fake_gh.calls_to("PUT", f"{_URL}/alice")[0].json_body == {"permission": "maintain"}
+
+
+async def test_unlisted_direct_collaborator_is_left_alone_by_default(
+    fake_gh: FakeGitHub,
+) -> None:
+    """add-only uses point lookups and never paginates /collaborators."""
+    _register_user(fake_gh, "alice", "write")
+    desired = SharedConfig(collaborators=[Collaborator(username="alice", permission="push")])
+
+    assert await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired) == []
+    assert fake_gh.calls_to("GET", _URL) == []
+
+
+async def test_unlisted_direct_collaborator_is_removed_when_authoritative(
+    fake_gh: FakeGitHub,
+) -> None:
+    """Authoritative mode lists direct collaborators once and removes unlisted ones."""
+    fake_gh.on(
+        "GET",
+        _URL,
+        [_collab("alice", "write"), _collab("mallory", "write")],
+        params={"affiliation": "direct"},
+    )
+    fake_gh.on("DELETE", f"{_URL}/mallory", None, status=204)
     desired = SharedConfig(
         collaborators=[Collaborator(username="alice", permission="push")],
         collaborators_mode="authoritative",
     )
 
-    changes = CollaboratorsManager().plan(repo, desired)
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 1  # alice is in sync; mallory is pruned
-    change = changes[0]
-    assert change.action is Action.DELETE
-    assert change.target == "collaborator:mallory"
-    assert (change.before, change.after) == ("mallory", None)
-    repo.get_collaborators.assert_called_once_with(affiliation="direct")
-    change.apply()
-    repo.remove_from_collaborators.assert_called_once_with("mallory")
+    assert len(changes) == 1
+    assert changes[0].action is Action.DELETE
+    assert changes[0].target == "collaborator:mallory"
+    # alice was found in direct_users — no redundant point lookup or affiliation=all call.
+    assert len(fake_gh.calls_to("GET", _URL)) == 1
+    assert fake_gh.calls_to("GET", f"{_URL}/alice") == []
+    await changes[0].apply()
+    assert len(fake_gh.calls_to("DELETE", f"{_URL}/mallory")) == 1
 
 
 @pytest.mark.parametrize("mode", ["add-only", "authoritative"])
-def test_listed_collaborator_is_downgraded(repo: MagicMock, mode: SectionMode) -> None:
-    """Add-only governs *who*, not *what*: an out-of-band escalation is still walked back.
-
-    The most security-relevant case for this default — someone listed as `pull` who was bumped
-    to `admin` in the UI is returned to `pull`, even though unlisted people are untouched.
-    """
-    repo.get_collaborator_role_name.return_value = "admin"
+async def test_listed_collaborator_is_downgraded(fake_gh: FakeGitHub, mode: SectionMode) -> None:
+    """A listed collaborator escalated to admin is downgraded in both modes."""
+    _register_user(fake_gh, "alice", "admin")
+    fake_gh.on("GET", _URL, [_collab("alice", "admin")], params={"affiliation": "direct"})
+    fake_gh.on("PUT", f"{_URL}/alice", {})
     desired = SharedConfig(
         collaborators=[Collaborator(username="alice", permission="pull")],
         collaborators_mode=mode,
     )
 
-    changes = CollaboratorsManager().plan(repo, desired)
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
-    assert changes[0].action is Action.UPDATE
-    assert (changes[0].before, changes[0].after) == ("admin", "pull")
-    changes[0].apply()
-    repo.add_to_collaborators.assert_called_once_with("alice", "pull")
+    assert (changes[0].action, changes[0].before, changes[0].after) == (
+        Action.UPDATE,
+        "admin",
+        "pull",
+    )
+    await changes[0].apply()
+    assert fake_gh.calls_to("PUT", f"{_URL}/alice")[0].json_body == {"permission": "pull"}
 
 
-def test_multiple_collaborators(repo: MagicMock) -> None:
-    """Several collaborators with different states produce the correct changes."""
-    repo.has_in_collaborators.side_effect = [False, True, True, True]
-    repo.get_collaborator_role_name.side_effect = ["write", "read", "admin"]
+async def test_authoritative_reuses_direct_roles_and_checks_non_direct_concurrently(
+    fake_gh: FakeGitHub,
+) -> None:
+    """Direct collaborators skip point lookups; non-direct declared users fall back to lookup."""
+    fake_gh.on(
+        "GET",
+        _URL,
+        [
+            {"login": "bob", "permissions": {"push": True, "pull": True}},
+            _collab("charlie", "read"),
+        ],
+        params={"affiliation": "direct"},
+    )
+    _register_user(fake_gh, "alice", None)
+    _register_user(fake_gh, "dave", "admin")
     desired = SharedConfig(
         collaborators=[
             Collaborator(username="alice", permission="push"),
@@ -186,29 +193,31 @@ def test_multiple_collaborators(repo: MagicMock) -> None:
             Collaborator(username="charlie", permission="push"),
             Collaborator(username="dave", permission="admin"),
         ],
+        collaborators_mode="authoritative",
     )
 
-    changes = CollaboratorsManager().plan(repo, desired)
+    changes = await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 2
+    assert len(fake_gh.calls_to("GET", _URL)) == 1
+    assert fake_gh.calls_to("GET", f"{_URL}/bob") == []
+    assert fake_gh.calls_to("GET", f"{_URL}/charlie") == []
     change_alice, change_charlie = sorted(changes, key=lambda c: c.target)
-    assert change_alice.action is Action.CREATE
-    assert change_alice.target == "collaborator:alice"
-    assert change_charlie.action is Action.UPDATE
-    assert change_charlie.target == "collaborator:charlie"
-    assert (change_charlie.before, change_charlie.after) == ("pull", "push")
+    assert (change_alice.action, change_alice.target) == (Action.CREATE, "collaborator:alice")
+    assert (change_charlie.action, change_charlie.before, change_charlie.after) == (
+        Action.UPDATE,
+        "pull",
+        "push",
+    )
 
 
 @pytest.mark.parametrize(("listed", "live"), [("Alice", "alice"), ("alice", "Alice")])
-def test_listed_collaborator_with_different_case_is_not_removed(
-    repo: MagicMock, listed: str, live: str
+async def test_listed_collaborator_with_different_case_is_not_removed(
+    fake_gh: FakeGitHub, listed: str, live: str
 ) -> None:
-    """GitHub logins are case-insensitive, so a listed person is never pruned over casing."""
-    repo.get_collaborator_role_name.return_value = "write"
-    repo.get_collaborators.return_value = [make_user(live)]
+    """GitHub logins are case-insensitive, so casing never causes churn or removal."""
+    fake_gh.on("GET", _URL, [_collab(live, "write")], params={"affiliation": "direct"})
     desired = SharedConfig(
         collaborators=[Collaborator(username=listed, permission="push")],
         collaborators_mode="authoritative",
     )
-
-    assert CollaboratorsManager().plan(repo, desired) == []
+    assert await CollaboratorsManager().plan(fake_gh.client, make_repo(), desired) == []

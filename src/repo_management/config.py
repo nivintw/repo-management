@@ -814,6 +814,14 @@ class Config(SharedConfig):
             if name.count("/") != 1 or name.startswith("/") or name.endswith("/"):
                 msg = f"repo name {name!r} must be in 'owner/repo' form"
                 raise ValueError(msg)
+            owner, repo_name = name.split("/", 1)
+            if (
+                owner in {".", ".."}
+                or repo_name in {".", ".."}
+                or any(ch.isspace() or ch in "?#" for ch in name)
+            ):
+                msg = f"repo name {name!r} contains invalid path characters or dot segments"
+                raise ValueError(msg)
         return value
 
 

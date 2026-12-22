@@ -37,7 +37,7 @@ differs.
 | `merge_commit_message` | `PR_BODY` \| `PR_TITLE` \| `BLANK` | unmanaged | |
 | `web_commit_signoff_required` | bool | unmanaged | |
 | `is_template` | bool | unmanaged | |
-| `archived` | bool | unmanaged | Settings apply before every other section, and GitHub rejects writes to an archived repo, so archive in a run with no other changes; otherwise those other writes fail and the run exits non-zero |
+| `archived` | bool | unmanaged | Archiving (`false -> true`) runs in the final wave after all other changes succeed (and is skipped if an earlier write fails). Already-archived repos are skipped with a warning when `archived` is omitted, reported in sync when `archived: true`, and unarchived-then-reconciled when `archived: false` |
 
 ```yaml
 settings:

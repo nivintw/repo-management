@@ -107,7 +107,7 @@ class FakeGQL:
         # Every document in call order, so a test can assert what was *not* re-fetched.
         self.documents: list[str] = []
 
-    def query(self, document: str, /, **variables: object) -> dict[str, Any]:
+    async def query(self, document: str, /, **variables: object) -> dict[str, Any]:
         """Answer whichever document this is, recording it and any mutation's input."""
         payload = cast("dict[str, Any]", variables.get("input"))
         if "createProjectV2Field" in document:
@@ -213,23 +213,23 @@ def _status(*names: str) -> ProjectField:
     )
 
 
-def test_in_sync_yields_no_changes() -> None:
+async def test_in_sync_yields_no_changes() -> None:
     """A single-select whose live options match the config exactly produces no change."""
     gql = FakeGQL([_single_select("Status", [_option("Todo"), _option("Done")])])
-    assert ProjectsManager(gql).plan(_config(_status("Todo", "Done"))) == []
+    assert await ProjectsManager(gql).plan(_config(_status("Todo", "Done"))) == []
 
 
-def test_missing_single_select_is_created() -> None:
+async def test_missing_single_select_is_created() -> None:
     """A declared field absent from the board is created with its options."""
     gql = FakeGQL([])
-    changes = ProjectsManager(gql).plan(_config(_status("Todo", "Done")))
+    changes = await ProjectsManager(gql).plan(_config(_status("Todo", "Done")))
 
     assert len(changes) == 1
     assert changes[0].action is Action.CREATE
     assert changes[0].target == "field:Status"
     assert changes[0].after == {"data_type": "single_select", "options": ["Todo", "Done"]}
 
-    changes[0].apply()
+    await changes[0].apply()
     assert gql.mutations == [
         {
             "projectId": PROJECT_ID,
@@ -243,30 +243,30 @@ def test_missing_single_select_is_created() -> None:
     ]
 
 
-def test_missing_date_field_is_created_without_options() -> None:
+async def test_missing_date_field_is_created_without_options() -> None:
     """A date field is created with dataType DATE and carries no options."""
     gql = FakeGQL([])
     field = ProjectField(name="Target", data_type="date")
-    changes = ProjectsManager(gql).plan(_config(field))
+    changes = await ProjectsManager(gql).plan(_config(field))
 
     assert len(changes) == 1
     assert changes[0].action is Action.CREATE
     assert changes[0].after == {"data_type": "date"}
-    changes[0].apply()
+    await changes[0].apply()
     assert gql.mutations == [{"projectId": PROJECT_ID, "dataType": "DATE", "name": "Target"}]
 
 
-def test_added_option_preserves_existing_ids() -> None:
+async def test_added_option_preserves_existing_ids() -> None:
     """Adding an option keeps kept options' ids (by name) and gives the new one none."""
     gql = FakeGQL([_single_select("Status", [_option("Todo"), _option("Done")])])
-    changes = ProjectsManager(gql).plan(_config(_status("Todo", "Ready", "Done")))
+    changes = await ProjectsManager(gql).plan(_config(_status("Todo", "Ready", "Done")))
 
     assert len(changes) == 1
     assert changes[0].action is Action.UPDATE
     assert changes[0].before == ["Todo", "Done"]
     assert changes[0].after == ["Todo", "Ready", "Done"]
 
-    changes[0].apply()
+    await changes[0].apply()
     payload = gql.mutations[0]
     assert payload["fieldId"] == "fld_Status"
     assert payload["singleSelectOptions"] == [
@@ -276,27 +276,27 @@ def test_added_option_preserves_existing_ids() -> None:
     ]
 
 
-def test_removed_option_is_surfaced_loudly() -> None:
+async def test_removed_option_is_surfaced_loudly() -> None:
     """Dropping an option is a destructive UPDATE whose target names what's removed."""
     gql = FakeGQL(
         [_single_select("Status", [_option("Todo"), _option("Done"), _option("Wontfix")])]
     )
-    changes = ProjectsManager(gql).plan(_config(_status("Todo", "Done")))
+    changes = await ProjectsManager(gql).plan(_config(_status("Todo", "Done")))
 
     assert len(changes) == 1
     assert changes[0].target == "field:Status:options (removes Wontfix)"
     assert changes[0].after == ["Todo", "Done"]
 
 
-def test_reordered_options_trigger_update() -> None:
+async def test_reordered_options_trigger_update() -> None:
     """Same option names in a different order is a change (order is display order)."""
     gql = FakeGQL([_single_select("Status", [_option("Todo"), _option("Done")])])
-    changes = ProjectsManager(gql).plan(_config(_status("Done", "Todo")))
+    changes = await ProjectsManager(gql).plan(_config(_status("Done", "Todo")))
     assert len(changes) == 1
     assert changes[0].after == ["Done", "Todo"]
 
 
-def test_option_null_description_matches_default() -> None:
+async def test_option_null_description_matches_default() -> None:
     """A live option with description=null is in sync with a config option that omits it.
 
     GitHub returns null for a description-less option, so the `or ""` normalization is
@@ -305,10 +305,10 @@ def test_option_null_description_matches_default() -> None:
     """
     live = {"id": "opt_Todo", "name": "Todo", "color": "GRAY", "description": None}
     gql = FakeGQL([_single_select("Status", [live])])
-    assert ProjectsManager(gql).plan(_config(_status("Todo"))) == []
+    assert await ProjectsManager(gql).plan(_config(_status("Todo"))) == []
 
 
-def test_recolored_option_triggers_update_and_keeps_id() -> None:
+async def test_recolored_option_triggers_update_and_keeps_id() -> None:
     """A color change on an existing option updates it in place (id preserved)."""
     gql = FakeGQL([_single_select("Status", [_option("Todo", color="GRAY")])])
     field = ProjectField(
@@ -316,15 +316,15 @@ def test_recolored_option_triggers_update_and_keeps_id() -> None:
         data_type="single_select",
         options=[ProjectFieldOption(name="Todo", color="RED")],
     )
-    changes = ProjectsManager(gql).plan(_config(field))
+    changes = await ProjectsManager(gql).plan(_config(field))
     assert len(changes) == 1
-    changes[0].apply()
+    await changes[0].apply()
     assert gql.mutations[0]["singleSelectOptions"] == [
         {"name": "Todo", "color": "RED", "description": "", "id": "opt_Todo"}
     ]
 
 
-def test_field_type_mismatch_is_an_unresolved_diagnostic() -> None:
+async def test_field_type_mismatch_is_an_unresolved_diagnostic() -> None:
     """A field present with a different data type blocks the run rather than being skipped.
 
     GitHub has no field-type mutation, so this can never be reconciled. It used to warn and
@@ -332,7 +332,7 @@ def test_field_type_mismatch_is_an_unresolved_diagnostic() -> None:
     converge; a diagnostic makes the plan say so and exit non-zero.
     """
     gql = FakeGQL([_plain_field("Status", "TEXT")])
-    changes = ProjectsManager(gql).plan(_config(_status("Todo", "Done")))
+    changes = await ProjectsManager(gql).plan(_config(_status("Todo", "Done")))
 
     assert len(changes) == 1
     assert changes[0].unresolved
@@ -341,44 +341,46 @@ def test_field_type_mismatch_is_an_unresolved_diagnostic() -> None:
     assert gql.mutations == []
 
 
-def test_missing_project_raises() -> None:
+async def test_missing_project_raises() -> None:
     """A board the token can't read raises ProjectNotFoundError."""
     gql = FakeGQL(None)
     with pytest.raises(ProjectNotFoundError, match="not found"):
-        ProjectsManager(gql).plan(_config(_status("Todo")))
+        await ProjectsManager(gql).plan(_config(_status("Todo")))
 
 
-def test_organization_owner_uses_organization_root() -> None:
+async def test_organization_owner_uses_organization_root() -> None:
     """An organization-owned board is fetched under the `organization` query root."""
     gql = FakeGQL([_single_select("Status", [_option("Todo")])], root="organization")
-    assert ProjectsManager(gql).plan(_config(_status("Todo"), owner_type="organization")) == []
+    assert (
+        await ProjectsManager(gql).plan(_config(_status("Todo"), owner_type="organization")) == []
+    )
 
 
-def test_empty_field_nodes_are_skipped() -> None:
+async def test_empty_field_nodes_are_skipped() -> None:
     """Non-field union members (serialized as {}) in the fields list are ignored."""
     gql = FakeGQL([{}, _single_select("Status", [_option("Todo")])])
-    assert ProjectsManager(gql).plan(_config(_status("Todo"))) == []
+    assert await ProjectsManager(gql).plan(_config(_status("Todo"))) == []
 
 
 # --- board addressing: adopt by number, converge by title --------------------------------
 
 
-def test_title_addressed_existing_board_reconciles() -> None:
+async def test_title_addressed_existing_board_reconciles() -> None:
     """A board found by title reconciles its fields — it is adopted, not re-created."""
     gql = FakeGQL(
         [_single_select("Status", [_option("Todo")])],
         boards=[_board(2, "Fleet Roadmap")],
     )
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo", "Done")))
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo", "Done")))
 
     assert [change.action for change in changes] == [Action.UPDATE]
     assert gql.created == []
 
 
-def test_title_addressed_missing_board_is_created() -> None:
+async def test_title_addressed_missing_board_is_created() -> None:
     """A declared board absent from the owner's boards plans as a single create."""
     gql = FakeGQL([], boards=[_board(2, "Something Else")])
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo", "Done")))
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo", "Done")))
 
     assert len(changes) == 1
     assert changes[0].action is Action.CREATE
@@ -389,18 +391,18 @@ def test_title_addressed_missing_board_is_created() -> None:
         "fields": {"Status": {"data_type": "single_select", "options": ["Todo", "Done"]}},
     }
 
-    changes[0].apply()
+    await changes[0].apply()
     assert gql.created == [{"ownerId": OWNER_ID, "title": "Fleet Roadmap"}]
 
 
-def test_create_then_populates_declared_fields() -> None:
+async def test_create_then_populates_declared_fields() -> None:
     """Creating a board also creates the fields it declares, against the new board's id."""
     gql = FakeGQL(_new_board_fields(), boards=[])
-    changes = ProjectsManager(gql).plan(
+    changes = await ProjectsManager(gql).plan(
         _titled(_status("Todo"), ProjectField(name="Target", data_type="date"))
     )
 
-    changes[0].apply()
+    await changes[0].apply()
     assert len(gql.created) == 1
     # Status already exists on the new board (GitHub seeds it), so it is reconciled in place;
     # only the genuinely-new Target is created — against the new board's id.
@@ -410,15 +412,15 @@ def test_create_then_populates_declared_fields() -> None:
     assert [m["fieldId"] for m in gql.mutations if "fieldId" in m] == ["fld_Status"]
 
 
-def test_created_board_reconciles_the_builtin_status() -> None:
+async def test_created_board_reconciles_the_builtin_status() -> None:
     """A new board's auto-created Status is *updated*, not created a second time.
 
     GitHub seeds every new board with its own Status single-select, so a declared Status has
     to reconcile that field — blind-creating it would collide.
     """
     gql = FakeGQL(_new_board_fields(), boards=[])
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo", "Done")))
-    changes[0].apply()
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo", "Done")))
+    await changes[0].apply()
 
     assert len(gql.mutations) == 1
     # An update carries the live field's id; a create would carry a projectId + dataType.
@@ -429,17 +431,17 @@ def test_created_board_reconciles_the_builtin_status() -> None:
     ]
 
 
-def test_create_is_idempotent() -> None:
+async def test_create_is_idempotent() -> None:
     """Re-planning after a create finds the board by title instead of creating a duplicate."""
     gql = FakeGQL(_new_board_fields(), boards=[])
     manager = ProjectsManager(gql)
-    manager.plan(_titled(_status("Todo")))[0].apply()
+    await (await manager.plan(_titled(_status("Todo"))))[0].apply()
 
-    assert manager.plan(_titled(_status("Todo"))) == []
+    assert await manager.plan(_titled(_status("Todo"))) == []
     assert len(gql.created) == 1
 
 
-def test_create_blocks_on_a_builtin_field_it_cannot_reconcile() -> None:
+async def test_create_blocks_on_a_builtin_field_it_cannot_reconcile() -> None:
     """Declaring a GitHub built-in with an incompatible type fails the apply, not silently.
 
     A new board is seeded with built-ins (Labels, Assignees, ...) whose types have no config
@@ -447,13 +449,15 @@ def test_create_blocks_on_a_builtin_field_it_cannot_reconcile() -> None:
     at plan time. It must still not report success over a board that never converged.
     """
     gql = FakeGQL(_new_board_fields(), boards=[])
-    changes = ProjectsManager(gql).plan(_titled(ProjectField(name="Labels", data_type="text")))
+    changes = await ProjectsManager(gql).plan(
+        _titled(ProjectField(name="Labels", data_type="text"))
+    )
 
     with pytest.raises(ConfigError, match="field-type mutation"):
-        changes[0].apply()
+        await changes[0].apply()
 
 
-def test_ambiguous_title_raises() -> None:
+async def test_ambiguous_title_raises() -> None:
     """A title matching several boards raises rather than silently managing one of them."""
     gql = FakeGQL(
         [],
@@ -463,10 +467,10 @@ def test_ambiguous_title_raises() -> None:
         ],
     )
     with pytest.raises(AmbiguousProjectError, match=r"2 Projects v2 boards titled .*#2, #9"):
-        ProjectsManager(gql).plan(_titled(_status("Todo")))
+        await ProjectsManager(gql).plan(_titled(_status("Todo")))
 
 
-def test_title_lookup_paginates() -> None:
+async def test_title_lookup_paginates() -> None:
     """A title on a later page of the owner's boards is still found."""
     gql = FakeGQL(
         [_single_select("Status", [_option("Todo")])],
@@ -477,88 +481,88 @@ def test_title_lookup_paginates() -> None:
         ],
         page_size=1,
     )
-    assert ProjectsManager(gql).plan(_titled(_status("Todo"))) == []
+    assert await ProjectsManager(gql).plan(_titled(_status("Todo"))) == []
 
 
-def test_unlistable_owner_raises() -> None:
+async def test_unlistable_owner_raises() -> None:
     """A token that can't list the owner's boards raises rather than creating a duplicate."""
     gql = FakeGQL([], boards=None)
     with pytest.raises(ProjectNotFoundError, match="can't list Projects v2 boards"):
-        ProjectsManager(gql).plan(_titled(_status("Todo")))
+        await ProjectsManager(gql).plan(_titled(_status("Todo")))
 
 
-def test_number_addressed_missing_board_is_never_created() -> None:
+async def test_number_addressed_missing_board_is_never_created() -> None:
     """A number names a board that must already exist — absence is an error, not a create."""
     gql = FakeGQL(None)
     with pytest.raises(ProjectNotFoundError, match="not found"):
-        ProjectsManager(gql).plan(_config(_status("Todo")))
+        await ProjectsManager(gql).plan(_config(_status("Todo")))
     assert gql.created == []
 
 
-def test_create_on_unresolvable_owner_raises() -> None:
+async def test_create_on_unresolvable_owner_raises() -> None:
     """An owner that stops resolving between plan and apply raises instead of creating."""
     gql = FakeGQL(_new_board_fields(), boards=[], owner_id=None)
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo")))
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo")))
 
     with pytest.raises(ProjectNotFoundError, match="can't resolve user 'nivintw'"):
-        changes[0].apply()
+        await changes[0].apply()
     assert gql.created == []
 
 
-def test_create_never_re_lists_after_the_mutation() -> None:
+async def test_create_never_re_lists_after_the_mutation() -> None:
     """The create's own response supplies the number — no title lookup after the mutation.
 
     The apply *does* re-list once before creating (see the TOCTOU test below); what it must
     never do is re-list *after* the create to rediscover a number GitHub just handed back.
     """
     gql = FakeGQL(_new_board_fields(), boards=[])
-    ProjectsManager(gql).plan(_titled(_status("Todo")))[0].apply()
+    await (await ProjectsManager(gql).plan(_titled(_status("Todo"))))[0].apply()
 
     after_create = gql.documents[gql.documents.index("create-board") :]
     # Status is reconciled (update), not created — GitHub seeds a new board with its own.
     assert after_create == ["create-board", "fetch-board", "update-field"]
 
 
-def test_apply_adopts_a_board_that_appeared_since_the_plan() -> None:
+async def test_apply_adopts_a_board_that_appeared_since_the_plan() -> None:
     """A board created between plan and apply is adopted, not duplicated.
 
     GitHub does not enforce unique titles, so a blind create here would leave two same-titled
     boards — which wedges every later run on AmbiguousProjectError.
     """
     gql = FakeGQL([_single_select("Status", [_option("Todo")])], boards=[])
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo")))
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo")))
     assert changes[0].action is Action.CREATE
 
     gql.seed_board(2, "Fleet Roadmap")  # someone else gets there first
-    changes[0].apply()
+    await changes[0].apply()
 
     assert gql.created == []
     assert "create-board" not in gql.documents
 
 
-def test_created_board_with_an_unusable_title_raises() -> None:
+async def test_created_board_with_an_unusable_title_raises() -> None:
     """A board GitHub stored under a different title fails loudly, not silently forever.
 
     Every later run finds the board by exact title, so a stored title that doesn't match
     would make each run create yet another board.
     """
     gql = FakeGQL(_new_board_fields(), boards=[], created_title="Fleet Roadmap (1)")
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo")))
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo")))
 
     with pytest.raises(ProjectSchemaError, match="stored its title as"):
-        changes[0].apply()
+        await changes[0].apply()
 
 
-def test_closed_boards_are_invisible_to_a_title_lookup() -> None:
+async def test_closed_boards_are_invisible_to_a_title_lookup() -> None:
     """A closed board is never adopted by title — it would be reconciled but never used."""
     gql = FakeGQL(_new_board_fields(), boards=[_board(2, "Fleet Roadmap", closed=True)])
-    changes = ProjectsManager(gql).plan(_titled(_status("Todo", "In Progress", "Done")))
+    changes = await ProjectsManager(gql).plan(_titled(_status("Todo", "In Progress", "Done")))
 
     assert changes[0].action is Action.CREATE
     assert changes[0].target == "board:Fleet Roadmap"
 
 
-def test_a_closed_board_does_not_make_a_title_ambiguous() -> None:
+async def test_a_closed_board_does_not_make_a_title_ambiguous() -> None:
     """An abandoned same-titled board must not deadlock the config on AmbiguousProjectError."""
     gql = FakeGQL(
         _new_board_fields(),
@@ -566,24 +570,24 @@ def test_a_closed_board_does_not_make_a_title_ambiguous() -> None:
     )
     # Resolves to the one open board (#7) rather than raising over the closed one.
     manager = ProjectsManager(gql)
-    assert manager.plan(_titled(_status("Todo", "In Progress", "Done"))) == []
+    assert await manager.plan(_titled(_status("Todo", "In Progress", "Done"))) == []
     assert manager.number == 7
 
 
-def test_a_closed_board_is_still_reachable_by_number() -> None:
+async def test_a_closed_board_is_still_reachable_by_number() -> None:
     """`number` does no lookup, so it remains the escape hatch for a closed board."""
     gql = FakeGQL(_new_board_fields(), boards=[_board(2, "Fleet Roadmap", closed=True)])
-    assert ProjectsManager(gql).plan(_config(_status("Todo", "In Progress", "Done"))) == []
+    assert await ProjectsManager(gql).plan(_config(_status("Todo", "In Progress", "Done"))) == []
 
 
-def test_create_writes_no_field_when_a_later_one_is_unresolvable() -> None:
+async def test_create_writes_no_field_when_a_later_one_is_unresolvable() -> None:
     """An unresolvable field aborts before ANY field write — never a half-reconciled board.
 
     Ordering matters: `Target` is writable and declared first, `Labels` is unresolvable and
     declared second. Checking inside the apply loop would land Target and then fail.
     """
     gql = FakeGQL(_new_board_fields(), boards=[])
-    changes = ProjectsManager(gql).plan(
+    changes = await ProjectsManager(gql).plan(
         _titled(
             ProjectField(name="Target", data_type="date"),
             ProjectField(name="Labels", data_type="text"),
@@ -591,6 +595,6 @@ def test_create_writes_no_field_when_a_later_one_is_unresolvable() -> None:
     )
 
     with pytest.raises(ConfigError, match="can't be reconciled"):
-        changes[0].apply()
+        await changes[0].apply()
     assert gql.mutations == []  # the board exists, but not one field was written
     assert len(gql.created) == 1

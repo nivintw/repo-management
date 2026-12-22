@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import enum
 from contextlib import contextmanager
@@ -46,7 +47,7 @@ from repo_management.roadmap import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Awaitable, Callable, Generator
 
     from repo_management.changes import Change
     from repo_management.config import Config
@@ -119,7 +120,6 @@ def _api_errors() -> Generator[None]:
     except (ConfigError, ProjectError, OSError) as exc:
         raise _fail(str(exc)) from exc
     except Exception as exc:
-        # A bug outside any repo's containment: one error line, plus the traceback to find it.
         head, _, stack = describe_failure(exc).partition("\n")
         error = _fail(head)
         if stack:
@@ -136,24 +136,38 @@ def _detail(line: str, detail: str) -> None:
 
 
 def _print_plans(plans: list[Plan]) -> None:
-    """Print each plan: an in-sync line, or a header plus one line per change and diagnostic."""
+    """Print each plan: warnings, an in-sync line, or a header plus changes and diagnostics."""
     for item in plans:
         title = escape(item.title)
-        if not item.changes:
-            console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync")
+        if not item.changes and not item.warnings:
+            suffix = f" ({escape(item.note)})" if item.note else ""
+            console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync{suffix}")
+            continue
+        if not item.changes and item.warnings:
+            for warning in item.warnings:
+                console.print(
+                    f"[yellow]⚠[/yellow] [bold]{title}[/bold]: {escape(warning)}",
+                    soft_wrap=True,
+                )
             continue
         header = f"{len(item.actionable)} change(s)"
         if item.problems:
             header += f", {len(item.problems)} problem(s)"
         console.print(f"[bold]{title}[/bold] — {header}:")
+        for warning in item.warnings:
+            console.print(f"  [yellow]⚠[/yellow] {escape(warning)}", soft_wrap=True)
         for change in item.changes:
             console.print(f"  {escape(change.describe())}", soft_wrap=True)
 
 
 def _report_plans(plans: list[Plan], noun: str) -> None:
-    """Print the change count, then exit non-zero if any plan has a problem."""
+    """Print the change count (plus any warnings), then exit non-zero on problems."""
     total = sum(len(item.actionable) for item in plans)
-    console.print(f"\n{total} change(s) across {len(plans)} {noun}(s).")
+    warning_count = sum(len(item.warnings) for item in plans)
+    summary = f"\n{total} change(s) across {len(plans)} {noun}(s)."
+    if warning_count:
+        summary += f" ({warning_count} warning(s))"
+    console.print(summary)
     unhealthy = [item for item in plans if item.problems]
     if unhealthy:
         problems = sum(len(item.problems) for item in unhealthy)
@@ -162,12 +176,14 @@ def _report_plans(plans: list[Plan], noun: str) -> None:
         raise _fail(msg)
 
 
-def _apply(plans: list[Plan], noun: str, *, yes: bool) -> None:
-    """Write every plan that has no problem, then report and exit non-zero on any shortfall.
-
-    A plan with a problem, or whose payloads won't resolve, is skipped; a failed write costs
-    only itself. Shared by repo ``apply`` and the ``projects`` writers.
-    """
+async def _apply_async(
+    plans: list[Plan],
+    noun: str,
+    *,
+    yes: bool,
+    state: list[tuple[list[Plan], list[ApplyReport]]],
+) -> None:
+    """Write every plan that has no problem, then report and exit non-zero on any shortfall."""
     with _api_errors():
         ready: list[Plan] = []
         skipped: list[str] = []
@@ -187,12 +203,15 @@ def _apply(plans: list[Plan], noun: str, *, yes: bool) -> None:
             msg = "aborted"
             raise _fail(msg)
         reports: list[ApplyReport] = []
+        state.append((writable, reports))
         try:
-            apply_plans(writable, reports)
+            await apply_plans(writable, reports)
         except BaseException:
+            state.clear()
             _print_outcomes(reports, noun)
             _print_interrupted(writable, reports)
             raise
+        state.clear()
     _print_outcomes(reports, noun)
     failed = [report for report in reports if report.failed]
     parts = []
@@ -206,6 +225,24 @@ def _apply(plans: list[Plan], noun: str, *, yes: bool) -> None:
         raise _fail("; ".join(parts) + ".")
 
 
+def _run_apply_coro(
+    coro: Callable[[list[tuple[list[Plan], list[ApplyReport]]]], Awaitable[None]],
+    noun: str,
+) -> None:
+    """Run an apply coroutine, guaranteeing partial-outcome reporting even on hard Ctrl-C."""
+    state: list[tuple[list[Plan], list[ApplyReport]]] = []
+    try:
+        asyncio.run(coro(state))
+    except BaseException:
+        # KeyboardInterrupt inside a child Task can unwind asyncio.run before the inner
+        # `except BaseException` executes; flush partial outcomes here if not already printed.
+        if state:
+            writable, reports = state.pop()
+            _print_outcomes(reports, noun)
+            _print_interrupted(writable, reports)
+        raise
+
+
 def _print_outcomes(reports: list[ApplyReport], noun: str) -> None:
     applied = sum(len(report.applied) for report in reports)
     if applied:
@@ -217,14 +254,14 @@ def _print_outcomes(reports: list[ApplyReport], noun: str) -> None:
 
 
 def _print_interrupted(writable: list[Plan], reports: list[ApplyReport]) -> None:
-    """After an interruption, name the plan it stopped in and the plans never reached."""
-    if reports and reports[-1].unconfirmed:
-        report = reports[-1]
-        err_console.print(
-            f"[yellow]not finished[/yellow]: {escape(report.plan.title)} "
-            f"({report.unconfirmed} change(s) not confirmed)",
-            soft_wrap=True,
-        )
+    """After an interruption, name plans with unconfirmed writes and any never reached."""
+    for report in reports:
+        if report.unconfirmed:
+            err_console.print(
+                f"[yellow]not finished[/yellow]: {escape(report.plan.title)} "
+                f"({report.unconfirmed} change(s) not confirmed)",
+                soft_wrap=True,
+            )
     unreached = [item.title for item in writable[len(reports) :]]
     if unreached:
         err_console.print(
@@ -248,14 +285,6 @@ def _targets(config_dir: Path, repo: str | None) -> list[tuple[str, Config]]:
     return selected
 
 
-def _plans(
-    targets: list[tuple[str, Config]], token: str | None, *, force_secrets: bool
-) -> list[Plan]:
-    with _api_errors():
-        get_client(token)  # a missing or malformed token fails once, here, not per repo
-        return plan_repos(lambda: get_client(token), targets, force_secrets=force_secrets)
-
-
 @app.command()
 def validate(config_dir: _ConfigDirOpt = Path("config")) -> None:
     """Validate every config file without contacting GitHub."""
@@ -269,7 +298,6 @@ def list_repos(
     output_format: _ReposFormatOpt = ReposFormat.lines,
 ) -> None:
     """List every managed repo. Reads the config files only."""
-    # Plain stdout, not the rich console: machine output must stay unwrapped and unstyled.
     try:
         if output_format is ReposFormat.names:
             typer.echo(",".join(fleet_repo_names(config_dir)))
@@ -289,7 +317,14 @@ def plan(
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
     """Show the changes needed to reconcile every managed repo (no writes)."""
-    plans = _plans(_targets(config_dir, repo), token, force_secrets=force_secrets)
+    targets = _targets(config_dir, repo)
+
+    async def _run() -> list[Plan]:
+        with _api_errors():
+            async with get_client(token) as client:
+                return await plan_repos(client, targets, force_secrets=force_secrets)
+
+    plans = asyncio.run(_run())
     _print_plans(plans)
     _report_plans(plans, "repo")
 
@@ -303,14 +338,17 @@ def apply(
     yes: _YesOpt = False,
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
-    """Apply the planned changes to every managed repo.
+    """Apply the planned changes to every managed repo."""
+    targets = _targets(config_dir, repo)
 
-    A repo with a problem is skipped and a failed write costs only itself; anything short of a
-    clean run exits non-zero.
-    """
-    plans = _plans(_targets(config_dir, repo), token, force_secrets=force_secrets)
-    _print_plans(plans)
-    _apply(plans, "repo", yes=yes)
+    async def _run(state: list[tuple[list[Plan], list[ApplyReport]]]) -> None:
+        with _api_errors():
+            async with get_client(token) as client:
+                plans = await plan_repos(client, targets, force_secrets=force_secrets)
+                _print_plans(plans)
+                await _apply_async(plans, "repo", yes=yes, state=state)
+
+    _run_apply_coro(_run, "repo")
 
 
 projects_app = typer.Typer(
@@ -332,23 +370,8 @@ def _load_projects(config: Path) -> ProjectsConfig:
         raise _fail(str(exc)) from exc
 
 
-def _project_changes(config: Path, token: str | None) -> tuple[str, list[Change]]:
-    """Return the board's display label and the changes needed to reconcile it."""
-    desired = _load_projects(config)
-    with _api_errors():
-        manager = ProjectsManager(GraphQLClient(get_client(token)))
-        changes = manager.plan(desired)
-        return _board_label(desired, manager.number), changes
-
-
 def _board_label(desired: ProjectsConfig, number: int | None) -> str:
-    """The board's label, naming the concrete number a ``title`` resolved to.
-
-    A title alone doesn't say *which* board a write lands on — and an option removal drops
-    that option from every item that had it — so a plan a user confirms should name the board
-    it actually resolved to. A number-addressed config already reads as `owner/#N`, and a
-    board that doesn't exist yet has no number to name.
-    """
+    """The board's label, naming the concrete number a ``title`` resolved to."""
     if desired.number is not None or number is None:
         return desired.label
     return f"{desired.label} (#{number})"
@@ -370,7 +393,16 @@ def projects_plan(
     token: _TokenOpt = None,
 ) -> None:
     """Show the changes needed to reconcile the board (no writes)."""
-    label, changes = _project_changes(config, token)
+    desired = _load_projects(config)
+
+    async def _run() -> tuple[str, list[Change]]:
+        with _api_errors():
+            async with get_client(token) as client:
+                manager = ProjectsManager(GraphQLClient(client))
+                changes = await manager.plan(desired)
+                return _board_label(desired, manager.number), changes
+
+    label, changes = asyncio.run(_run())
     plans = [Plan(label, changes)]
     _print_plans(plans)
     _report_plans(plans, "board")
@@ -384,26 +416,26 @@ def projects_apply(
     yes: _YesOpt = False,
 ) -> None:
     """Apply the board changes to GitHub, creating the board first if it doesn't exist."""
-    label, changes = _project_changes(config, token)
-    plans = [Plan(label, changes)]
-    _print_plans(plans)
-    _apply(plans, "board", yes=yes)
+    desired = _load_projects(config)
+
+    async def _run(state: list[tuple[list[Plan], list[ApplyReport]]]) -> None:
+        with _api_errors():
+            async with get_client(token) as client:
+                manager = ProjectsManager(GraphQLClient(client))
+                changes = await manager.plan(desired)
+                label = _board_label(desired, manager.number)
+                plans = [Plan(label, changes)]
+                _print_plans(plans)
+                await _apply_async(plans, "board", yes=yes, state=state)
+
+    _run_apply_coro(_run, "board")
 
 
-# The roadmap automations (status / reconcile / insights) all read the board once, sharing
-# the schema manager's GraphQL client and the same board config file.
 _STATUS_DEDUPE_DAYS = 6
 
 _DryRunOpt = Annotated[
     bool, typer.Option("--dry-run", help="Compute and print, but make no writes.")
 ]
-
-
-def _load_board(config: Path, token: str | None) -> tuple[GraphQLClient, Board]:
-    desired = _load_projects(config)
-    with _api_errors():
-        gql = GraphQLClient(get_client(token))
-        return gql, fetch_board(gql, desired)
 
 
 @projects_app.command("status")
@@ -418,24 +450,35 @@ def projects_status(
 ) -> None:
     """Post a weekly roadmap status update (deterministic health label + narrative)."""
     today = dt.datetime.now(tz=dt.UTC).date()
-    gql, board = _load_board(config, token)
-    # A board with no issue/PR items is misconfigured, not finished; never post "COMPLETE" for it.
-    if not any(item.number is not None for item in board.items):
-        msg = f"board {board.title} has no issues/PRs — refusing to post a status update"
-        raise _fail(msg)
-    days = days_since_last_update(board, today)
-    if not force and not dry_run and days is not None and days < _STATUS_DEDUPE_DAYS:
-        console.print(
-            f"[yellow]skip[/yellow]: last update was {days}d ago (<{_STATUS_DEDUPE_DAYS})"
-        )
-        return
-    health, body = build_status_update(board, today)
-    if dry_run:
-        console.print(f"[bold]{board.url}[/bold]\n[bold]{health}[/bold]\n\n{body}")
-        return
-    with _api_errors():
-        post_status_update(gql, board, health, body)
-    console.print(f"[green]✓[/green] posted [bold]{health}[/bold] status update to {board.url}")
+    desired = _load_projects(config)
+
+    async def _run() -> None:
+        with _api_errors():
+            async with get_client(token) as client:
+                gql = GraphQLClient(client)
+                board = await fetch_board(gql, desired)
+                if not any(item.number is not None for item in board.items):
+                    msg = (
+                        f"board {board.title} has no issues/PRs — refusing to post a status update"
+                    )
+                    raise _fail(msg)
+                days = days_since_last_update(board, today)
+                if not force and not dry_run and days is not None and days < _STATUS_DEDUPE_DAYS:
+                    console.print(
+                        f"[yellow]skip[/yellow]: last update was {days}d ago "
+                        f"(<{_STATUS_DEDUPE_DAYS})"
+                    )
+                    return
+                health, body = build_status_update(board, today)
+                if dry_run:
+                    console.print(f"[bold]{board.url}[/bold]\n[bold]{health}[/bold]\n\n{body}")
+                    return
+                await post_status_update(gql, board, health, body)
+                console.print(
+                    f"[green]✓[/green] posted [bold]{health}[/bold] status update to {board.url}"
+                )
+
+    asyncio.run(_run())
 
 
 @projects_app.command("reconcile")
@@ -455,19 +498,27 @@ def projects_reconcile(
 ) -> None:
     """Reconcile each item's Status from its issue state + labels, and archive old closed items."""
     today = dt.datetime.now(tz=dt.UTC).date()
-    gql, board = _load_board(config, token)
-    # Fail loud rather than silently reporting "in sync": a board with no Status field can't
-    # be reconciled at all, and a green no-op every 6h would let its Status drift unnoticed.
-    if board.status_field is None:
-        msg = f"board {board.title} has no 'Status' field — run `projects apply` to create it first"
-        raise _fail(msg)
-    archive = None if archive_after_days < 0 else archive_after_days
-    changes = plan_reconcile(gql, board, today, archive_after_days=archive)
+    desired = _load_projects(config)
 
-    plans = [Plan(board.title, changes)]
-    _print_plans(plans)
-    if not dry_run:
-        _apply(plans, "board", yes=yes)
+    async def _run(state: list[tuple[list[Plan], list[ApplyReport]]]) -> None:
+        with _api_errors():
+            async with get_client(token) as client:
+                gql = GraphQLClient(client)
+                board = await fetch_board(gql, desired)
+                if board.status_field is None:
+                    msg = (
+                        f"board {board.title} has no 'Status' field — run `projects apply` to "
+                        "create it first"
+                    )
+                    raise _fail(msg)
+                archive = None if archive_after_days < 0 else archive_after_days
+                changes = plan_reconcile(gql, board, today, archive_after_days=archive)
+                plans = [Plan(board.title, changes)]
+                _print_plans(plans)
+                if not dry_run:
+                    await _apply_async(plans, "board", yes=yes, state=state)
+
+    _run_apply_coro(_run, "board")
 
 
 @projects_app.command("insights")
@@ -479,7 +530,14 @@ def projects_insights(
     ] = Path("docs/roadmap/insights.svg"),
 ) -> None:
     """Render the board's cross-repo insights to a committed SVG."""
-    _gql, board = _load_board(config, token)
+    desired = _load_projects(config)
+
+    async def _run() -> Board:
+        with _api_errors():
+            async with get_client(token) as client:
+                return await fetch_board(GraphQLClient(client), desired)
+
+    board = asyncio.run(_run())
     svg = render_insights_svg(board)
     with _api_errors():
         output.parent.mkdir(parents=True, exist_ok=True)

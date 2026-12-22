@@ -1,27 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Manager for repository Actions variables.
-
-Unlike secrets, variable values are readable, so an existing variable's value can be
-diffed: it is updated only when the desired value actually differs. Management is per item: a
-variable marked ``absent: true`` is deleted if it exists, and an unlisted one is never touched.
-Values are not sensitive and are shown in plain text in plans.
-
-The diff logic itself lives in :mod:`repo_management.managers._secret_variable`, shared with
-the environments manager's per-environment variables.
-"""
+"""Manager for repository Actions variables."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from repo_management.managers._secret_variable import plan_variables
+from repo_management.managers._secret_variable import SecretVariableScope, plan_variables
 
 if TYPE_CHECKING:
-    from github.Repository import Repository
-
     from repo_management.changes import Change
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import SharedConfig
 
 
@@ -30,6 +20,9 @@ class VariablesManager:
 
     domain = "variables"
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
         """Return changes to create, update, or delete (if ``absent``) the listed variables."""
-        return plan_variables(repo, desired.variables or [], domain=self.domain)
+        scope = SecretVariableScope(client, f"{repo.url}/actions/variables", self.domain)
+        return await plan_variables(scope, desired.variables or [])

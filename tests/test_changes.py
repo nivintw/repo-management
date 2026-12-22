@@ -10,7 +10,7 @@ import pytest
 from repo_management.changes import REDACTED, Action, Change
 
 
-def _noop() -> None:
+async def _noop() -> None:
     pass
 
 
@@ -58,15 +58,14 @@ def test_ordinary_change_is_not_unresolved() -> None:
     assert change.unresolved is False
 
 
-def test_diagnostic_constructor() -> None:
+async def test_diagnostic_constructor() -> None:
     """Change.diagnostic builds an inert, unresolved diagnostic that renders as a `!` line."""
     diagnostic = Change.diagnostic("variables", "variable:REGION", "env FOO not set")
     assert diagnostic.unresolved
     assert (diagnostic.before, diagnostic.after, diagnostic.preflight) == (None, None, None)
     assert diagnostic.describe() == "! [variables] variable:REGION: env FOO not set"
-    # Never applied on the happy path; fails loud if it ever is.
     with pytest.raises(RuntimeError):
-        diagnostic.apply()
+        await diagnostic.apply()
 
 
 def test_diagnostic_invariant_rejects_a_payload() -> None:
@@ -75,9 +74,13 @@ def test_diagnostic_invariant_rejects_a_payload() -> None:
         Change("variables", Action.UPDATE, "variable:X", "old", None, _noop, error="unset")
 
 
-def test_apply_is_invoked() -> None:
-    """The apply callable runs the stored side effect."""
+async def test_apply_is_invoked() -> None:
+    """The async apply callable runs the stored side effect."""
     calls: list[int] = []
-    change = Change("x", Action.CREATE, "t", None, None, lambda: calls.append(1))
-    change.apply()
+
+    async def record() -> None:
+        calls.append(1)
+
+    change = Change("x", Action.CREATE, "t", None, None, record)
+    await change.apply()
     assert calls == [1]

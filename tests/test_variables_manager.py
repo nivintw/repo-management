@@ -5,95 +5,103 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from conftest import make_variable
+from conftest import FakeGitHub, make_repo
 
 from repo_management.changes import Action
 from repo_management.config import SharedConfig, Variable
 from repo_management.managers.variables import VariablesManager
 
+_BASE = "/repos/org/repo/actions/variables"
 
-def test_no_variables_is_noop(repo: MagicMock) -> None:
+
+def _var(name: str, value: str) -> dict[str, object]:
+    return {"name": name, "value": value}
+
+
+async def test_no_variables_is_noop(fake_gh: FakeGitHub) -> None:
     """A repo config without a variables section yields no changes."""
-    desired = SharedConfig()
-    assert VariablesManager().plan(repo, desired) == []
+    assert await VariablesManager().plan(fake_gh.client, make_repo(), SharedConfig()) == []
 
 
-def test_empty_variables_section_skips_the_api(repo: MagicMock) -> None:
-    """An empty list manages nothing, so the live variables aren't even listed."""
-    assert VariablesManager().plan(repo, SharedConfig(variables=[])) == []
-    repo.get_variables.assert_not_called()
+async def test_empty_variables_section_skips_the_api(fake_gh: FakeGitHub) -> None:
+    """An empty list manages nothing, so live variables aren't listed."""
+    assert (
+        await VariablesManager().plan(fake_gh.client, make_repo(), SharedConfig(variables=[])) == []
+    )
+    assert fake_gh.calls == []
 
 
-def test_new_variable_produces_create(repo: MagicMock) -> None:
-    """A variable not in get_variables() yields one create change showing its value."""
-    repo.get_variables.return_value = []
+async def test_new_variable_produces_create(fake_gh: FakeGitHub) -> None:
+    """A missing variable yields CREATE showing its value."""
+    fake_gh.on("GET", _BASE, {"variables": []})
+    fake_gh.on("POST", _BASE, None, status=201)
     desired = SharedConfig(variables=[Variable(name="REGION", value="us-east-1")])
 
-    changes = VariablesManager().plan(repo, desired)
+    changes = await VariablesManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
-    assert change.action is Action.CREATE
-    assert change.target == "variable:REGION"
-    assert (change.before, change.after) == (None, "us-east-1")
-    assert change.secret is False
-    change.apply()
-    repo.create_variable.assert_called_once_with("REGION", "us-east-1")
+    assert (change.action, change.target, change.before, change.after, change.secret) == (
+        Action.CREATE,
+        "variable:REGION",
+        None,
+        "us-east-1",
+        False,
+    )
     assert "us-east-1" in change.describe()
+    await change.apply()
+    assert fake_gh.calls_to("POST", _BASE)[0].json_body == {"name": "REGION", "value": "us-east-1"}
 
 
-def test_unchanged_variable_is_noop(repo: MagicMock) -> None:
+async def test_unchanged_variable_is_noop(fake_gh: FakeGitHub) -> None:
     """A variable whose value already matches yields no change."""
-    repo.get_variables.return_value = [make_variable("REGION", "us-east-1")]
+    fake_gh.on("GET", _BASE, {"variables": [_var("REGION", "us-east-1")]})
     desired = SharedConfig(variables=[Variable(name="REGION", value="us-east-1")])
+    assert await VariablesManager().plan(fake_gh.client, make_repo(), desired) == []
 
-    assert VariablesManager().plan(repo, desired) == []
 
-
-def test_changed_variable_produces_update(repo: MagicMock) -> None:
-    """A variable whose value differs yields one update change with both values shown."""
-    current = make_variable("REGION", "us-east-1")
-    repo.get_variables.return_value = [current]
+async def test_changed_variable_produces_update(fake_gh: FakeGitHub) -> None:
+    """A variable whose value differs yields UPDATE calling PATCH."""
+    fake_gh.on("GET", _BASE, {"variables": [_var("REGION", "us-east-1")]})
+    fake_gh.on("PATCH", f"{_BASE}/REGION", None, status=204)
     desired = SharedConfig(variables=[Variable(name="REGION", value="eu-west-2")])
 
-    changes = VariablesManager().plan(repo, desired)
+    changes = await VariablesManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.UPDATE
-    assert (change.before, change.after) == ("us-east-1", "eu-west-2")
-    change.apply()
-    current.edit.assert_called_once_with("eu-west-2")
+    assert (changes[0].action, changes[0].before, changes[0].after) == (
+        Action.UPDATE,
+        "us-east-1",
+        "eu-west-2",
+    )
+    await changes[0].apply()
+    assert fake_gh.calls_to("PATCH", f"{_BASE}/REGION")[0].json_body == {
+        "name": "REGION",
+        "value": "eu-west-2",
+    }
 
 
-def test_variable_value_from_env_is_resolved(repo: MagicMock, monkeypatch) -> None:  # noqa: ANN001
-    """A variable sourced from the environment resolves its value at plan time."""
+async def test_variable_value_from_env_is_resolved(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A variable sourced from env resolves at plan time."""
     monkeypatch.setenv("DEPLOY_REGION", "ap-south-1")
-    repo.get_variables.return_value = []
+    fake_gh.on("GET", _BASE, {"variables": []})
+    fake_gh.on("POST", _BASE, None, status=201)
     desired = SharedConfig(variables=[Variable(name="REGION", value_from_env="DEPLOY_REGION")])
 
-    changes = VariablesManager().plan(repo, desired)
-
+    changes = await VariablesManager().plan(fake_gh.client, make_repo(), desired)
     assert changes[0].after == "ap-south-1"
-    changes[0].apply()
-    repo.create_variable.assert_called_once_with("REGION", "ap-south-1")
+    await changes[0].apply()
+    assert fake_gh.calls_to("POST", _BASE)[0].json_body == {"name": "REGION", "value": "ap-south-1"}
 
 
-def test_unresolvable_variable_is_a_diagnostic_not_a_crash(
-    repo: MagicMock, monkeypatch: pytest.MonkeyPatch
+async def test_unresolvable_variable_is_a_diagnostic_not_a_crash(
+    fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A variable whose value can't be resolved becomes a diagnostic without aborting the plan.
-
-    Unlike a secret, a variable's value is diff-input, so it's resolved at plan time. But one
-    truly-absent value must not hide the rest of the plan: the stale delete still shows, and the
-    unresolvable variable is a `!` diagnostic that makes the plan a hard failure.
-    """
+    """An unresolvable variable becomes a diagnostic without hiding other changes."""
     monkeypatch.delenv("VAR_SRC", raising=False)
-    stale = make_variable("STALE", "old")
-    repo.get_variables.return_value = [stale]
+    fake_gh.on("GET", _BASE, {"variables": [_var("STALE", "old")]})
     desired = SharedConfig(
         variables=[
             Variable(name="REGION", value_from_env="VAR_SRC"),
@@ -101,63 +109,47 @@ def test_unresolvable_variable_is_a_diagnostic_not_a_crash(
         ]
     )
 
-    changes = VariablesManager().plan(repo, desired)  # must not raise
+    changes = await VariablesManager().plan(fake_gh.client, make_repo(), desired)
 
-    by_target = {change.target: change for change in changes}
-    assert by_target["variable:STALE"].action is Action.DELETE  # the rest of the plan survives
+    by_target = {c.target: c for c in changes}
+    assert by_target["variable:STALE"].action is Action.DELETE
     problem = by_target["variable:REGION"]
     assert problem.unresolved
     assert problem.describe().startswith("! [variables] variable:REGION:")
-    # The diagnostic is never applied (the CLI refuses first), but fails loud if it ever were.
     with pytest.raises(RuntimeError):
-        problem.apply()
+        await problem.apply()
 
 
-def test_unlisted_variable_is_untouched(repo: MagicMock) -> None:
-    """Management is per item: a variable the config doesn't list is never deleted."""
-    repo.get_variables.return_value = [make_variable("OTHER", "old")]
+async def test_unlisted_variable_is_untouched(fake_gh: FakeGitHub) -> None:
+    """Unlisted variables are never deleted."""
+    fake_gh.on("GET", _BASE, {"variables": [_var("OTHER", "old")]})
     desired = SharedConfig(variables=[Variable(name="WANTED", value="v")])
-
-    changes = VariablesManager().plan(repo, desired)
-
-    assert {change.target: change.action for change in changes} == {
-        "variable:WANTED": Action.CREATE
-    }
+    changes = await VariablesManager().plan(fake_gh.client, make_repo(), desired)
+    assert {c.target: c.action for c in changes} == {"variable:WANTED": Action.CREATE}
 
 
-def test_absent_variable_is_deleted_when_present(repo: MagicMock) -> None:
-    """``absent: true`` deletes an existing variable without resolving its value fields."""
-    stale = make_variable("RETIRED", "old")
-    repo.get_variables.return_value = [stale]
+async def test_absent_variable_deleted_and_case_insensitive(fake_gh: FakeGitHub) -> None:
+    """absent: true deletes existing variables matched case-insensitively."""
+    fake_gh.on("GET", _BASE, {"variables": [_var("REGION", "us")]})
+    fake_gh.on("DELETE", f"{_BASE}/REGION", None, status=204)
     with pytest.warns(UserWarning, match="absent: true"):
         desired = SharedConfig(
-            variables=[Variable(name="RETIRED", value_from_env="UNSET_VAR", absent=True)]
+            variables=[Variable(name="region", value_from_env="UNSET_VAR", absent=True)]
         )
 
-    changes = VariablesManager().plan(repo, desired)
-
-    assert [(change.target, change.action) for change in changes] == [
-        ("variable:RETIRED", Action.DELETE)
-    ]
-    assert (changes[0].before, changes[0].after) == ("old", None)
-    changes[0].apply()
-    stale.delete.assert_called_once_with()
-
-
-def test_absent_variable_missing_is_noop(repo: MagicMock) -> None:
-    """``absent: true`` on a variable that doesn't exist plans nothing."""
-    desired = SharedConfig(variables=[Variable(name="RETIRED", absent=True)])
-
-    assert VariablesManager().plan(repo, desired) == []
-
-
-def test_absent_variable_matches_the_live_name_case_insensitively(repo: MagicMock) -> None:
-    """GitHub stores variable names uppercase; a config's lowercase name still matches."""
-    stale = make_variable("REGION", "us")
-    repo.get_variables.return_value = [stale]
-
-    [change] = VariablesManager().plan(
-        repo, SharedConfig(variables=[Variable(name="region", absent=True)])
+    [change] = await VariablesManager().plan(fake_gh.client, make_repo(), desired)
+    assert (change.action, change.target, change.before, change.after) == (
+        Action.DELETE,
+        "variable:REGION",
+        "us",
+        None,
     )
+    await change.apply()
+    assert len(fake_gh.calls_to("DELETE", f"{_BASE}/REGION")) == 1
 
-    assert (change.action, change.target) == (Action.DELETE, "variable:REGION")
+
+async def test_absent_variable_missing_is_noop(fake_gh: FakeGitHub) -> None:
+    """absent: true on a nonexistent variable is a no-op."""
+    fake_gh.on("GET", _BASE, {"variables": []})
+    desired = SharedConfig(variables=[Variable(name="RETIRED", absent=True)])
+    assert await VariablesManager().plan(fake_gh.client, make_repo(), desired) == []

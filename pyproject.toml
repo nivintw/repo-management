@@ -15,8 +15,9 @@ classifiers = [
   "Operating System :: OS Independent",
 ]
 dependencies = [
+  "httpx[http2]>=0.29.0",
   "pydantic>=2.13.4",
-  "pygithub>=2.9.1",
+  "pynacl>=1.6.2",
   "pyyaml>=6.0.3",
   "typer>=0.26.7",
 ]
@@ -31,6 +32,7 @@ Changelog = "https://github.com/nivintw/repo-management/blob/main/CHANGELOG.md"
 repo-management = "repo_management.cli:main"
 
 [dependency-groups]
+ci = ["pyjwt[crypto]>=2.15.1"]
 # One line keeps it green-on-arrival under taplo, which collapses short arrays after render.
 # The ruff floor is fleet-wide, not this repo's target-version specifically: raised to
 # >=0.12 for py314 support (copier-everything#73/v1.3.2), and it works fine against every
@@ -38,7 +40,13 @@ repo-management = "repo_management.cli:main"
 # a newer floor than this one provides.
 # ty is pre-1.0 and evolves quickly, so ">=0.0.1" is a permissive floor, not a meaningful one —
 # Renovate keeps the resolved version current regardless.
-dev = ["ruff>=0.12", "ty>=0.0.1", "pytest>=8", "pytest-cov>=5"]
+dev = [
+  "ruff>=0.12",
+  "ty>=0.0.1",
+  "pytest>=8",
+  "pytest-cov>=5",
+  "pytest-asyncio>=1.5.0",
+]
 
 [tool.uv]
 package = true
@@ -60,6 +68,8 @@ packages = ["src/repo_management"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 # Coverage gate — measure the package, fail under 90%.
 addopts = "--cov=repo_management --cov-report=term-missing --cov-fail-under=90"
 

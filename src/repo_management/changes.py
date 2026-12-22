@@ -3,15 +3,20 @@
 
 """The :class:`Change` type — one planned modification to a repository or Projects board.
 
-Managers return ``Change`` objects from their ``plan`` method. Each change carries a
-human-readable before/after for display plus an ``apply`` callable that performs the
+Managers return ``Change`` objects from their async ``plan`` method. Each change carries a
+human-readable before/after for display plus an async ``apply`` callable that performs the
 write. ``plan`` and ``apply`` therefore share a single code path: the CLI prints changes
-during ``plan`` and invokes ``change.apply()`` during ``apply``.
+during ``plan`` and awaits ``change.apply()`` during ``apply``.
 
 A change may also carry a ``preflight`` — a side-effect-free callable that resolves the
 write's payload (e.g. a secret value from the environment) so ``apply`` can validate every
 write *before* performing the first one; a plan whose payload won't resolve isn't written at
 all. A write the API rejects costs only that change.
+
+``wave`` orders dependent writes within a single plan without serializing independent ones:
+changes in the same wave run concurrently, and ascending waves run in order (e.g. ``wave=0``
+deletes finish before ``wave=1`` replacement creates or branch-policy patterns, and
+``wave=10`` archives a repository only after every other write has succeeded).
 
 And a *diagnostic* :class:`Change` (built via :meth:`Change.diagnostic`) stands in for
 something the plan can't act on — a desired value that wouldn't resolve or can't take effect,
@@ -26,9 +31,15 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
 REDACTED = "***"
+
+# Wave constants for ordering dependent writes within a single repository plan.
+WAVE_UNARCHIVE = -1
+WAVE_DEFAULT = 0
+WAVE_FOLLOW_UP = 1
+WAVE_ARCHIVE = 10
 
 
 class Action(StrEnum):
@@ -49,7 +60,7 @@ class Change:
         target: A short identifier for the thing changing, e.g. ``"label:bug"``.
         before: The current value (``None`` for a creation).
         after: The desired value (``None`` for a deletion).
-        apply: Callable performing the write against the GitHub API.
+        apply: Async callable performing the write against the GitHub API.
         secret: When true, ``before``/``after`` are redacted in :meth:`describe`.
         preflight: Optional side-effect-free callable that resolves this write's payload (e.g.
             reads a secret's value from the environment). ``apply`` runs every change's
@@ -59,6 +70,8 @@ class Change:
         error: When set, this is a *diagnostic*, not a change to apply — a desired value that
             can't be applied (see :attr:`unresolved` and :meth:`diagnostic`). Build one only
             via :meth:`diagnostic`, which keeps the payload inert and the ``apply`` fail-loud.
+        wave: Execution wave within a plan. Same-wave changes run concurrently; higher waves
+            run after lower waves complete.
     """
 
     domain: str
@@ -66,15 +79,14 @@ class Change:
     target: str
     before: object | None
     after: object | None
-    apply: Callable[[], None]
+    apply: Callable[[], Awaitable[None]]
     secret: bool = False
     preflight: Callable[[], None] | None = None
     error: str | None = None
+    wave: int = WAVE_DEFAULT
 
     def __post_init__(self) -> None:
         """Reject an illegal half-diagnostic: an ``error`` set alongside a write payload."""
-        # A diagnostic carries no write: no before/after payload and nothing to preflight. Guard
-        # the invariant at construction so an illegal half-diagnostic can't be built by hand.
         if self.error is not None and (
             self.before is not None or self.after is not None or self.preflight is not None
         ):
@@ -94,7 +106,7 @@ class Change:
         ``apply`` raises, so if it is ever invoked it fails loud rather than writing.
         """
 
-        def _apply() -> None:
+        async def _apply() -> None:
             msg = f"refusing to apply a diagnostic: {error}"
             raise RuntimeError(msg)
 
