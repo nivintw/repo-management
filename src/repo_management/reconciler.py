@@ -1,51 +1,86 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Reconciliation engine: turn desired config into planned and applied changes.
+"""Async reconciliation engine: turn desired config into planned and applied changes.
 
-Every repository, every manager within a repository, and every write is independent. A failed
-manager or repository read becomes a ``!`` diagnostic, and that repository isn't written; a
-failed write costs only itself. The rest of the run carries on and the CLI exits non-zero at
-the end.
+Every repository, every manager within a repository, and every independent write runs
+concurrently on ``asyncio`` through a single shared :class:`AsyncGitHubClient`.
+
+- **Missing repositories (HTTP 404):** planned as a single ``+ [repo] create`` change that
+  creates the repository with its declared visibility/settings and immediately reconciles all
+  configured sections in the same apply run.
+- **Archived repositories:**
+  - When ``settings.archived`` is omitted (unmanaged): skipped with zero extra API calls and a
+    warning advising removal from config (or setting ``settings.archived: false``), exiting 0.
+  - When ``settings.archived: true``: skipped cleanly as in sync (archived).
+  - When ``settings.archived: false``: unarchived first, then reconciled in the same apply run.
+- **Wave ordering:** writes within a plan run concurrently per ``wave`` in ascending order,
+  and ``WAVE_ARCHIVE`` is skipped if any earlier write in that repository failed.
 """
 
 from __future__ import annotations
 
-import queue
-import threading
+import asyncio
 import traceback
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from github import GithubException
+import httpx
 
-from repo_management.changes import Change
-from repo_management.client import FLEET_FATAL, api_message, get_repo, source_secret_timestamps
+from repo_management.changes import WAVE_ARCHIVE, WAVE_UNARCHIVE, Action, Change
+from repo_management.client import (
+    FLEET_FATAL,
+    AsyncGitHubClient,
+    GitHubError,
+    NotFoundError,
+    Repo,
+    api_message,
+    source_secret_timestamps,
+)
 from repo_management.config import ConfigError
 from repo_management.managers import build_managers
+from repo_management.managers._secret_variable import unresolved_variable
 from repo_management.managers.projects import ProjectError
+from repo_management.ruleset import UpdateRule
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
     from datetime import datetime
 
-    from github import Github
-    from github.Repository import Repository
-
     from repo_management.config import SharedConfig
+    from repo_management.managers import Manager
 
-# Each repo's plan is a chain of sequential API reads, so the run is latency-bound; planning
-# several repos at once is what keeps a full run short.
-_WORKERS = 8
 # Failures whose message already says everything: an API rejection, a config or board problem,
-# or a network error (`requests`' exceptions subclass OSError). Anything else is a bug here and
-# keeps its traceback.
-EXPECTED_FAILURES = (GithubException, ConfigError, ProjectError, OSError)
+# or a network error. Anything else is a bug here and keeps its traceback.
+EXPECTED_FAILURES = (GitHubError, ConfigError, ProjectError, httpx.HTTPError, OSError)
+
+_ARCHIVED_WARNING = (
+    "archived on GitHub — skipped (remove from config, or set settings.archived: false to "
+    "unarchive)"
+)
+
+_SECTION_ATTRS = (
+    "settings",
+    "actions",
+    "security",
+    "rulesets",
+    "labels",
+    "collaborators",
+    "teams",
+    "codeowners",
+    "webhooks",
+    "deploy_keys",
+    "autolinks",
+    "pages",
+    "secrets",
+    "variables",
+    "environments",
+)
 
 
 def summarize(exc: Exception) -> str:
     """One line naming the exception type and what GitHub or the code said."""
-    detail = api_message(exc) if isinstance(exc, GithubException) else str(exc)
+    detail = api_message(exc) if isinstance(exc, GitHubError) else str(exc)
     return f"{type(exc).__name__}: {detail}"
 
 
@@ -57,16 +92,27 @@ def describe_failure(exc: Exception) -> str:
     return f"{summarize(exc)}\n{stack}"
 
 
-def _contain(action: Callable[[], object]) -> str | None:
-    """Run ``action``; return its failure described, or ``None`` if it succeeded.
+async def _contain_async(action: Callable[[], Awaitable[object]]) -> str | None:
+    """Await ``action``; return its failure described, or ``None`` if it succeeded.
 
-    A rejected token is re-raised: it fails every repo alike, so it ends the run.
+    A rejected token (``FLEET_FATAL``) is re-raised: it fails every repo alike and ends the run.
     """
+    try:
+        await action()
+    except FLEET_FATAL:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one unit's failure must never stop the others
+        return describe_failure(exc)
+    return None
+
+
+def _contain_sync(action: Callable[[], object]) -> str | None:
+    """Run sync ``action``; return its failure described, or ``None`` if it succeeded."""
     try:
         action()
     except FLEET_FATAL:
         raise
-    except Exception as exc:  # noqa: BLE001 - one unit's failure must never stop the others
+    except Exception as exc:  # noqa: BLE001 - preflight containment
         return describe_failure(exc)
     return None
 
@@ -77,6 +123,8 @@ class Plan:
 
     title: str
     changes: list[Change] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    note: str | None = None
 
     @property
     def actionable(self) -> list[Change]:
@@ -103,100 +151,271 @@ class ApplyReport:
         return len(self.plan.actionable) - len(self.applied) - len(self.failed)
 
 
-def plan_repo(
-    repo: Repository,
+async def _gather_fail_fast[T](coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+    """Run coroutines concurrently; cancel and drain all siblings before propagating errors."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    if not tasks:
+        return []
+    try:
+        return list(await asyncio.gather(*tasks))
+    except GeneratorExit:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        raise
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def plan_repo(
+    client: AsyncGitHubClient,
+    repo: Repo,
     desired: SharedConfig,
     *,
     force_secrets: bool = False,
     source_secrets: Mapping[str, datetime] | None = None,
 ) -> list[Change]:
-    """Every manager's changes for one repository; a manager that raises becomes a diagnostic."""
-    changes: list[Change] = []
-    for manager in build_managers(force_secrets=force_secrets, source_secrets=source_secrets):
-        error = _contain(lambda manager=manager: changes.extend(manager.plan(repo, desired)))
+    """Every manager's changes for one repository, planned concurrently in registry order."""
+    managers = build_managers(force_secrets=force_secrets, source_secrets=source_secrets)
+
+    async def run_manager(manager: Manager) -> list[Change]:
+        result: list[Change] = []
+
+        async def _call() -> None:
+            result.extend(await manager.plan(client, repo, desired))
+
+        error = await _contain_async(_call)
         if error is not None:
-            changes.append(Change.diagnostic(manager.domain, "plan", error))
-    return changes
+            return [Change.diagnostic(manager.domain, "plan", error)]
+        return result
+
+    grouped = await _gather_fail_fast(run_manager(manager) for manager in managers)
+    return [change for group in grouped for change in group]
 
 
-def plan_repos(
-    connect: Callable[[], Github],
+async def plan_repos(
+    client: AsyncGitHubClient,
     targets: Sequence[tuple[str, SharedConfig]],
     *,
     force_secrets: bool = False,
 ) -> list[Plan]:
-    """Plan each ``(repo, settings)`` target concurrently, returning plans in target order.
-
-    ``connect`` builds a GitHub client; each worker thread gets its own, since a PyGithub client
-    holds one stateful connection. A repo that can't be fetched or planned becomes a plan with
-    one diagnostic.
-    """
+    """Plan every ``(repo, settings)`` target concurrently, returning plans in target order."""
     read_timestamps = not force_secrets and any(
         secret.value_from_env is not None
         for _, desired in targets
         for secret in desired.all_secrets()
     )
-    source_secrets = source_secret_timestamps(connect()) if read_timestamps else {}
-    local = threading.local()
+    source_secrets = await source_secret_timestamps(client) if read_timestamps else {}
 
-    def plan_one(target: tuple[str, SharedConfig]) -> Plan:
+    async def plan_one(target: tuple[str, SharedConfig]) -> Plan:
         name, desired = target
-        if not hasattr(local, "client"):
-            local.client = connect()
-        changes: list[Change] = []
-        error = _contain(
-            lambda: changes.extend(
-                plan_repo(
-                    get_repo(local.client, name),
-                    desired,
-                    force_secrets=force_secrets,
-                    source_secrets=source_secrets,
-                )
+        try:
+            repo = await client.get_repo(name)
+        except FLEET_FATAL:
+            raise
+        except NotFoundError:
+            return _plan_missing_repo(
+                client,
+                name,
+                desired,
+                force_secrets=force_secrets,
+                source_secrets=source_secrets,
             )
+        except Exception as exc:  # noqa: BLE001 - one repo's read failure becomes a diagnostic
+            return Plan(name, [Change.diagnostic("repo", "plan", describe_failure(exc))])
+
+        if repo.archived:
+            return await _plan_archived_repo(
+                client,
+                repo,
+                desired,
+                force_secrets=force_secrets,
+                source_secrets=source_secrets,
+            )
+
+        changes = await plan_repo(
+            client,
+            repo,
+            desired,
+            force_secrets=force_secrets,
+            source_secrets=source_secrets,
         )
-        if error is not None:
-            changes = [Change.diagnostic("repo", "plan", error)]
         return Plan(name, changes)
 
-    return _run_concurrently(plan_one, targets)
+    return await _gather_fail_fast(plan_one(target) for target in targets)
 
 
-def _run_concurrently[T, R](work: Callable[[T], R], items: Sequence[T]) -> list[R]:
-    """Run ``work`` over ``items`` on up to ``_WORKERS`` threads, returning results in order.
+def _declared_sections(desired: SharedConfig) -> list[str]:
+    """Ordered list of sections declared on ``desired``."""
+    return [attr for attr in _SECTION_ATTRS if getattr(desired, attr) is not None]
 
-    The first exception any worker raises is re-raised at once, and workers are daemon threads,
-    so neither a failure nor Ctrl-C has to wait on a worker that is still retrying a request.
-    """
-    slots: dict[int, R] = {}
-    pending = iter(enumerate(items))
-    lock = threading.Lock()
-    stop = threading.Event()
-    finished: queue.Queue[BaseException | None] = queue.Queue()
 
-    def worker() -> None:
-        while not stop.is_set():
-            with lock:
-                item = next(pending, None)
-            if item is None:
-                return
-            index, value = item
+def _preflight_repo_payloads(desired: SharedConfig) -> None:
+    """Resolve all declared write-only secrets before creating or unarchiving a repository."""
+    for secret in desired.all_secrets():
+        if not secret.absent:
+            secret.resolve()
+    for webhook in desired.webhooks or []:
+        if not webhook.absent:
+            webhook.resolve_secret()
+
+
+def _check_variable_diagnostics(desired: SharedConfig) -> list[Change]:
+    """Emit plan-time diagnostics for any declared variable whose value cannot resolve."""
+    diagnostics: list[Change] = []
+    for variable in desired.variables or []:
+        if variable.absent:
+            continue
+        try:
+            variable.resolve()
+        except ConfigError as exc:
+            diagnostics.append(unresolved_variable(variable.name, str(exc), "variables"))
+    for env in desired.environments or []:
+        prefix = f"environment:{env.name}:"
+        for variable in env.variables or []:
+            if variable.absent:
+                continue
             try:
-                slots[index] = work(value)
-            except BaseException as exc:  # noqa: BLE001 - handed to the caller's thread below
-                finished.put(exc)
-                return
-            finished.put(None)
+                variable.resolve()
+            except ConfigError as exc:
+                diagnostics.append(
+                    unresolved_variable(variable.name, str(exc), "environments", prefix)
+                )
+    return diagnostics
 
-    for _ in range(min(_WORKERS, len(items))):
-        threading.Thread(target=worker, daemon=True).start()
-    try:
-        for _ in items:
-            error = finished.get()
-            if error is not None:
-                raise error
-    finally:
-        stop.set()
-    return [slots[index] for index in range(len(items))]
+
+def _visibility_preview(desired: SharedConfig) -> str:
+    settings = desired.settings
+    if settings is None:
+        return "private"
+    if settings.visibility is not None:
+        return settings.visibility
+    if settings.private is False:
+        return "public"
+    return "private"
+
+
+def _check_missing_repo_diagnostics(desired: SharedConfig) -> list[Change]:
+    """Emit plan-time diagnostics that can be detected before creating a repository."""
+    diagnostics = _check_variable_diagnostics(desired)
+    for ruleset in desired.rulesets or []:
+        if ruleset.absent:
+            continue
+        if any(
+            isinstance(rule, UpdateRule)
+            and "update_allows_fetch_and_merge" in rule.parameters.model_fields_set
+            for rule in ruleset.rules
+        ):
+            diagnostics.append(
+                Change.diagnostic(
+                    "rulesets",
+                    f"ruleset:{ruleset.name}",
+                    "update_allows_fetch_and_merge has no effect because a newly created "
+                    "repository is not a fork: GitHub discards the setting, and there is no "
+                    "upstream to sync from. Remove it, or move this repo to a config that "
+                    "doesn't set it",
+                )
+            )
+    return diagnostics
+
+
+def _plan_missing_repo(
+    client: AsyncGitHubClient,
+    full_name: str,
+    desired: SharedConfig,
+    *,
+    force_secrets: bool,
+    source_secrets: Mapping[str, datetime],
+) -> Plan:
+    """Plan creation + immediate reconciliation for a repository that returned 404."""
+    sections = _declared_sections(desired)
+    after: dict[str, Any] = {
+        "visibility": _visibility_preview(desired),
+        "sections": sections,
+    }
+    if desired.settings and desired.settings.description is not None:
+        after["description"] = desired.settings.description
+    plan_warnings: list[str] = []
+    if desired.settings and desired.settings.archived is True:
+        after["archived"] = True
+        plan_warnings.append(
+            "settings.archived is true — this repository will be created empty and immediately "
+            "archived"
+        )
+
+    async def apply() -> None:
+        repo = await client.create_repo(full_name, desired)
+        follow_up = await plan_repo(
+            client,
+            repo,
+            desired,
+            force_secrets=force_secrets,
+            source_secrets=source_secrets,
+        )
+        await _apply_follow_up(full_name, "created", follow_up)
+
+    create = Change(
+        domain="repo",
+        action=Action.CREATE,
+        target=full_name,
+        before=None,
+        after=after,
+        apply=apply,
+        preflight=lambda: _preflight_repo_payloads(desired),
+    )
+    diagnostics = _check_missing_repo_diagnostics(desired)
+    return Plan(full_name, [create, *diagnostics], warnings=plan_warnings)
+
+
+async def _plan_archived_repo(
+    client: AsyncGitHubClient,
+    repo: Repo,
+    desired: SharedConfig,
+    *,
+    force_secrets: bool,
+    source_secrets: Mapping[str, datetime],
+) -> Plan:
+    """Handle a repository that is currently archived on GitHub."""
+    want_archived = desired.settings.archived if desired.settings is not None else None
+    if want_archived is None:
+        return Plan(repo.full_name, warnings=[_ARCHIVED_WARNING])
+    if want_archived is True:
+        return Plan(repo.full_name, note="archived")
+
+    # settings.archived is explicitly False -> plan every section upfront so `plan` previews all
+    # post-unarchive writes (including authoritative deletes). SettingsManager puts the unarchive
+    # PATCH in WAVE_UNARCHIVE so it lands before every other wave.
+    changes = await plan_repo(
+        client,
+        repo,
+        desired,
+        force_secrets=force_secrets,
+        source_secrets=source_secrets,
+    )
+    return Plan(repo.full_name, changes)
+
+
+async def _apply_follow_up(full_name: str, verb: str, changes: list[Change]) -> None:
+    """Apply follow-up changes after creating a repository."""
+    blocked = [change for change in changes if change.unresolved]
+    if blocked:
+        detail = "; ".join(f"{change.target}: {change.error}" for change in blocked)
+        msg = f"repository {full_name!r} was {verb}, but follow-up planning failed: {detail}"
+        raise ConfigError(msg)
+
+    report = ApplyReport(Plan(full_name, changes))
+    await _apply_one_plan(report)
+    if report.failed:
+        detail = "; ".join(f"{change.target}: {err}" for change, err in report.failed)
+        msg = (
+            f"repository {full_name!r} was {verb}, but applying follow-up changes failed: "
+            f"{detail} (re-run apply to finish)"
+        )
+        raise ConfigError(msg)
 
 
 def preflight_plan(plan: Plan) -> str | None:
@@ -209,21 +428,45 @@ def preflight_plan(plan: Plan) -> str | None:
             if change.preflight is not None:
                 change.preflight()
 
-    return _contain(resolve_payloads)
+    return _contain_sync(resolve_payloads)
 
 
-def apply_plans(plans: Sequence[Plan], reports: list[ApplyReport]) -> None:
-    """Attempt every actionable change of every plan, in order.
+async def _apply_one_plan(report: ApplyReport) -> None:
+    """Apply a single plan's actionable changes wave-by-wave, concurrently within each wave."""
+    actionable = report.plan.actionable
+    if not actionable:
+        return
+    waves = sorted({change.wave for change in actionable})
+    unarchive_failed = False
+    for wave in waves:
+        wave_changes = [change for change in actionable if change.wave == wave]
+        if unarchive_failed:
+            for change in wave_changes:
+                report.failed.append((change, "skipped because unarchiving failed"))
+            continue
+        if wave >= WAVE_ARCHIVE and report.failed:
+            for change in wave_changes:
+                report.failed.append((change, "skipped archiving because an earlier write failed"))
+            continue
 
-    Each outcome is recorded into ``reports`` as it lands, so an interrupted apply still knows
-    which writes landed, which plan it stopped in, and which plans it never reached.
-    """
-    for plan in plans:
-        report = ApplyReport(plan)
-        reports.append(report)
-        for change in plan.actionable:
-            error = _contain(change.apply)
+        async def _run_change(change: Change) -> None:
+            error = await _contain_async(change.apply)
             if error is None:
                 report.applied.append(change)
             else:
                 report.failed.append((change, error))
+
+        await _gather_fail_fast(_run_change(change) for change in wave_changes)
+        if wave <= WAVE_UNARCHIVE and report.failed:
+            unarchive_failed = True
+
+
+async def apply_plans(plans: Sequence[Plan], reports: list[ApplyReport]) -> None:
+    """Attempt every actionable change of every plan concurrently across repos and waves.
+
+    Reports are appended in target order up front so an interrupted apply still knows which
+    writes landed, which plan had unconfirmed writes, and which plans never completed.
+    """
+    batch = [ApplyReport(plan) for plan in plans]
+    reports.extend(batch)
+    await _gather_fail_fast(_apply_one_plan(report) for report in batch)

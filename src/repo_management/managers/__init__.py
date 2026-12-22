@@ -4,7 +4,7 @@
 """Domain managers and the registry the reconciler iterates over.
 
 Each manager handles one slice of repository configuration. A manager exposes a
-``domain`` name and a ``plan`` method returning the :class:`~repo_management.changes.Change`
+``domain`` name and an async ``plan`` method returning the :class:`~repo_management.changes.Change`
 objects needed to bring that slice into the desired state. Managers act only when their
 config section is present; an absent section is left entirely unmanaged.
 """
@@ -33,18 +33,19 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import datetime
 
-    from github.Repository import Repository
-
     from repo_management.changes import Change
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import SharedConfig
 
 
 class Manager(Protocol):
-    """The interface every domain manager implements."""
+    """The async interface every domain manager implements."""
 
     domain: str
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
         """Return the changes needed to reconcile this domain for ``repo``."""
         ...
 

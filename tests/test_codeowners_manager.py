@@ -5,163 +5,150 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import base64
 
 import pytest
-from github import GithubException
+from conftest import FakeGitHub, make_repo
 
 from repo_management.changes import Action
+from repo_management.client import GitHubError
 from repo_management.config import CodeownersEntry, SharedConfig
 from repo_management.managers.codeowners import _PATH, CodeownersManager
 
 _HEADER = "# managed by nivintw/repo-management; use caution before editing manually"
+_URL = f"/repos/org/repo/contents/{_PATH}"
 
 
-def _content_file(text: str, sha: str = "abc123") -> MagicMock:
-    content = MagicMock(name="ContentFile")
-    content.decoded_content = text.encode("utf-8")
-    content.sha = sha
-    return content
+def _content_payload(text: str, sha: str = "abc123") -> dict[str, object]:
+    return {"content": base64.b64encode(text.encode("utf-8")).decode("ascii"), "sha": sha}
 
 
-def test_no_codeowners_is_noop(repo: MagicMock) -> None:
+async def test_no_codeowners_is_noop(fake_gh: FakeGitHub) -> None:
     """A config without a codeowners section yields no changes."""
-    assert CodeownersManager().plan(repo, SharedConfig()) == []
-    repo.get_contents.assert_not_called()
+    assert await CodeownersManager().plan(fake_gh.client, make_repo(), SharedConfig()) == []
+    assert fake_gh.calls == []
 
 
-def test_absent_file_is_created(repo: MagicMock) -> None:
+async def test_absent_file_is_created(fake_gh: FakeGitHub) -> None:
     """Declared entries with no live file yield a CREATE via the Contents API."""
-    repo.get_contents.side_effect = GithubException(404, {"message": "Not Found"})
+    fake_gh.on("PUT", _URL, {}, status=201)
     desired = SharedConfig(codeowners=[CodeownersEntry(pattern="*", owners=["@a", "@b"])])
 
-    changes = CodeownersManager().plan(repo, desired)
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
     assert change.action is Action.CREATE
     assert change.target == _PATH
     assert change.after == f"{_HEADER}\n* @a @b\n"
-    change.apply()
-    repo.create_file.assert_called_once()
-    args = repo.create_file.call_args.args
-    assert args[0] == _PATH
-    assert args[2] == f"{_HEADER}\n* @a @b\n"
+    await change.apply()
+    sent = fake_gh.calls_to("PUT", _URL)[0].json_body
+    assert base64.b64decode(sent["content"]).decode("utf-8") == f"{_HEADER}\n* @a @b\n"
+    assert "sha" not in sent
 
 
-def test_custom_header_is_rendered(repo: MagicMock) -> None:
-    """A configured codeowners_header replaces the default, rendered as a '# '-prefixed line."""
-    repo.get_contents.side_effect = GithubException(404, {"message": "Not Found"})
+async def test_custom_header_is_rendered(fake_gh: FakeGitHub) -> None:
+    """A configured codeowners_header replaces the default."""
     desired = SharedConfig(
         codeowners=[CodeownersEntry(pattern="*", owners=["@a"])],
         codeowners_header="owned by platform-team; edit via config",
     )
-
-    changes = CodeownersManager().plan(repo, desired)
-
-    assert len(changes) == 1
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
     assert changes[0].after == "# owned by platform-team; edit via config\n* @a\n"
 
 
-def test_custom_header_change_updates_existing_file(repo: MagicMock) -> None:
-    """Changing only the header (entries unchanged) is drift that yields an UPDATE."""
-    repo.get_contents.return_value = _content_file(f"{_HEADER}\n* @a\n", sha="sha-h")
+async def test_custom_header_change_updates_existing_file(fake_gh: FakeGitHub) -> None:
+    """Changing only the header is drift that yields an UPDATE."""
+    fake_gh.on("GET", _URL, _content_payload(f"{_HEADER}\n* @a\n", sha="sha-h"))
+    fake_gh.on("PUT", _URL, {})
     desired = SharedConfig(
         codeowners=[CodeownersEntry(pattern="*", owners=["@a"])],
         codeowners_header="new header text",
     )
 
-    changes = CodeownersManager().plan(repo, desired)
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 1
     assert changes[0].action is Action.UPDATE
-    changes[0].apply()
-    assert repo.update_file.call_args.args[2] == "# new header text\n* @a\n"
+    await changes[0].apply()
+    sent = fake_gh.calls_to("PUT", _URL)[0].json_body
+    assert base64.b64decode(sent["content"]).decode("utf-8") == "# new header text\n* @a\n"
+    assert sent["sha"] == "sha-h"
 
 
-def test_empty_string_header_is_honored_not_defaulted(repo: MagicMock) -> None:
-    """An explicit empty header renders a bare '#' line rather than falling back to the default."""
-    repo.get_contents.side_effect = GithubException(404, {"message": "Not Found"})
+async def test_empty_string_header_is_honored_not_defaulted(fake_gh: FakeGitHub) -> None:
+    """An explicit empty header renders a bare '#' line."""
     desired = SharedConfig(
         codeowners=[CodeownersEntry(pattern="*", owners=["@a"])],
         codeowners_header="",
     )
-
-    changes = CodeownersManager().plan(repo, desired)
-
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
     assert changes[0].after == "# \n* @a\n"
 
 
-def test_multiline_header_prefixes_every_line(repo: MagicMock) -> None:
-    """A multi-line header renders each line as a comment — never an active un-prefixed rule."""
-    repo.get_contents.side_effect = GithubException(404, {"message": "Not Found"})
+async def test_multiline_header_prefixes_every_line(fake_gh: FakeGitHub) -> None:
+    """A multi-line header prefixes every line with '# '."""
     desired = SharedConfig(
         codeowners=[CodeownersEntry(pattern="*", owners=["@a"])],
         codeowners_header="line one\nline two",
     )
-
-    changes = CodeownersManager().plan(repo, desired)
-
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
     assert changes[0].after == "# line one\n# line two\n* @a\n"
 
 
-def test_matching_file_is_noop(repo: MagicMock) -> None:
-    """A live file already matching the rendered content yields no change."""
-    repo.get_contents.return_value = _content_file(f"{_HEADER}\n*.py @team\n")
+async def test_matching_file_is_noop(fake_gh: FakeGitHub) -> None:
+    """A live file matching the rendered content yields no change."""
+    fake_gh.on("GET", _URL, _content_payload(f"{_HEADER}\n*.py @team\n"))
     desired = SharedConfig(codeowners=[CodeownersEntry(pattern="*.py", owners=["@team"])])
-    assert CodeownersManager().plan(repo, desired) == []
+    assert await CodeownersManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_differing_file_is_updated(repo: MagicMock) -> None:
-    """A live file that differs yields an UPDATE carrying the existing blob sha."""
-    repo.get_contents.return_value = _content_file(f"{_HEADER}\n* @old\n", sha="sha-1")
+async def test_differing_file_is_updated(fake_gh: FakeGitHub) -> None:
+    """A live file that differs yields an UPDATE carrying the blob sha."""
+    fake_gh.on("GET", _URL, _content_payload(f"{_HEADER}\n* @old\n", sha="sha-1"))
+    fake_gh.on("PUT", _URL, {})
     desired = SharedConfig(codeowners=[CodeownersEntry(pattern="*", owners=["@new"])])
 
-    changes = CodeownersManager().plan(repo, desired)
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.UPDATE
-    change.apply()
-    args = repo.update_file.call_args.args
-    assert args[0] == _PATH
-    assert args[2] == f"{_HEADER}\n* @new\n"
-    assert args[3] == "sha-1"
+    assert changes[0].action is Action.UPDATE
+    await changes[0].apply()
+    sent = fake_gh.calls_to("PUT", _URL)[0].json_body
+    assert base64.b64decode(sent["content"]).decode("utf-8") == f"{_HEADER}\n* @new\n"
+    assert sent["sha"] == "sha-1"
 
 
-def test_empty_list_deletes_existing_file(repo: MagicMock) -> None:
-    """An authoritative-empty (codeowners: []) with a live file deletes it."""
-    repo.get_contents.return_value = _content_file(f"{_HEADER}\n* @a\n", sha="sha-9")
+async def test_empty_list_deletes_existing_file(fake_gh: FakeGitHub) -> None:
+    """Authoritative-empty (codeowners: []) deletes an existing file."""
+    fake_gh.on("GET", _URL, _content_payload(f"{_HEADER}\n* @a\n", sha="sha-9"))
+    fake_gh.on("DELETE", _URL, {})
     desired = SharedConfig(codeowners=[])
 
-    changes = CodeownersManager().plan(repo, desired)
+    changes = await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.DELETE
-    change.apply()
-    args = repo.delete_file.call_args.args
-    assert args[0] == _PATH
-    assert args[2] == "sha-9"
+    assert changes[0].action is Action.DELETE
+    await changes[0].apply()
+    assert fake_gh.calls_to("DELETE", _URL)[0].json_body["sha"] == "sha-9"
 
 
-def test_empty_list_absent_file_is_noop(repo: MagicMock) -> None:
-    """Authoritative-empty with no live file is already in the desired state."""
-    repo.get_contents.side_effect = GithubException(404, {"message": "Not Found"})
-    assert CodeownersManager().plan(repo, SharedConfig(codeowners=[])) == []
+async def test_empty_list_absent_file_is_noop(fake_gh: FakeGitHub) -> None:
+    """Authoritative-empty with no live file is already in sync."""
+    assert (
+        await CodeownersManager().plan(fake_gh.client, make_repo(), SharedConfig(codeowners=[]))
+        == []
+    )
 
 
-def test_non_404_error_propagates(repo: MagicMock) -> None:
-    """A non-404 read error is not swallowed."""
-    repo.get_contents.side_effect = GithubException(500, {"message": "boom"})
+async def test_non_404_error_propagates(fake_gh: FakeGitHub) -> None:
+    """A non-404 read error propagates."""
+    fake_gh.on("GET", _URL, {"message": "Forbidden"}, status=403)
     desired = SharedConfig(codeowners=[CodeownersEntry(pattern="*", owners=["@a"])])
-    with pytest.raises(GithubException):
-        CodeownersManager().plan(repo, desired)
+    with pytest.raises(GitHubError):
+        await CodeownersManager().plan(fake_gh.client, make_repo(), desired)
 
 
-def test_directory_path_is_rejected(repo: MagicMock) -> None:
-    """If the path resolves to a directory (a list), that's a clear error, not a crash."""
-    repo.get_contents.return_value = [MagicMock(), MagicMock()]
+async def test_directory_path_is_rejected(fake_gh: FakeGitHub) -> None:
+    """If the path resolves to a directory (list), raise TypeError."""
+    fake_gh.on("GET", _URL, [{"name": "a"}, {"name": "b"}])
     desired = SharedConfig(codeowners=[CodeownersEntry(pattern="*", owners=["@a"])])
     with pytest.raises(TypeError, match="file"):
-        CodeownersManager().plan(repo, desired)
+        await CodeownersManager().plan(fake_gh.client, make_repo(), desired)

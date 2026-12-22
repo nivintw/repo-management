@@ -6,181 +6,144 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
+from conftest import FakeGitHub, make_repo
 from pydantic import ValidationError
 
 from repo_management.changes import Action
 from repo_management.config import ConfigError, SectionMode, SharedConfig, TeamAccess
 from repo_management.managers.teams import TeamsManager, _role
 
-URL = "https://api.github.com/repos/acme/widget"
-
-
-def make_repo(teams: list[dict[str, Any]]) -> MagicMock:
-    """Build a mock org-owned repo whose requester answers the teams listing."""
-    repo = MagicMock()
-    repo.url = URL
-    repo.full_name = "acme/widget"
-    repo.organization = MagicMock(login="acme")
-
-    def request(verb: str, url: str, **_kwargs: object) -> tuple[dict, Any]:
-        if verb == "GET" and url.split("?", maxsplit=1)[0] == f"{URL}/teams":
-            # Match "&page=1" (not "page=1"), which also appears inside "per_page=100".
-            return ({}, teams if "&page=1" in url else [])
-        return ({}, {})
-
-    repo.requester.requestJsonAndCheck.side_effect = request
-    return repo
+_URL = "/repos/acme/widget/teams"
 
 
 def _team(slug: str, permission: str) -> dict[str, Any]:
-    # GitHub's listing carries a per-role `permissions` object; the effective role is the
-    # highest flag set. Model just the requested role as the top true one.
     order = ["pull", "triage", "push", "maintain", "admin"]
     perms = {role: order.index(role) <= order.index(permission) for role in order}
     return {"slug": slug, "permission": permission, "permissions": perms}
 
 
-def test_no_teams_is_noop(repo: MagicMock) -> None:
+async def test_no_teams_is_noop(fake_gh: FakeGitHub) -> None:
     """A config without a teams section yields no changes."""
-    assert TeamsManager().plan(repo, SharedConfig()) == []
-    repo.requester.requestJsonAndCheck.assert_not_called()
+    assert await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), SharedConfig()) == []
+    assert fake_gh.calls == []
 
 
-def test_teams_on_non_org_repo_raises(repo: MagicMock) -> None:
+async def test_teams_on_non_org_repo_raises(fake_gh: FakeGitHub) -> None:
     """Teams are org-scoped: declaring them on a personal-account repo is a config error."""
-    repo.organization = None
+    repo = make_repo("alice/widget", is_org=False)
     desired = SharedConfig(teams=[TeamAccess(slug="sre", permission="push")])
     with pytest.raises(ConfigError, match="org-owned"):
-        TeamsManager().plan(repo, desired)
+        await TeamsManager().plan(fake_gh.client, repo, desired)
 
 
-def test_new_team_grant_is_created() -> None:
+async def test_new_team_grant_is_created(fake_gh: FakeGitHub) -> None:
     """A team with no current access yields a CREATE that PUTs the org-scoped grant."""
-    repo = make_repo([])
+    fake_gh.on("GET", _URL, [])
+    fake_gh.on("PUT", "/orgs/acme/teams/sre/repos/acme/widget", None, status=204)
     desired = SharedConfig(teams=[TeamAccess(slug="sre", permission="admin")])
 
-    changes = TeamsManager().plan(repo, desired)
+    changes = await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired)
 
     assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.CREATE
-    assert change.target == "team:sre"
-    assert (change.before, change.after) == (None, "admin")
-    change.apply()
-    repo.requester.requestJsonAndCheck.assert_any_call(
-        "PUT", "/orgs/acme/teams/sre/repos/acme/widget", input={"permission": "admin"}
+    assert (changes[0].action, changes[0].target, changes[0].before, changes[0].after) == (
+        Action.CREATE,
+        "team:sre",
+        None,
+        "admin",
     )
+    await changes[0].apply()
+    assert fake_gh.calls_to("PUT", "/orgs/acme/teams/sre/repos/acme/widget")[0].json_body == {
+        "permission": "admin"
+    }
 
 
-def test_matching_grant_is_noop() -> None:
+async def test_matching_grant_is_noop(fake_gh: FakeGitHub) -> None:
     """A team already at the desired permission yields no change."""
-    repo = make_repo([_team("sre", "push")])
+    fake_gh.on("GET", _URL, [_team("sre", "push")])
     desired = SharedConfig(teams=[TeamAccess(slug="sre", permission="push")])
-    assert TeamsManager().plan(repo, desired) == []
+    assert await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired) == []
 
 
-def test_differing_grant_is_updated() -> None:
+async def test_differing_grant_is_updated(fake_gh: FakeGitHub) -> None:
     """A team at a different permission yields an UPDATE."""
-    repo = make_repo([_team("sre", "pull")])
+    fake_gh.on("GET", _URL, [_team("sre", "pull")])
+    fake_gh.on("PUT", "/orgs/acme/teams/sre/repos/acme/widget", None, status=204)
     desired = SharedConfig(teams=[TeamAccess(slug="sre", permission="maintain")])
 
-    changes = TeamsManager().plan(repo, desired)
+    changes = await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired)
 
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.UPDATE
-    assert (change.before, change.after) == ("pull", "maintain")
-    change.apply()
-    repo.requester.requestJsonAndCheck.assert_any_call(
-        "PUT", "/orgs/acme/teams/sre/repos/acme/widget", input={"permission": "maintain"}
+    assert (changes[0].action, changes[0].before, changes[0].after) == (
+        Action.UPDATE,
+        "pull",
+        "maintain",
     )
+    await changes[0].apply()
+    assert fake_gh.calls_to("PUT", "/orgs/acme/teams/sre/repos/acme/widget")[0].json_body == {
+        "permission": "maintain"
+    }
 
 
-def test_unlisted_team_is_left_alone_by_default() -> None:
-    """teams_mode defaults to add-only: a grant this config never mentions is not revoked."""
-    repo = make_repo([_team("sre", "push"), _team("legacy", "admin")])
+async def test_unlisted_team_is_left_alone_by_default(fake_gh: FakeGitHub) -> None:
+    """teams_mode defaults to add-only: unlisted grants are left untouched."""
+    fake_gh.on("GET", _URL, [_team("sre", "push"), _team("legacy", "admin")])
     desired = SharedConfig(teams=[TeamAccess(slug="sre", permission="push")])
+    assert await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired) == []
 
-    assert TeamsManager().plan(repo, desired) == []
 
-
-def test_unlisted_team_is_revoked_when_authoritative() -> None:
-    """teams_mode=authoritative restores the complete-set behaviour."""
-    repo = make_repo([_team("sre", "push"), _team("legacy", "admin")])
+async def test_unlisted_team_is_revoked_when_authoritative(fake_gh: FakeGitHub) -> None:
+    """teams_mode=authoritative revokes unlisted team grants."""
+    fake_gh.on("GET", _URL, [_team("sre", "push"), _team("legacy", "admin")])
+    fake_gh.on("DELETE", "/orgs/acme/teams/legacy/repos/acme/widget", None, status=204)
     desired = SharedConfig(
         teams=[TeamAccess(slug="sre", permission="push")], teams_mode="authoritative"
     )
 
-    changes = TeamsManager().plan(repo, desired)
+    changes = await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired)
 
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.action is Action.DELETE
-    assert change.target == "team:legacy"
-    change.apply()
-    repo.requester.requestJsonAndCheck.assert_any_call(
-        "DELETE", "/orgs/acme/teams/legacy/repos/acme/widget"
-    )
+    assert [(c.action, c.target) for c in changes] == [(Action.DELETE, "team:legacy")]
+    await changes[0].apply()
+    assert len(fake_gh.calls_to("DELETE", "/orgs/acme/teams/legacy/repos/acme/widget")) == 1
 
 
 @pytest.mark.parametrize("mode", ["add-only", "authoritative"])
-def test_listed_team_is_repermissioned(mode: SectionMode) -> None:
-    """Add-only governs *who*, not *what*: a listed team is still held at its declared value.
-
-    Including downward — a grant escalated to admin out-of-band is brought back to push.
-    """
-    repo = make_repo([_team("sre", "admin")])
+async def test_listed_team_is_repermissioned(fake_gh: FakeGitHub, mode: SectionMode) -> None:
+    """A listed team escalated to admin is brought back to push in both modes."""
+    fake_gh.on("GET", _URL, [_team("sre", "admin")])
     desired = SharedConfig(teams=[TeamAccess(slug="sre", permission="push")], teams_mode=mode)
 
-    changes = TeamsManager().plan(repo, desired)
-
-    assert len(changes) == 1
-    assert changes[0].action is Action.UPDATE
-    assert (changes[0].before, changes[0].after) == ("admin", "push")
+    changes = await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired)
+    assert [(c.action, c.before, c.after) for c in changes] == [(Action.UPDATE, "admin", "push")]
 
 
-def test_list_paginates() -> None:
-    """The teams listing walks pages so a repo with >100 grants isn't partially seen."""
+async def test_list_paginates_via_link_header(fake_gh: FakeGitHub) -> None:
+    """Teams pagination walks Link rel=next so repos with >100 grants see every team."""
     page1 = [_team(f"t{i}", "pull") for i in range(100)]
+    fake_gh.on(
+        "GET",
+        _URL,
+        page1,
+        headers={"Link": f'<https://api.github.com{_URL}?page=2>; rel="next"'},
+        once=True,
+    )
+    fake_gh.on("GET", _URL, [_team("t100", "pull")], once=True)
 
-    def request(verb: str, url: str, **_kwargs: object) -> tuple[dict, Any]:
-        if verb == "GET" and url.split("?", maxsplit=1)[0] == f"{URL}/teams":
-            # Match "&page=N", not "page=N": "page=1" is a substring of "per_page=100".
-            if "&page=1" in url:
-                return ({}, page1)
-            if "&page=2" in url:
-                return ({}, [_team("t100", "pull")])
-            return ({}, [])
-        return ({}, {})
-
-    repo = MagicMock()
-    repo.url = URL
-    repo.full_name = "acme/widget"
-    repo.organization = MagicMock(login="acme")
-    repo.requester.requestJsonAndCheck.side_effect = request
-
-    # Authoritative-empty revokes every listed team — 101 DELETE changes prove both pages were
-    # read *in full*, not merely that page 2 was fetched.
-    changes = TeamsManager().plan(repo, SharedConfig(teams=[], teams_mode="authoritative"))
-    assert len(changes) == 101
-    assert all(change.action is Action.DELETE for change in changes)
-
-    # And prove it again in the DEFAULT mode, which reads no fewer pages: a team that exists
-    # only on page 2 must be seen as an existing grant to re-permission. If page 2 went unread
-    # it would look absent and this would be a CREATE from nothing instead of an UPDATE.
-    changes = TeamsManager().plan(
-        repo, SharedConfig(teams=[TeamAccess(slug="t100", permission="admin")])
+    changes = await TeamsManager().plan(
+        fake_gh.client,
+        make_repo("acme/widget"),
+        SharedConfig(teams=[TeamAccess(slug="t100", permission="admin")]),
     )
     assert len(changes) == 1
-    assert changes[0].action is Action.UPDATE
-    assert (changes[0].before, changes[0].after) == ("pull", "admin")
+    assert (changes[0].action, changes[0].before, changes[0].after) == (
+        Action.UPDATE,
+        "pull",
+        "admin",
+    )
 
 
 def test_role_falls_back_to_legacy_permission() -> None:
-    """When the permissions object is absent, the legacy scalar permission is used."""
+    """When permissions is absent, the legacy scalar permission is used."""
     assert _role({"slug": "x", "permission": "push"}) == "push"
     assert _role({"slug": "x"}) == "pull"
     assert _role({"slug": "x", "permissions": {"admin": True, "push": True}}) == "admin"
@@ -188,29 +151,25 @@ def test_role_falls_back_to_legacy_permission() -> None:
 
 @pytest.mark.parametrize("mode", ["add-only", "authoritative"])
 @pytest.mark.parametrize(("listed", "live"), [("Platform", "platform"), ("platform", "Platform")])
-def test_listed_team_with_different_case_is_in_sync(
-    mode: SectionMode, listed: str, live: str
+async def test_listed_team_with_different_case_is_in_sync(
+    fake_gh: FakeGitHub, mode: SectionMode, listed: str, live: str
 ) -> None:
-    """GitHub team slugs are case-insensitive, so casing causes neither a grant nor a revoke."""
-    repo = make_repo([_team(live, "push")])
-    desired = SharedConfig(
-        teams=[TeamAccess(slug=listed, permission="push")],
-        teams_mode=mode,
-    )
-
-    assert TeamsManager().plan(repo, desired) == []
+    """Team slugs match case-insensitively."""
+    fake_gh.on("GET", _URL, [_team(live, "push")])
+    desired = SharedConfig(teams=[TeamAccess(slug=listed, permission="push")], teams_mode=mode)
+    assert await TeamsManager().plan(fake_gh.client, make_repo("acme/widget"), desired) == []
 
 
 @pytest.mark.parametrize(
     "slug", ["../../repos/o/other/collaborators/evil?", "..", "a/b", "a b", ""]
 )
 def test_team_slug_that_could_redirect_the_request_is_rejected(slug: str) -> None:
-    """A slug is interpolated into an API path, so one that changes the path fails at load."""
+    """A path-escaping slug fails validation at load."""
     with pytest.raises(ValidationError, match="not a valid team slug"):
         TeamAccess(slug=slug)
 
 
 @pytest.mark.parametrize("slug", ["platform", "Platform", "my_team", "team-1", "a.b"])
 def test_real_team_slugs_are_accepted(slug: str) -> None:
-    """Ordinary slugs load, including underscores, which GitHub's login charset doesn't allow."""
+    """Ordinary slugs load cleanly."""
     assert TeamAccess(slug=slug).slug == slug

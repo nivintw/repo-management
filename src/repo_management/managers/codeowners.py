@@ -12,24 +12,17 @@ manager.
 
 from __future__ import annotations
 
-from http import HTTPStatus
+import base64
 from typing import TYPE_CHECKING
 
-from github import GithubException
-
 from repo_management.changes import Action, Change
+from repo_management.client import NotFoundError
 
 if TYPE_CHECKING:
-    from github.Repository import Repository
-
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import CodeownersEntry, SharedConfig
 
-# The canonical path GitHub reads CODEOWNERS from (it also checks the repo root and docs/, but
-# .github/ is the conventional home and the single path this manager owns).
 _PATH = ".github/CODEOWNERS"
-# The comment prepended to a managed CODEOWNERS file when the config sets no `codeowners_header`.
-# Consumers override it via `codeowners_header`; the value is the comment text and is rendered
-# with a leading "# ".
 _DEFAULT_HEADER = "managed by nivintw/repo-management; use caution before editing manually"
 _MESSAGE = "chore: Reconcile CODEOWNERS via repo-management"
 
@@ -39,42 +32,49 @@ class CodeownersManager:
 
     domain = "codeowners"
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
         """Return at most one change to create, update, or delete CODEOWNERS."""
         if desired.codeowners is None:
             return []
 
-        # `is None` (not truthiness): an explicit empty string is honored as an empty comment,
-        # only an unset header falls back to the default.
         header = _DEFAULT_HEADER if desired.codeowners_header is None else desired.codeowners_header
         wanted = _render(desired.codeowners, header)
-        current = self._get(repo)
+        current = await self._get(client, repo)
 
         if wanted is None:  # authoritative-absent (empty list)
-            return [] if current is None else [self._delete(repo, current[1])]
+            return [] if current is None else [self._delete(client, repo, current[1])]
         if current is None:
-            return [self._create(repo, wanted)]
+            return [self._create(client, repo, wanted)]
         text, sha = current
         if text == wanted:
             return []
-        return [self._update(repo, wanted, sha)]
+        return [self._update(client, repo, wanted, sha)]
 
-    def _get(self, repo: Repository) -> tuple[str, str] | None:
+    async def _get(self, client: AsyncGitHubClient, repo: Repo) -> tuple[str, str] | None:
         try:
-            content = repo.get_contents(_PATH)
-        except GithubException as exc:
-            if exc.status == HTTPStatus.NOT_FOUND:
-                return None
-            raise
-        # get_contents returns a list only for a directory path; CODEOWNERS is a file.
-        if isinstance(content, list):
+            data = await client.request_json("GET", f"{repo.url}/contents/{_PATH}")
+        except NotFoundError:
+            return None
+        if isinstance(data, list):
             msg = f"expected {_PATH} to be a file, got a directory"
             raise TypeError(msg)
-        return content.decoded_content.decode("utf-8"), content.sha
+        if not isinstance(data, dict):
+            msg = f"unexpected response for {_PATH}: {type(data).__name__}"
+            raise TypeError(msg)
+        raw = base64.b64decode(data["content"]).decode("utf-8")
+        return raw, str(data["sha"])
 
-    def _create(self, repo: Repository, wanted: str) -> Change:
-        def apply() -> None:
-            repo.create_file(_PATH, _MESSAGE, wanted)
+    def _create(self, client: AsyncGitHubClient, repo: Repo, wanted: str) -> Change:
+        encoded = base64.b64encode(wanted.encode("utf-8")).decode("ascii")
+
+        async def apply() -> None:
+            await client.request(
+                "PUT",
+                f"{repo.url}/contents/{_PATH}",
+                json={"message": _MESSAGE, "content": encoded},
+            )
 
         return Change(
             domain=self.domain,
@@ -85,9 +85,15 @@ class CodeownersManager:
             apply=apply,
         )
 
-    def _update(self, repo: Repository, wanted: str, sha: str) -> Change:
-        def apply() -> None:
-            repo.update_file(_PATH, _MESSAGE, wanted, sha)
+    def _update(self, client: AsyncGitHubClient, repo: Repo, wanted: str, sha: str) -> Change:
+        encoded = base64.b64encode(wanted.encode("utf-8")).decode("ascii")
+
+        async def apply() -> None:
+            await client.request(
+                "PUT",
+                f"{repo.url}/contents/{_PATH}",
+                json={"message": _MESSAGE, "content": encoded, "sha": sha},
+            )
 
         return Change(
             domain=self.domain,
@@ -98,9 +104,13 @@ class CodeownersManager:
             apply=apply,
         )
 
-    def _delete(self, repo: Repository, sha: str) -> Change:
-        def apply() -> None:
-            repo.delete_file(_PATH, _MESSAGE, sha)
+    def _delete(self, client: AsyncGitHubClient, repo: Repo, sha: str) -> Change:
+        async def apply() -> None:
+            await client.request(
+                "DELETE",
+                f"{repo.url}/contents/{_PATH}",
+                json={"message": _MESSAGE, "sha": sha},
+            )
 
         return Change(
             domain=self.domain,
@@ -113,17 +123,9 @@ class CodeownersManager:
 
 
 def _render(entries: list[CodeownersEntry], header: str) -> str | None:
-    """Render entries to a CODEOWNERS file body, or ``None`` for an authoritative-empty set.
-
-    ``header`` is the comment text placed above the entries; *every* line of it is ``# ``-prefixed,
-    so a multi-line header renders as several comment lines (an embedded newline can never emit an
-    un-prefixed, active CODEOWNERS rule). An empty header renders a single bare ``# ``.
-    """
+    """Render entries to a CODEOWNERS file body, or ``None`` for an authoritative-empty set."""
     if not entries:
         return None
-    # Prefix *every* line of the header with "# " — a multi-line header must render as several
-    # comment lines, never let an embedded newline emit an un-prefixed (active) CODEOWNERS rule.
-    # splitlines() drops the trailing newline classes; `or [""]` keeps an empty header as "# ".
     header_lines = [f"# {line}" for line in (header.splitlines() or [""])]
     lines = [*header_lines, *(f"{entry.pattern} {' '.join(entry.owners)}" for entry in entries)]
     return "\n".join(lines) + "\n"

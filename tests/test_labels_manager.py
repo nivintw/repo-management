@@ -5,31 +5,32 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from conftest import make_label
-from github import GithubObject
+from conftest import FakeGitHub, make_repo
 
 from repo_management.changes import Action
 from repo_management.config import Label, SharedConfig
 from repo_management.managers.labels import LabelsManager
 
 
-def test_no_labels_is_noop(repo: MagicMock) -> None:
+def _label(name: str, color: str, description: str | None = None) -> dict[str, object]:
+    return {"name": name, "color": color, "description": description}
+
+
+async def test_no_labels_is_noop(fake_gh: FakeGitHub) -> None:
     """A repo config without a labels section yields no changes."""
-    desired = SharedConfig()
-    assert LabelsManager().plan(repo, desired) == []
+    assert await LabelsManager().plan(fake_gh.client, make_repo(), SharedConfig()) == []
 
 
-def test_new_label_creates_change(repo: MagicMock) -> None:
+async def test_new_label_creates_change(fake_gh: FakeGitHub) -> None:
     """A label in config not present on repo yields one CREATE change."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [])
+    fake_gh.on("POST", "/repos/org/repo/labels", {}, status=201)
     desired = SharedConfig(
         labels=[Label(name="bug", color="d73a49", description="Something is broken")],
     )
-    repo.get_labels.return_value = []
 
-    changes = LabelsManager().plan(repo, desired)
+    changes = await LabelsManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
@@ -37,173 +38,215 @@ def test_new_label_creates_change(repo: MagicMock) -> None:
     assert change.target == "label:bug"
     assert change.before is None
     assert change.after == {"color": "d73a49", "description": "Something is broken"}
-    change.apply()
-    repo.create_label.assert_called_once_with("bug", "d73a49", description="Something is broken")
+    await change.apply()
+    assert fake_gh.calls_to("POST", "/repos/org/repo/labels")[0].json_body == {
+        "name": "bug",
+        "color": "d73a49",
+        "description": "Something is broken",
+    }
 
 
-def test_new_label_without_description(repo: MagicMock) -> None:
-    """Create with description None passes NotSet so the field is left unset."""
+async def test_new_label_without_description(fake_gh: FakeGitHub) -> None:
+    """Create with description None omits description from the JSON payload."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [])
+    fake_gh.on("POST", "/repos/org/repo/labels", {}, status=201)
     desired = SharedConfig(labels=[Label(name="bug", color="d73a49")])
-    repo.get_labels.return_value = []
 
-    changes = LabelsManager().plan(repo, desired)
+    changes = await LabelsManager().plan(fake_gh.client, make_repo(), desired)
 
-    changes[0].apply()
-    repo.create_label.assert_called_once_with("bug", "d73a49", description=GithubObject.NotSet)
+    await changes[0].apply()
+    assert fake_gh.calls_to("POST", "/repos/org/repo/labels")[0].json_body == {
+        "name": "bug",
+        "color": "d73a49",
+    }
 
 
-def test_existing_label_updates_change(repo: MagicMock) -> None:
+async def test_existing_label_updates_change(fake_gh: FakeGitHub) -> None:
     """An existing label whose color or description differs yields one UPDATE change."""
-    existing = make_label(name="bug", color="ffffff", description="old")
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("bug", "ffffff", "old")])
+    fake_gh.on("PATCH", "/repos/org/repo/labels/bug", {})
     desired = SharedConfig(labels=[Label(name="bug", color="d73a49", description="new")])
-    repo.get_labels.return_value = [existing]
 
-    changes = LabelsManager().plan(repo, desired)
+    changes = await LabelsManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
     assert change.action is Action.UPDATE
     assert change.before == {"color": "ffffff", "description": "old"}
     assert change.after == {"color": "d73a49", "description": "new"}
-    change.apply()
-    existing.edit.assert_called_once_with("bug", "d73a49", description="new")
+    await change.apply()
+    assert fake_gh.calls_to("PATCH", "/repos/org/repo/labels/bug")[0].json_body == {
+        "new_name": "bug",
+        "color": "d73a49",
+        "description": "new",
+    }
 
 
-def test_existing_label_matches_exactly(repo: MagicMock) -> None:
+async def test_existing_label_matches_exactly(fake_gh: FakeGitHub) -> None:
     """An existing label that matches exactly yields no change."""
-    existing = make_label(name="bug", color="d73a49", description="same")
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("bug", "d73a49", "same")])
     desired = SharedConfig(labels=[Label(name="bug", color="d73a49", description="same")])
-    repo.get_labels.return_value = [existing]
-
-    assert LabelsManager().plan(repo, desired) == []
+    assert await LabelsManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_authoritative_mode_deletes_unlisted_label(repo: MagicMock) -> None:
-    """Under ``labels_mode: authoritative`` a label the section doesn't list is deleted."""
-    existing = make_label(name="stale", color="d73a49", description=None)
+async def test_authoritative_mode_deletes_unlisted_label(fake_gh: FakeGitHub) -> None:
+    """Under labels_mode: authoritative an unlisted label is deleted."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("stale", "d73a49")])
+    fake_gh.on("DELETE", "/repos/org/repo/labels/stale", None, status=204)
     desired = SharedConfig(labels=[Label(name="bug", color="d73a49")], labels_mode="authoritative")
-    repo.get_labels.return_value = [existing]
 
-    changes = LabelsManager().plan(repo, desired)
+    changes = await LabelsManager().plan(fake_gh.client, make_repo(), desired)
 
-    # One CREATE for "bug" and one DELETE for the unlisted "stale".
-    actions = {change.target: change.action for change in changes}
-    assert actions == {"label:bug": Action.CREATE, "label:stale": Action.DELETE}
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    delete.apply()
-    existing.delete.assert_called_once_with()
+    assert {c.target: c.action for c in changes} == {
+        "label:bug": Action.CREATE,
+        "label:stale": Action.DELETE,
+    }
+    delete = next(c for c in changes if c.action is Action.DELETE)
+    await delete.apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/labels/stale")) == 1
 
 
-def test_unset_description_is_unmanaged(repo: MagicMock) -> None:
-    """Regression: omitting description must not perpetually diff a label that has one."""
-    existing = make_label(name="bug", color="d73a49", description="GitHub's default text")
+async def test_unset_description_is_unmanaged(fake_gh: FakeGitHub) -> None:
+    """Omitting description must not perpetually diff a label that has one."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("bug", "d73a49", "GitHub's default text")])
     desired = SharedConfig(labels=[Label(name="bug", color="d73a49")])
-    repo.get_labels.return_value = [existing]
-
-    assert LabelsManager().plan(repo, desired) == []
+    assert await LabelsManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_unset_description_preserved_when_color_changes(repo: MagicMock) -> None:
-    """When only color changes, the unmanaged description is preserved (NotSet) and shown as-is."""
-    existing = make_label(name="bug", color="ffffff", description="keep me")
+async def test_unset_description_preserved_when_color_changes(fake_gh: FakeGitHub) -> None:
+    """When only color changes, unmanaged description is omitted from PATCH and shown as-is."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("bug", "ffffff", "keep me")])
+    fake_gh.on("PATCH", "/repos/org/repo/labels/bug", {})
     desired = SharedConfig(labels=[Label(name="bug", color="d73a49")])
-    repo.get_labels.return_value = [existing]
 
-    changes = LabelsManager().plan(repo, desired)
+    changes = await LabelsManager().plan(fake_gh.client, make_repo(), desired)
 
-    assert len(changes) == 1
-    change = changes[0]
-    assert change.after == {"color": "d73a49", "description": "keep me"}
-    change.apply()
-    existing.edit.assert_called_once_with("bug", "d73a49", description=GithubObject.NotSet)
+    assert changes[0].after == {"color": "d73a49", "description": "keep me"}
+    await changes[0].apply()
+    assert fake_gh.calls_to("PATCH", "/repos/org/repo/labels/bug")[0].json_body == {
+        "new_name": "bug",
+        "color": "d73a49",
+    }
 
 
-def test_color_normalized_no_phantom_diff(repo: MagicMock) -> None:
-    """Regression: an uppercase/#-prefixed config color matches GitHub's lowercased color."""
-    existing = make_label(name="bug", color="ff0000", description=None)
+async def test_color_normalized_no_phantom_diff(fake_gh: FakeGitHub) -> None:
+    """Uppercase/#-prefixed config color matches GitHub's lowercased color."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("bug", "ff0000")])
     desired = SharedConfig(labels=[Label(name="bug", color="#FF0000")])
-    repo.get_labels.return_value = [existing]
-
-    assert LabelsManager().plan(repo, desired) == []
+    assert await LabelsManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_color_differing_only_by_case_is_in_sync(repo: MagicMock) -> None:
-    """Hex colors are case-insensitive, and GitHub returns the case a label was created with."""
-    repo.get_labels.return_value = [make_label(name="bug", color="8B4513", description="d")]
+async def test_color_differing_only_by_case_is_in_sync(fake_gh: FakeGitHub) -> None:
+    """Hex colors are compared case-insensitively."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("bug", "8B4513", "d")])
     desired = SharedConfig(labels=[Label(name="bug", color="8B4513", description="d")])
-
-    assert LabelsManager().plan(repo, desired) == []
-
-
-def test_unlisted_label_is_left_alone(repo: MagicMock) -> None:
-    """By default a label the section doesn't list, such as one a tool added, is never touched."""
-    repo.get_labels.return_value = [make_label(name="tool-added", color="ffffff", description=None)]
-
-    changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="bug", color="d73a49")]))
-
-    assert [(change.action, change.target) for change in changes] == [(Action.CREATE, "label:bug")]
+    assert await LabelsManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_absent_label_is_deleted_matching_case_insensitively(repo: MagicMock) -> None:
-    """``absent: true`` deletes the label, whose live name may differ in case."""
-    existing = make_label(name="WontFix", color="ffffff", description=None)
-    repo.get_labels.return_value = [existing]
-
-    changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="wontfix", absent=True)]))
-
-    assert [(change.action, change.target) for change in changes] == [
-        (Action.DELETE, "label:WontFix")
-    ]
-    changes[0].apply()
-    existing.delete.assert_called_once_with()
+async def test_unlisted_label_is_left_alone(fake_gh: FakeGitHub) -> None:
+    """By default an unlisted label is never touched."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("tool-added", "ffffff")])
+    changes = await LabelsManager().plan(
+        fake_gh.client, make_repo(), SharedConfig(labels=[Label(name="bug", color="d73a49")])
+    )
+    assert [(c.action, c.target) for c in changes] == [(Action.CREATE, "label:bug")]
 
 
-def test_absent_label_that_does_not_exist_is_a_noop(repo: MagicMock) -> None:
+async def test_absent_label_is_deleted_matching_case_insensitively(fake_gh: FakeGitHub) -> None:
+    """absent: true deletes the label matched case-insensitively."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("WontFix", "ffffff")])
+    fake_gh.on("DELETE", "/repos/org/repo/labels/WontFix", None, status=204)
+
+    changes = await LabelsManager().plan(
+        fake_gh.client, make_repo(), SharedConfig(labels=[Label(name="wontfix", absent=True)])
+    )
+
+    assert [(c.action, c.target) for c in changes] == [(Action.DELETE, "label:WontFix")]
+    await changes[0].apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/labels/WontFix")) == 1
+
+
+async def test_absent_label_that_does_not_exist_is_a_noop(fake_gh: FakeGitHub) -> None:
     """Nothing to delete means no change."""
-    repo.get_labels.return_value = []
+    fake_gh.on("GET", "/repos/org/repo/labels", [])
+    assert (
+        await LabelsManager().plan(
+            fake_gh.client, make_repo(), SharedConfig(labels=[Label(name="gone", absent=True)])
+        )
+        == []
+    )
 
-    assert LabelsManager().plan(repo, SharedConfig(labels=[Label(name="gone", absent=True)])) == []
 
+async def test_label_differing_only_by_case_is_renamed(fake_gh: FakeGitHub) -> None:
+    """A case change is an update against the live URL-encoded label name."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("Bug", "d73a49")])
+    fake_gh.on("PATCH", "/repos/org/repo/labels/Bug", {})
 
-def test_label_differing_only_by_case_is_renamed(repo: MagicMock) -> None:
-    """GitHub matches label names ignoring case, so a case change is an update, not a create."""
-    existing = make_label(name="Bug", color="d73a49", description=None)
-    repo.get_labels.return_value = [existing]
+    changes = await LabelsManager().plan(
+        fake_gh.client, make_repo(), SharedConfig(labels=[Label(name="bug", color="d73a49")])
+    )
 
-    changes = LabelsManager().plan(repo, SharedConfig(labels=[Label(name="bug", color="d73a49")]))
-
-    assert [(change.action, change.target) for change in changes] == [(Action.UPDATE, "label:bug")]
+    assert [(c.action, c.target) for c in changes] == [(Action.UPDATE, "label:bug")]
     assert changes[0].before == {"name": "Bug", "color": "d73a49", "description": None}
     assert changes[0].after == {"name": "bug", "color": "d73a49", "description": None}
-    changes[0].apply()
-    existing.edit.assert_called_once_with("bug", "d73a49", description=GithubObject.NotSet)
+    await changes[0].apply()
+    assert fake_gh.calls_to("PATCH", "/repos/org/repo/labels/Bug")[0].json_body == {
+        "new_name": "bug",
+        "color": "d73a49",
+    }
 
 
-def test_authoritative_mode_keeps_a_label_differing_only_by_case(repo: MagicMock) -> None:
-    """A case-only difference is the same label: renamed, never also deleted as unlisted."""
-    repo.get_labels.return_value = [make_label(name="Bug", color="d73a49", description=None)]
+async def test_authoritative_mode_keeps_a_label_differing_only_by_case(
+    fake_gh: FakeGitHub,
+) -> None:
+    """A case-only difference is renamed, never also deleted as unlisted."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("Bug", "d73a49")])
 
-    changes = LabelsManager().plan(
-        repo, SharedConfig(labels=[Label(name="bug", color="d73a49")], labels_mode="authoritative")
+    changes = await LabelsManager().plan(
+        fake_gh.client,
+        make_repo(),
+        SharedConfig(labels=[Label(name="bug", color="d73a49")], labels_mode="authoritative"),
     )
 
-    assert [(change.action, change.target) for change in changes] == [(Action.UPDATE, "label:bug")]
+    assert [(c.action, c.target) for c in changes] == [(Action.UPDATE, "label:bug")]
 
 
-def test_authoritative_mode_deletes_an_absent_label_once(repo: MagicMock) -> None:
+async def test_authoritative_mode_deletes_an_absent_label_once(fake_gh: FakeGitHub) -> None:
     """An absent label counts as listed, so authoritative mode doesn't delete it twice."""
-    repo.get_labels.return_value = [make_label(name="old", color="ffffff", description=None)]
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("old", "ffffff")])
 
-    changes = LabelsManager().plan(
-        repo, SharedConfig(labels=[Label(name="old", absent=True)], labels_mode="authoritative")
+    changes = await LabelsManager().plan(
+        fake_gh.client,
+        make_repo(),
+        SharedConfig(labels=[Label(name="old", absent=True)], labels_mode="authoritative"),
     )
 
-    assert [(change.action, change.target) for change in changes] == [(Action.DELETE, "label:old")]
+    assert [(c.action, c.target) for c in changes] == [(Action.DELETE, "label:old")]
 
 
 def test_absent_label_ignores_an_invalid_color() -> None:
     """An absent label's other fields are dropped before validation, with a warning."""
     with pytest.warns(UserWarning, match=r"\['color'\] is ignored"):
         label = Label.model_validate({"name": "x", "absent": True, "color": 123})
-
     assert label.absent
+
+
+async def test_authoritative_delete_of_dotdot_label_cannot_traverse_to_repo_delete(
+    fake_gh: FakeGitHub,
+) -> None:
+    """A live label named '..' is encoded as '%2E%2E' and never traverses to DELETE /repos/o/r."""
+    fake_gh.on("GET", "/repos/org/repo/labels", [_label("..", "ffffff")])
+    # httpx preserves %2E%2E on the wire without normalizing it up a segment; URL.path decodes it
+    # back to /repos/org/repo/labels/.. rather than traversing to /repos/org/repo.
+    fake_gh.on("DELETE", "/repos/org/repo/labels/..", None, status=204)
+
+    changes = await LabelsManager().plan(
+        fake_gh.client,
+        make_repo(),
+        SharedConfig(labels=[], labels_mode="authoritative"),
+    )
+
+    assert len(changes) == 1
+    await changes[0].apply()
+    assert fake_gh.calls_to("DELETE", "/repos/org/repo") == []
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/labels/..")) == 1

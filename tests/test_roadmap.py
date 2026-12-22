@@ -100,7 +100,7 @@ class FakeGQL:
         self.mutations: list[Any] = []
         self.lookups = 0
 
-    def query(self, document: str, /, **_variables: object) -> dict[str, Any]:
+    async def query(self, document: str, /, **_variables: object) -> dict[str, Any]:
         """Record a mutation input, answer a board lookup, or pop the next board-fetch page."""
         if "mutation" in document:
             self.mutations.append(_variables["input"])
@@ -261,7 +261,7 @@ def test_desired_status_multiple_labels_is_ambiguous() -> None:
     assert desired_status(_item(state="OPEN", labels=("status:ready", "status:blocked"))) is None
 
 
-def test_reconcile_sets_status_when_it_differs() -> None:
+async def test_reconcile_sets_status_when_it_differs() -> None:
     """A drifted item whose desired option exists gets a Status update."""
     gql = FakeGQL()
     board = _board(_item(1, state="OPEN", status="Todo", labels=("status:ready",)))
@@ -270,7 +270,7 @@ def test_reconcile_sets_status_when_it_differs() -> None:
     assert changes[0].target == "status:repo-management#1"
     assert changes[0].before == "Todo"
     assert changes[0].after == "Ready"
-    changes[0].apply()
+    await changes[0].apply()
     assert gql.mutations[0]["value"] == {"singleSelectOptionId": "o_ready"}
 
 
@@ -289,7 +289,7 @@ def test_reconcile_leaves_unlabeled_open_items_alone() -> None:
     assert plan_reconcile(gql, board, TODAY, archive_after_days=None) == []
 
 
-def test_reconcile_archives_old_closed_items() -> None:
+async def test_reconcile_archives_old_closed_items() -> None:
     """A long-closed item is archived; a recently closed one is left visible."""
     gql = FakeGQL()
     board = _board(
@@ -298,7 +298,7 @@ def test_reconcile_archives_old_closed_items() -> None:
     )
     changes = plan_reconcile(gql, board, TODAY, archive_after_days=14)
     assert [c.target for c in changes] == ["archive:repo-management#1"]
-    changes[0].apply()
+    await changes[0].apply()
     assert gql.mutations[0] == {"projectId": "PROJ", "itemId": "old"}
 
 
@@ -402,7 +402,7 @@ def _titled_config() -> ProjectsConfig:
     )
 
 
-def test_fetch_board_parses_and_paginates() -> None:
+async def test_fetch_board_parses_and_paginates() -> None:
     """fetch_board walks pages, parses items/fields, and skips content-less nodes."""
     gql = FakeGQL(
         _page(
@@ -411,7 +411,7 @@ def test_fetch_board_parses_and_paginates() -> None:
         ),
         _page([_node(2, item_id="I2")]),
     )
-    board = fetch_board(gql, _config())
+    board = await fetch_board(gql, _config())
 
     assert [item.number for item in board.items] == [1, 2]  # content-less node skipped
     assert board.phase_order == ["P1"]
@@ -422,7 +422,7 @@ def test_fetch_board_parses_and_paginates() -> None:
     assert board.items[0].labels == ["status:ready"]
 
 
-def test_fetch_board_resolves_a_titled_board_once_across_pages() -> None:
+async def test_fetch_board_resolves_a_titled_board_once_across_pages() -> None:
     """A title-addressed board is resolved ONCE, not re-looked-up for every page of items.
 
     Pins the hoist of require_number out of the pagination loop: inside it, each extra page
@@ -433,48 +433,48 @@ def test_fetch_board_resolves_a_titled_board_once_across_pages() -> None:
         _page([_node(2, item_id="I2")]),
         boards=[{"number": 2, "title": "Fleet Roadmap", "closed": False}],
     )
-    board = fetch_board(gql, _titled_config())
+    board = await fetch_board(gql, _titled_config())
 
     assert [item.number for item in board.items] == [1, 2]
     assert gql.lookups == 1  # not once per page
 
 
-def test_fetch_board_on_a_missing_titled_board_raises() -> None:
+async def test_fetch_board_on_a_missing_titled_board_raises() -> None:
     """The automations only read a board — a title that doesn't exist yet is an error here."""
     gql = FakeGQL(boards=[])
     with pytest.raises(ProjectNotFoundError, match="create it with 'projects apply'"):
-        fetch_board(gql, _titled_config())
+        await fetch_board(gql, _titled_config())
 
 
-def test_fetch_board_number_addressed_never_lists_boards() -> None:
+async def test_fetch_board_number_addressed_never_lists_boards() -> None:
     """A number needs no lookup — the number IS the address."""
     gql = FakeGQL(_page([_node(1, item_id="I1")]))
-    fetch_board(gql, _config())
+    await fetch_board(gql, _config())
     assert gql.lookups == 0
 
 
-def test_fetch_board_missing_project_raises() -> None:
+async def test_fetch_board_missing_project_raises() -> None:
     """A board the token can't read raises ProjectNotFoundError."""
     gql = FakeGQL({"user": {"projectV2": None}})
     with pytest.raises(ProjectNotFoundError):
-        fetch_board(gql, _config())
+        await fetch_board(gql, _config())
 
 
-def test_fetch_board_excludes_archived_items() -> None:
+async def test_fetch_board_excludes_archived_items() -> None:
     """Archived items (still returned by the items connection) are filtered out of the snapshot."""
     archived = _node(9, item_id="arch")
     archived["isArchived"] = True
     gql = FakeGQL(_page([_node(1, item_id="I1"), archived]))
-    board = fetch_board(gql, _config())
+    board = await fetch_board(gql, _config())
     assert [item.number for item in board.items] == [1]  # #9 archived => excluded
 
 
-def test_fetch_board_handles_no_status_updates() -> None:
+async def test_fetch_board_handles_no_status_updates() -> None:
     """A board that has never had a status update parses to last_update=None."""
     page = _page([_node(1, item_id="I1")])
     page["user"]["projectV2"]["statusUpdates"]["nodes"] = []
     gql = FakeGQL(page)
-    assert fetch_board(gql, _config()).last_update is None
+    assert (await fetch_board(gql, _config())).last_update is None
 
 
 def test_days_since_last_update() -> None:
@@ -483,24 +483,24 @@ def test_days_since_last_update() -> None:
     assert days_since_last_update(_board(), TODAY) is None
 
 
-def test_post_status_update_dates_from_item_span() -> None:
+async def test_post_status_update_dates_from_item_span() -> None:
     """The posted update's start/target span the board items' earliest/latest dates."""
     gql = FakeGQL()
     board = _board(
         _item(1, start="2026-07-13", target="2026-08-01"),
         _item(2, start="2026-07-20", target="2026-09-21", item_id="I2"),
     )
-    post_status_update(gql, board, "ON_TRACK", "body")
+    await post_status_update(gql, board, "ON_TRACK", "body")
     sent = gql.mutations[0]
     assert sent["status"] == "ON_TRACK"
     assert sent["startDate"] == "2026-07-13"
     assert sent["targetDate"] == "2026-09-21"
 
 
-def test_post_status_update_omits_dates_when_absent() -> None:
+async def test_post_status_update_omits_dates_when_absent() -> None:
     """With no item dates, the update carries no start/target rather than an empty/bogus span."""
     gql = FakeGQL()
-    post_status_update(gql, _board(_item(1)), "COMPLETE", "body")
+    await post_status_update(gql, _board(_item(1)), "COMPLETE", "body")
     sent = gql.mutations[0]
     assert "startDate" not in sent
     assert "targetDate" not in sent

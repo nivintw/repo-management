@@ -7,14 +7,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from github import GithubObject
-
 from repo_management.changes import Action, Change
+from repo_management.client import encode_path_segment
 
 if TYPE_CHECKING:
-    from github.Label import Label as GhLabel
-    from github.Repository import Repository
-
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import Label, SharedConfig
 
 
@@ -26,12 +23,15 @@ class LabelsManager:
 
     domain = "labels"
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
         """Return changes to create, update, and delete labels to match the config."""
         if desired.labels is None:
             return []
 
-        existing = {label.name.casefold(): label for label in repo.get_labels()}
+        live = await client.paginate(f"{repo.url}/labels")
+        existing = {str(label["name"]).casefold(): label for label in live}
         wanted = desired.labels
         changes: list[Change] = []
 
@@ -39,25 +39,29 @@ class LabelsManager:
             current = existing.get(item.name.casefold())
             if item.absent:
                 if current is not None:
-                    changes.append(self._delete(current))
+                    changes.append(self._delete(client, repo, current))
             elif current is None:
-                changes.append(self._create(repo, item))
+                changes.append(self._create(client, repo, item))
             elif _label_differs(current, item):
-                changes.append(self._update(current, item))
+                changes.append(self._update(client, repo, current, item))
 
         if desired.labels_mode == "authoritative":
             listed = {item.name.casefold() for item in wanted}
             changes.extend(
-                self._delete(label) for key, label in existing.items() if key not in listed
+                self._delete(client, repo, label)
+                for key, label in existing.items()
+                if key not in listed
             )
 
         return changes
 
-    def _create(self, repo: Repository, item: Label) -> Change:
-        description = item.description if item.description is not None else GithubObject.NotSet
+    def _create(self, client: AsyncGitHubClient, repo: Repo, item: Label) -> Change:
+        body: dict[str, Any] = {"name": item.name, "color": item.color}
+        if item.description is not None:
+            body["description"] = item.description
 
-        def apply() -> None:
-            repo.create_label(item.name, item.color, description=description)
+        async def apply() -> None:
+            await client.request("POST", f"{repo.url}/labels", json=body)
 
         return Change(
             domain=self.domain,
@@ -68,21 +72,29 @@ class LabelsManager:
             apply=apply,
         )
 
-    def _update(self, current: GhLabel, item: Label) -> Change:
-        description = item.description if item.description is not None else GithubObject.NotSet
+    def _update(
+        self, client: AsyncGitHubClient, repo: Repo, current: dict[str, Any], item: Label
+    ) -> Change:
+        current_name = str(current["name"])
+        current_color = str(current["color"])
+        current_description = current.get("description")
+        body: dict[str, Any] = {"new_name": item.name, "color": item.color}
+        if item.description is not None:
+            body["description"] = item.description
+        url = f"{repo.url}/labels/{encode_path_segment(current_name)}"
 
-        def apply() -> None:
-            current.edit(item.name, item.color, description=description)
+        async def apply() -> None:
+            await client.request("PATCH", url, json=body)
 
         # An unset description is unmanaged, so the after-state keeps the current value.
         after_description = (
-            item.description if item.description is not None else current.description
+            item.description if item.description is not None else current_description
         )
-        before = _summary(current.color, current.description)
+        before = _summary(current_color, current_description)
         after = _summary(item.color, after_description)
-        if current.name != item.name:
+        if current_name != item.name:
             # A case-only rename would otherwise show identical before and after.
-            before, after = {"name": current.name, **before}, {"name": item.name, **after}
+            before, after = {"name": current_name, **before}, {"name": item.name, **after}
         return Change(
             domain=self.domain,
             action=Action.UPDATE,
@@ -92,27 +104,28 @@ class LabelsManager:
             apply=apply,
         )
 
-    def _delete(self, label: GhLabel) -> Change:
-        def apply() -> None:
-            label.delete()
+    def _delete(self, client: AsyncGitHubClient, repo: Repo, label: dict[str, Any]) -> Change:
+        name = str(label["name"])
+        url = f"{repo.url}/labels/{encode_path_segment(name)}"
+
+        async def apply() -> None:
+            await client.request("DELETE", url)
 
         return Change(
             domain=self.domain,
             action=Action.DELETE,
-            target=f"label:{label.name}",
-            before=_summary(label.color, label.description),
+            target=f"label:{name}",
+            before=_summary(str(label["color"]), label.get("description")),
             after=None,
             apply=apply,
         )
 
 
-def _label_differs(current: GhLabel, item: Label) -> bool:
+def _label_differs(current: dict[str, Any], item: Label) -> bool:
     """Whether a label needs updating. An unset description is left unmanaged."""
-    # Hex colors are case-insensitive, and GitHub returns the case a label was created with. A
-    # name differing only by case is the same label, renamed to the configured case.
-    if current.name != item.name or current.color.lower() != item.color:
+    if str(current["name"]) != item.name or str(current["color"]).lower() != item.color:
         return True
-    return item.description is not None and current.description != item.description
+    return item.description is not None and current.get("description") != item.description
 
 
 def _summary(color: str, description: str | None) -> dict[str, Any]:

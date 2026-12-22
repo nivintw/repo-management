@@ -1,31 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Manager for GitHub Pages configuration.
-
-PyGithub doesn't model the Pages-configuration endpoint, so this manager drives it directly
-through the authenticated requester, the same way ``RulesetsManager``/``ActionsManager`` do.
-
-A ``pages`` section left unset is unmanaged, consistent with every other manager. A declared
-section with ``enabled: true`` (the default) is created if absent and updated if it differs;
-``enabled: false`` disables Pages if it's currently on. GitHub's create endpoint only accepts
-``build_type``/``source`` — ``cname``/``https_enforced`` are update-only, so creating a site
-with those already set takes a POST followed immediately by a PUT, both inside one Change's
-``apply``.
-"""
+"""Manager for GitHub Pages configuration."""
 
 from __future__ import annotations
 
-from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
-from github import GithubException
-
-from repo_management.changes import Action, Change
+from repo_management.changes import WAVE_FOLLOW_UP, Action, Change
+from repo_management.client import NotFoundError
 
 if TYPE_CHECKING:
-    from github.Repository import Repository
-
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import Pages, SharedConfig
 
 
@@ -34,43 +20,42 @@ class PagesManager:
 
     domain = "pages"
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
         """Return at most one change to create, update, or disable Pages."""
         pages = desired.pages
         if pages is None:
             return []
 
         url = f"{repo.url}/pages"
-        current = self._get(repo, url)
+        current = await self._get(client, url)
 
         if not pages.enabled:
-            return [] if current is None else [self._disable(repo, url, current)]
+            return [] if current is None else [self._disable(client, url, current)]
         if current is None:
-            return [self._create(repo, url, pages)]
+            return [self._create(client, url, pages)]
 
         fields = _wanted_fields(pages)
         if all(current.get(field) == value for field, value in fields.items()):
             return []
-        return [self._update(repo, url, fields, current)]
+        return [self._update(client, url, fields, current)]
 
-    def _get(self, repo: Repository, url: str) -> dict[str, Any] | None:
+    async def _get(self, client: AsyncGitHubClient, url: str) -> dict[str, Any] | None:
         try:
-            _, data = repo.requester.requestJsonAndCheck("GET", url)
-        except GithubException as exc:
-            if exc.status == HTTPStatus.NOT_FOUND:
-                return None
-            raise
-        return data
+            return await client.request("GET", url)
+        except NotFoundError:
+            return None
 
-    def _create(self, repo: Repository, url: str, pages: Pages) -> Change:
+    def _create(self, client: AsyncGitHubClient, url: str, pages: Pages) -> Change:
         fields = _wanted_fields(pages)
         create_body = {key: fields[key] for key in ("build_type", "source") if key in fields}
         follow_up = {key: value for key, value in fields.items() if key not in create_body}
 
-        def apply() -> None:
-            repo.requester.requestJsonAndCheck("POST", url, input=create_body)
+        async def apply() -> None:
+            await client.request("POST", url, json=create_body)
             if follow_up:
-                repo.requester.requestJsonAndCheck("PUT", url, input=follow_up)
+                await client.request("PUT", url, json=follow_up)
 
         return Change(
             domain=self.domain,
@@ -79,13 +64,19 @@ class PagesManager:
             before=None,
             after=fields,
             apply=apply,
+            # Follow-up wave so initial contents commits (e.g. CODEOWNERS) land first.
+            wave=WAVE_FOLLOW_UP,
         )
 
     def _update(
-        self, repo: Repository, url: str, fields: dict[str, Any], current: dict[str, Any]
+        self,
+        client: AsyncGitHubClient,
+        url: str,
+        fields: dict[str, Any],
+        current: dict[str, Any],
     ) -> Change:
-        def apply() -> None:
-            repo.requester.requestJsonAndCheck("PUT", url, input=fields)
+        async def apply() -> None:
+            await client.request("PUT", url, json=fields)
 
         return Change(
             domain=self.domain,
@@ -94,11 +85,12 @@ class PagesManager:
             before={field: current.get(field) for field in fields},
             after=fields,
             apply=apply,
+            wave=WAVE_FOLLOW_UP,
         )
 
-    def _disable(self, repo: Repository, url: str, current: dict[str, Any]) -> Change:
-        def apply() -> None:
-            repo.requester.requestJsonAndCheck("DELETE", url)
+    def _disable(self, client: AsyncGitHubClient, url: str, current: dict[str, Any]) -> Change:
+        async def apply() -> None:
+            await client.request("DELETE", url)
 
         return Change(
             domain=self.domain,

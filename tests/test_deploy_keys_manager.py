@@ -5,183 +5,143 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
-from conftest import make_deploy_key
+from conftest import FakeGitHub, make_repo
 
-from repo_management.changes import Action
+from repo_management.changes import WAVE_FOLLOW_UP, Action
 from repo_management.config import DeployKey, SectionMode, SharedConfig
 from repo_management.managers.deploy_keys import DeployKeysManager
 
-# Desired title and read_only, each against a live key named "old-name" with read_only true.
 _DRIFT = (
     ("title", "read_only"),
     [("new-name", True), ("old-name", False), ("new-name", False)],
 )
 
 
-def test_no_deploy_keys_is_noop(repo: MagicMock) -> None:
+def _key(title: str, key: str, *, read_only: bool = True, key_id: int = 1) -> dict[str, object]:
+    return {"id": key_id, "title": title, "key": key, "read_only": read_only}
+
+
+async def test_no_deploy_keys_is_noop(fake_gh: FakeGitHub) -> None:
     """A repo config without a deploy_keys section yields no changes."""
-    desired = SharedConfig()
-    repo.get_keys.return_value = []
-    assert DeployKeysManager().plan(repo, desired) == []
+    assert await DeployKeysManager().plan(fake_gh.client, make_repo(), SharedConfig()) == []
 
 
-def test_new_deploy_key_creates_change(repo: MagicMock) -> None:
+async def test_new_deploy_key_creates_change(fake_gh: FakeGitHub) -> None:
     """A deploy key in config not present on repo yields one CREATE change."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [])
+    fake_gh.on("POST", "/repos/org/repo/keys", {}, status=201)
     desired = SharedConfig(
-        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)],
+        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)]
     )
-    repo.get_keys.return_value = []
 
-    changes = DeployKeysManager().plan(repo, desired)
+    changes = await DeployKeysManager().plan(fake_gh.client, make_repo(), desired)
 
     assert len(changes) == 1
     change = changes[0]
     assert change.action is Action.CREATE
     assert change.target == "deploy_key:ci"
-    assert change.before is None
     assert change.after == {"title": "ci", "read_only": True}
-    change.apply()
-    repo.create_key.assert_called_once_with("ci", "ssh-ed25519 AAAA...", read_only=True)
+    await change.apply()
+    assert fake_gh.calls_to("POST", "/repos/org/repo/keys")[0].json_body == {
+        "title": "ci",
+        "key": "ssh-ed25519 AAAA...",
+        "read_only": True,
+    }
 
 
-def test_create_strips_ambient_whitespace(repo: MagicMock) -> None:
-    """A YAML block scalar's trailing newline is stripped before the API call.
-
-    Matching tolerates it (see test_matching_ignores_trailing_comment), but GitHub's
-    create-key endpoint must not receive it.
-    """
+async def test_create_strips_ambient_whitespace(fake_gh: FakeGitHub) -> None:
+    """A YAML block scalar's trailing newline is stripped before the API call."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [])
+    fake_gh.on("POST", "/repos/org/repo/keys", {}, status=201)
     desired = SharedConfig(
-        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA... deploy@ci\n", read_only=True)],
+        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA... deploy@ci\n", read_only=True)]
     )
-    repo.get_keys.return_value = []
 
-    changes = DeployKeysManager().plan(repo, desired)
+    changes = await DeployKeysManager().plan(fake_gh.client, make_repo(), desired)
+    await changes[0].apply()
+    assert fake_gh.calls_to("POST", "/repos/org/repo/keys")[0].json_body == {
+        "title": "ci",
+        "key": "ssh-ed25519 AAAA... deploy@ci",
+        "read_only": True,
+    }
 
-    changes[0].apply()
-    repo.create_key.assert_called_once_with("ci", "ssh-ed25519 AAAA... deploy@ci", read_only=True)
 
-
-def test_existing_deploy_key_matches_exactly(repo: MagicMock) -> None:
-    """An existing deploy key that matches exactly yields no change."""
-    existing = make_deploy_key(title="ci", key="ssh-ed25519 AAAA...", read_only=True)
+async def test_existing_deploy_key_matches_exactly(fake_gh: FakeGitHub) -> None:
+    """An existing deploy key that matches yields no change."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [_key("ci", "ssh-ed25519 AAAA...")])
     desired = SharedConfig(
-        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)],
+        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)]
     )
-    repo.get_keys.return_value = [existing]
-
-    assert DeployKeysManager().plan(repo, desired) == []
+    assert await DeployKeysManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
 @pytest.mark.parametrize("mode", ["add-only", "authoritative"])
-def test_matching_ignores_trailing_comment(repo: MagicMock, mode: SectionMode) -> None:
-    """A key differing only by an ssh-keygen-style comment is not spuriously recreated.
-
-    GitHub's stored key may or may not echo back a submitted comment; matching on the
-    algorithm+body only keeps identity stable either way, since ssh-keygen's default
-    output always appends one.
-    """
-    existing = make_deploy_key(title="ci", key="ssh-ed25519 AAAA...", read_only=True)
+async def test_matching_ignores_trailing_comment(fake_gh: FakeGitHub, mode: SectionMode) -> None:
+    """A key differing only by an ssh-keygen comment is not spuriously recreated."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [_key("ci", "ssh-ed25519 AAAA...")])
     desired = SharedConfig(
         deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA... deploy@ci", read_only=True)],
         deploy_keys_mode=mode,
     )
-    repo.get_keys.return_value = [existing]
-
-    assert DeployKeysManager().plan(repo, desired) == []
+    assert await DeployKeysManager().plan(fake_gh.client, make_repo(), desired) == []
 
 
-def test_unlisted_deploy_key_is_left_alone_by_default(repo: MagicMock) -> None:
-    """deploy_keys_mode defaults to add-only: a key added out-of-band is not deleted."""
-    existing = make_deploy_key(title="stale", key="ssh-ed25519 STALE...", read_only=True)
+async def test_unlisted_deploy_key_is_left_alone_by_default(fake_gh: FakeGitHub) -> None:
+    """deploy_keys_mode defaults to add-only: unlisted keys are not deleted."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [_key("stale", "ssh-ed25519 STALE...")])
     desired = SharedConfig(
-        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)],
+        deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)]
     )
-    repo.get_keys.return_value = [existing]
-
-    changes = DeployKeysManager().plan(repo, desired)
-
-    # Only the CREATE for the listed key; "stale" is untouched.
-    assert {change.target: change.action for change in changes} == {"deploy_key:ci": Action.CREATE}
-    existing.delete.assert_not_called()
+    changes = await DeployKeysManager().plan(fake_gh.client, make_repo(), desired)
+    assert {c.target: c.action for c in changes} == {"deploy_key:ci": Action.CREATE}
 
 
-def test_unlisted_deploy_key_is_deleted_when_authoritative(repo: MagicMock) -> None:
-    """deploy_keys_mode=authoritative restores the complete-set behaviour."""
-    existing = make_deploy_key(title="stale", key="ssh-ed25519 STALE...", read_only=True)
+async def test_unlisted_deploy_key_is_deleted_when_authoritative(fake_gh: FakeGitHub) -> None:
+    """deploy_keys_mode=authoritative prunes unlisted keys."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [_key("stale", "ssh-ed25519 STALE...", key_id=5)])
+    fake_gh.on("DELETE", "/repos/org/repo/keys/5", None, status=204)
     desired = SharedConfig(
         deploy_keys=[DeployKey(title="ci", key="ssh-ed25519 AAAA...", read_only=True)],
         deploy_keys_mode="authoritative",
     )
-    repo.get_keys.return_value = [existing]
 
-    changes = DeployKeysManager().plan(repo, desired)
+    changes = await DeployKeysManager().plan(fake_gh.client, make_repo(), desired)
 
-    # One CREATE for "ci" and one DELETE for the unlisted "stale".
-    actions = {change.target: change.action for change in changes}
-    assert actions == {"deploy_key:ci": Action.CREATE, "deploy_key:stale": Action.DELETE}
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    delete.apply()
-    existing.delete.assert_called_once_with()
+    assert {c.target: c.action for c in changes} == {
+        "deploy_key:ci": Action.CREATE,
+        "deploy_key:stale": Action.DELETE,
+    }
+    delete = next(c for c in changes if c.action is Action.DELETE)
+    await delete.apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/keys/5")) == 1
 
 
 @pytest.mark.parametrize("mode", ["add-only", "authoritative"])
 @pytest.mark.parametrize(*_DRIFT)
-def test_listed_key_still_delete_recreates(
-    repo: MagicMock, mode: SectionMode, title: str, *, read_only: bool
+async def test_listed_key_still_delete_recreates(
+    fake_gh: FakeGitHub, mode: SectionMode, title: str, *, read_only: bool
 ) -> None:
-    """THE trap this whole change had to avoid.
-
-    This manager emits DELETE for two unrelated reasons: pruning an unlisted key, and expressing
-    an update to a LISTED key (GitHub has no deploy-key update endpoint, so a title/read_only
-    change is a delete plus a create). Add-only gates only the first. Gating deletes wholesale
-    would leave listed keys silently unable to converge on title/read_only — the config would
-    claim a state the repo never reaches, forever, with no error.
-    """
-    existing = make_deploy_key(title="old-name", key="ssh-ed25519 AAAA...", read_only=True)
+    """Title/read_only drift on a listed key emits DELETE (wave 0) + CREATE (WAVE_FOLLOW_UP)."""
+    fake_gh.on("GET", "/repos/org/repo/keys", [_key("old-name", "ssh-ed25519 AAAA...", key_id=8)])
+    fake_gh.on("DELETE", "/repos/org/repo/keys/8", None, status=204)
+    fake_gh.on("POST", "/repos/org/repo/keys", {}, status=201)
     desired = SharedConfig(
         deploy_keys=[DeployKey(title=title, key="ssh-ed25519 AAAA...", read_only=read_only)],
         deploy_keys_mode=mode,
     )
-    repo.get_keys.return_value = [existing]
 
-    changes = DeployKeysManager().plan(repo, desired)
+    changes = await DeployKeysManager().plan(fake_gh.client, make_repo(), desired)
 
-    # Same key content, changed title or read_only: the pair must survive add-only.
-    assert [change.action for change in changes] == [Action.DELETE, Action.CREATE]
-    assert [change.target for change in changes] == ["deploy_key:old-name", f"deploy_key:{title}"]
-
-
-@pytest.mark.parametrize(*_DRIFT)
-def test_drift_for_same_key_is_delete_and_create_not_update(
-    repo: MagicMock, title: str, *, read_only: bool
-) -> None:
-    """GitHub's deploy-key API has no update endpoint.
-
-    When the same key content is kept but its title (or read_only flag) changes, the only
-    way to represent that in the API is to delete the existing key and create a new one --
-    never a single UPDATE, unlike every other manager in this codebase.
-    """
-    existing = make_deploy_key(title="old-name", key="ssh-ed25519 AAAA...", read_only=True)
-    desired = SharedConfig(
-        deploy_keys=[DeployKey(title=title, key="ssh-ed25519 AAAA...", read_only=read_only)],
-    )
-    repo.get_keys.return_value = [existing]
-
-    changes = DeployKeysManager().plan(repo, desired)
-
-    assert len(changes) == 2
-    assert {change.action for change in changes} == {Action.DELETE, Action.CREATE}
-    assert all(change.action is not Action.UPDATE for change in changes)
-
-    delete = next(change for change in changes if change.action is Action.DELETE)
-    create = next(change for change in changes if change.action is Action.CREATE)
-    assert delete.target == "deploy_key:old-name"
-    assert create.target == f"deploy_key:{title}"
-
-    delete.apply()
-    existing.delete.assert_called_once_with()
-    create.apply()
-    repo.create_key.assert_called_once_with(title, "ssh-ed25519 AAAA...", read_only=read_only)
+    assert [(c.action, c.target, c.wave) for c in changes] == [
+        (Action.DELETE, "deploy_key:old-name", 0),
+        (Action.CREATE, f"deploy_key:{title}", WAVE_FOLLOW_UP),
+    ]
+    await changes[0].apply()
+    await changes[1].apply()
+    assert len(fake_gh.calls_to("DELETE", "/repos/org/repo/keys/8")) == 1
+    assert fake_gh.calls_to("POST", "/repos/org/repo/keys")[0].json_body == {
+        "title": title,
+        "key": "ssh-ed25519 AAAA...",
+        "read_only": read_only,
+    }

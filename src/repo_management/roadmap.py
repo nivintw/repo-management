@@ -1,25 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Roadmap board automations: the read-and-operate layer behind the `projects` commands.
-
-Where :class:`~repo_management.managers.projects.ProjectsManager` reconciles the board's
-*schema*, this module operates on its *contents* — the behaviours GitHub's UI-only Workflows
-and Insights tabs can't be codified into, moved into versioned code:
-
-- :func:`build_status_update` — a deterministic weekly health label + narrative
-  (``projects status``).
-- :func:`plan_reconcile` — derive each item's ``Status`` from its issue state and
-  ``status:*`` labels, and archive long-closed items (``projects reconcile``). This is the
-  fleet-wide net that lets the built-in Workflows tab be turned off: issue state and labels
-  own board ``Status``, so a manual ``Status`` edit in the UI is reverted on the next sweep —
-  and only on a *definitive* signal (an item with no ``status:*`` label is left alone).
-- :func:`render_insights_svg` — the cross-repo "items by …" charts as a committed SVG
-  (``projects insights``).
-
-All three read the board once through :func:`fetch_board`, sharing the same
-:class:`~repo_management.graphql.GraphQL` client and auth as the schema manager.
-"""
+"""Roadmap board automations: the read-and-operate layer behind the `projects` commands."""
 
 from __future__ import annotations
 
@@ -28,7 +10,7 @@ import html
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from repo_management.changes import Action, Change
+from repo_management.changes import WAVE_FOLLOW_UP, Action, Change
 from repo_management.managers.projects import query_project, require_number
 
 if TYPE_CHECKING:
@@ -37,8 +19,6 @@ if TYPE_CHECKING:
     from repo_management.config import ProjectsConfig
     from repo_management.graphql import GraphQL
 
-# handle-task-tracking status label -> board Status option name. Closed issues map to "Done"
-# by state (below), not by label. An open item carrying none of these is left untouched.
 _LABEL_STATUS = {
     "status:triage": "Todo",
     "status:ready": "Ready",
@@ -47,12 +27,8 @@ _LABEL_STATUS = {
     "status:blocked": "Blocked",
 }
 _DONE = "Done"
-
-# Open blocked-item count at which the board reads as AT_RISK.
 _BLOCKED_HEAVY = 3
 
-# The board's health label — the ProjectV2StatusUpdateStatus values (verified against the
-# live schema), as a Literal so a typo'd label is a type error rather than an apply-time 422.
 Health = Literal["INACTIVE", "ON_TRACK", "AT_RISK", "OFF_TRACK", "COMPLETE"]
 
 _BOARD_QUERY = """
@@ -161,8 +137,6 @@ class Board:
 
 
 def _date(iso: str | None) -> dt.date | None:
-    # Defensive against a non-ISO date from the API: these dates feed the unattended status
-    # and reconcile runs, so a malformed value degrades to "unknown" rather than crashing them.
     if not iso:
         return None
     try:
@@ -171,34 +145,19 @@ def _date(iso: str | None) -> dt.date | None:
         return None
 
 
-def fetch_board(gql: GraphQL, config: ProjectsConfig) -> Board:
-    """Read the whole board — metadata, Status field, and every item — via GraphQL.
-
-    Raises:
-        ProjectNotFoundError: If the board can't be read (bad owner/number, a
-            ``title``-addressed board that doesn't exist yet, or a token lacking the
-            ``project`` scope). The automations only ever *read* a board; creating one is
-            ``projects apply``'s job.
-        AmbiguousProjectError: If several open boards share a declared ``title``.
-    """
+async def fetch_board(gql: GraphQL, config: ProjectsConfig) -> Board:
+    """Read the whole board — metadata, Status field, and every item — via async GraphQL."""
     meta: dict[str, Any] = {}
     phase_order: list[str] = []
     status_field: StatusFieldInfo | None = None
     items: list[BoardItem] = []
     cursor: str | None = None
-    # Resolve once, outside the loop: a title-addressed board would otherwise re-run the
-    # title lookup for every page of items.
-    number = require_number(gql, config)
+    number = await require_number(gql, config)
     while True:
-        project = query_project(gql, config, _BOARD_QUERY, number, cursor=cursor)
+        project = await query_project(gql, config, _BOARD_QUERY, number, cursor=cursor)
         if not meta:
             meta = project
             phase_order, status_field = _parse_fields(project["fields"]["nodes"])
-        # Skip content-less draft nodes and ARCHIVED items: the Projects v2 items connection
-        # returns archived items too (archiving only flips isArchived), so an archived item
-        # left in the snapshot would be re-archived on every reconcile run — never reaching
-        # "in sync" — and would keep skewing the status tallies and insights. Exclude them so
-        # all three automations operate on the board's active items only.
         items.extend(
             _parse_item(node)
             for node in project["items"]["nodes"]
@@ -260,13 +219,8 @@ def _parse_item(node: dict[str, Any]) -> BoardItem:
     )
 
 
-# --- Part 1: weekly status update -------------------------------------------------------
-
-
 @dataclass
 class _StatusFacts:
-    """The tallies a status update is built from, computed once from the board."""
-
     closed: list[BoardItem]
     open_items: list[BoardItem]
     in_flight: list[BoardItem]
@@ -276,12 +230,7 @@ class _StatusFacts:
 
 
 def build_status_update(board: Board, today: dt.date) -> tuple[Health, str]:
-    """Compute a deterministic health label and a markdown body for a status update.
-
-    The ladder is auditable — no model in the loop:
-    COMPLETE (nothing open) > OFF_TRACK (a P1/Safety item overdue) > AT_RISK (any phase
-    overdue, blocked-heavy, or stalled) > ON_TRACK.
-    """
+    """Compute a deterministic health label and a markdown body for a status update."""
     items = [item for item in board.items if item.number is not None]
     window_start = _date(board.last_update) or (today - dt.timedelta(days=7))
 
@@ -323,17 +272,10 @@ def build_status_update(board: Board, today: dt.date) -> tuple[Health, str]:
 
 
 def _safe_text(text: str) -> str:
-    """Board-derived text, safe to render into a posted status update.
-
-    Escapes HTML (GitHub markdown renders a raw-HTML subset, so an issue title/phase with
-    ``<...>`` could otherwise inject markup) and neutralizes ``@mentions`` (a zero-width
-    space after ``@`` defuses the mention) so the posted update can't ping arbitrary people.
-    """
     return html.escape(text, quote=False).replace("@", "@\u200b")
 
 
 def _safe_title(title: str | None) -> str:
-    """A board item's title, safe to render, guarding a missing title (see :func:`_safe_text`)."""
     return _safe_text(title) if title else "(untitled)"
 
 
@@ -342,8 +284,6 @@ def _status_body(today: dt.date, facts: _StatusFacts, board: Board) -> str:
         phase = f" ({_safe_text(item.phase)})" if item.phase else ""
         return f"- {item.ref}  {_safe_title(item.title)}{phase}"
 
-    # Date the header to the week's Monday, not the run date, so a delayed or manually
-    # triggered run still labels the update with the week it summarizes.
     monday = today - dt.timedelta(days=today.weekday())
     parts = [
         f"**Week of {monday:%b %d}** — {len(facts.closed)} closed, {len(facts.open_items)} open"
@@ -366,7 +306,6 @@ def _status_body(today: dt.date, facts: _StatusFacts, board: Board) -> str:
 
 
 def _up_next(ready: list[BoardItem], phase_order: list[str]) -> list[BoardItem]:
-    """The Ready items in the earliest open phase — the natural next batch to pick up."""
     for phase in phase_order:
         candidates = [item for item in ready if item.phase == phase]
         if candidates:
@@ -382,7 +321,7 @@ def days_since_last_update(board: Board, today: dt.date) -> int | None:
     return (today - last).days
 
 
-def post_status_update(gql: GraphQL, board: Board, health: Health, body: str) -> None:
+async def post_status_update(gql: GraphQL, board: Board, health: Health, body: str) -> None:
     """Post a status update to the board, dating it to the board's item span when known."""
     starts = [d for item in board.items if (d := _date(item.start))]
     targets = [d for item in board.items if (d := _date(item.target))]
@@ -391,24 +330,13 @@ def post_status_update(gql: GraphQL, board: Board, health: Health, body: str) ->
         field_input["startDate"] = min(starts).isoformat()
     if targets:
         field_input["targetDate"] = max(targets).isoformat()
-    gql.query(_POST_STATUS, input=field_input)
-
-
-# --- Part 2: field reconcile + archive --------------------------------------------------
+    await gql.query(_POST_STATUS, input=field_input)
 
 
 def desired_status(item: BoardItem) -> str | None:
-    """The board ``Status`` an item should carry, or ``None`` when there's no definitive signal.
-
-    Closed/merged issues are Done; an open issue's ``status:*`` label maps to the matching
-    option. An open issue with no ``status:*`` label yields ``None`` — the reconcile leaves it
-    untouched rather than guessing, so a manual value survives when labels can't override it.
-    """
+    """The board ``Status`` an item should carry, or ``None`` when there's no definitive signal."""
     if item.state in ("CLOSED", "MERGED"):
         return _DONE
-    # Ambiguous if the item carries more than one *distinct* status:* mapping — picking the
-    # first label the API happens to return would make the reconcile flap between values run
-    # to run. Leave it untouched until the labels are cleaned up.
     matched = {_LABEL_STATUS[label] for label in item.labels if label in _LABEL_STATUS}
     if len(matched) == 1:
         return next(iter(matched))
@@ -418,13 +346,7 @@ def desired_status(item: BoardItem) -> str | None:
 def plan_reconcile(
     gql: GraphQL, board: Board, today: dt.date, *, archive_after_days: int | None = 14
 ) -> list[Change]:
-    """Plan the Status corrections and archival needed to bring the board current.
-
-    A ``Status`` change is emitted only when an item's desired status (from state/labels)
-    differs from its current value *and* that option exists on the board. When
-    ``archive_after_days`` is set, closed items whose ``closedAt`` is older than that are
-    archived (kept visible while recently shipped); ``None`` disables archival.
-    """
+    """Plan the Status corrections and archival needed to bring the board current."""
     status_field = board.status_field
     if status_field is None:
         return []
@@ -449,8 +371,8 @@ def plan_reconcile(
 def _set_status_change(
     gql: GraphQL, project_id: str, status_field: StatusFieldInfo, item: BoardItem, wanted: str
 ) -> Change:
-    def apply() -> None:
-        gql.query(
+    async def apply() -> None:
+        await gql.query(
             _SET_FIELD,
             input={
                 "projectId": project_id,
@@ -471,8 +393,8 @@ def _set_status_change(
 
 
 def _archive_change(gql: GraphQL, project_id: str, item: BoardItem) -> Change:
-    def apply() -> None:
-        gql.query(_ARCHIVE, input={"projectId": project_id, "itemId": item.id})
+    async def apply() -> None:
+        await gql.query(_ARCHIVE, input={"projectId": project_id, "itemId": item.id})
 
     return Change(
         domain="roadmap",
@@ -481,10 +403,9 @@ def _archive_change(gql: GraphQL, project_id: str, item: BoardItem) -> Change:
         before=item.status,
         after=None,
         apply=apply,
+        # Run after status updates in WAVE_DEFAULT finish.
+        wave=WAVE_FOLLOW_UP,
     )
-
-
-# --- Part 3: committed insights ---------------------------------------------------------
 
 
 def _tally(items: list[BoardItem], key: Callable[[BoardItem], str | None]) -> list[tuple[str, int]]:
@@ -497,11 +418,7 @@ def _tally(items: list[BoardItem], key: Callable[[BoardItem], str | None]) -> li
 
 
 def render_insights_svg(board: Board) -> str:
-    """Render the board's cross-repo tallies as a self-contained bar-chart SVG.
-
-    Charts items by Repository, by Phase, and by Status — the views the UI-only Insights tab
-    can't export — as an SVG committed to the repo, so the numbers are versioned and shareable.
-    """
+    """Render the board's cross-repo tallies as a self-contained bar-chart SVG."""
     items = [item for item in board.items if item.number is not None]
     charts = [
         ("Items by repository", _tally(items, lambda i: i.repo)),
@@ -519,7 +436,7 @@ def render_insights_svg(board: Board) -> str:
         body.append(f'<text x="12" y="{y}" class="h">{html.escape(heading)}</text>')
         y += 12
         for name, count in rows:
-            bar = int(max_bar * count / overall_max)  # overall_max >= 1 (max default)
+            bar = int(max_bar * count / overall_max)
             body.append(f'<text x="12" y="{y + bar_h - 3}" class="l">{html.escape(name)}</text>')
             body.append(
                 f'<rect x="{label_w}" y="{y}" width="{bar}" height="{bar_h}" class="b" rx="2"/>'

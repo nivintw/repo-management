@@ -51,7 +51,8 @@ Read-only. Computes the diff between the config and the current state of every m
 
 ### Output
 
-Repos are planned several at a time (eight in parallel), but the output always follows config
+Repos and their managers are planned concurrently over async HTTP/2 (bounded by a 20-request
+concurrency limit), and the output always follows config
 order: files sorted by name, and each file's repos in the order it lists them. For each repo,
 either it's already in sync:
 
@@ -283,6 +284,27 @@ Sources: GitHub's
 and [GitHub App permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)
 tables.
 
+### Missing and archived repositories
+
+- **Missing repositories (HTTP 404):** `plan` shows a `+ [repo] {owner}/{repo}` create change
+  with the planned visibility (defaulting to `private` when neither `private` nor `visibility`
+  is declared) and the sections that will be reconciled immediately after creation. `apply`
+  creates the repository empty (`auto_init: false`, via `POST /orgs/{org}/repos` for
+  organizations or `POST /user/repos` for personal accounts, which requires a user PAT) and
+  reconciles all declared sections in the same run. Note that a repository-scoped GitHub App
+  installation token (e.g. `mint-app-token`'s `repositories:` filter) cannot be minted for a
+  repository that does not exist yet — create brand-new repositories with a PAT (or an
+  org-scoped App token) first.
+- **Archived repositories:**
+  - When `settings.archived` is omitted (unmanaged), `plan` and `apply` skip the repository
+    with zero extra API calls, print a `⚠` warning advising you to remove it from config (or
+    set `settings.archived: false`), and exit 0.
+  - When `settings.archived: true`, the repository reports `✓ ...: in sync (archived)` with no
+    warning.
+  - When `settings.archived: false`, `plan` previews both the unarchive and all pending
+    post-unarchive changes upfront, and `apply` unarchives the repository in the first wave
+    before reconciling the remaining sections in the same run.
+
 ### Errors
 
 Errors print to stderr as `error: {message}` and exit with status 1 (a command-line usage
@@ -295,11 +317,12 @@ An error while reading one repository (or resolving a reviewer or bypass actor) 
 repository's diff, or that one domain of it, and nothing else — see
 [Every repo is independent](#every-repo-is-independent).
 
-Conditions that clear up on their own are waited out rather than failed: a response that says
-how long to wait (`Retry-After`, or a rate limit's reset time) waits that long, and anything else
-— a 429 without one, a GitHub server error, a network failure — is retried with backoff (up to
-two minutes between tries). There's no limit on how long a run keeps waiting; in CI, the
-workflow job's timeout is what bounds a run that never recovers.
+Conditions that clear up on their own are waited out rather than failed immediately: a response
+that says how long to wait (`Retry-After`, or `X-RateLimit-Reset` when quota is exhausted,
+capped at one hour) waits that long and pauses concurrent requests behind a shared cooldown
+gate, and anything else — a 429 or secondary rate limit without a wait header, a GitHub server
+error, a network failure — is retried with exponential backoff and equal jitter (up to two
+minutes between tries, up to 20 attempts per request).
 
 One condition stops the whole run with a single `error:` line: a token GitHub rejects as
 invalid. It won't fix itself, and every repository would fail the same way. Writes already made

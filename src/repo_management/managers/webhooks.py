@@ -7,9 +7,7 @@ GitHub lets several hooks share a URL as long as their events don't overlap, so 
 identified by its URL plus its events: an entry matches the live hook on its URL whose events
 overlap its own. Management is per item: a listed hook is created or updated to match, a listed
 hook marked ``absent: true`` deletes the live hooks it matches, and an unlisted hook is never
-touched. An entry that matches several live hooks, or a live hook matched by several entries,
-is reported as a problem instead of guessed at. A webhook secret is write-only in the API and
-cannot be read back to diff, so a hook that has one is re-sent on every apply.
+touched.
 """
 
 from __future__ import annotations
@@ -20,9 +18,7 @@ from repo_management.changes import Action, Change
 from repo_management.config import events_overlap
 
 if TYPE_CHECKING:
-    from github.Hook import Hook
-    from github.Repository import Repository
-
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import SharedConfig, Webhook
 
 _HOOK_NAME = "web"
@@ -33,43 +29,44 @@ class WebhooksManager:
 
     domain = "webhooks"
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
         """Return changes to create, update, and delete the listed webhooks."""
         if not desired.webhooks:
             return []
 
-        live = list(repo.get_hooks())
+        live = await client.paginate(f"{repo.url}/hooks")
         matches = [
             [
                 hook
                 for hook in live
-                if hook.config.get("url") == webhook.url
-                and events_overlap(hook.events, webhook.events)
+                if (hook.get("config") or {}).get("url") == webhook.url
+                and events_overlap(hook.get("events") or [], webhook.events)
             ]
             for webhook in desired.webhooks
         ]
-        # A live hook matched by two entries (one on `push`, one on `issues`, the hook on both)
-        # would be rewritten by each in turn, so neither entry may touch it.
         claims: dict[int, int] = {}
         for hooks in matches:
             for hook in hooks:
-                claims[hook.id] = claims.get(hook.id, 0) + 1
+                hook_id = int(hook["id"])
+                claims[hook_id] = claims.get(hook_id, 0) + 1
         changes: list[Change] = []
         for webhook, hooks in zip(desired.webhooks, matches, strict=True):
-            shared = sorted(hook.id for hook in hooks if claims[hook.id] > 1)
+            shared = sorted(int(hook["id"]) for hook in hooks if claims[int(hook["id"])] > 1)
             if shared:
                 changes.append(
                     self._ambiguous(webhook, f"live hook(s) {shared} also match another entry")
                 )
             elif webhook.absent:
-                changes.extend(self._delete(hook) for hook in hooks)
+                changes.extend(self._delete(client, repo, hook) for hook in hooks)
             elif len(hooks) > 1:
-                ids = sorted(hook.id for hook in hooks)
+                ids = sorted(int(hook["id"]) for hook in hooks)
                 changes.append(self._ambiguous(webhook, f"matches {len(hooks)} live hooks {ids}"))
             elif not hooks:
-                changes.append(self._create(repo, webhook))
+                changes.append(self._create(client, repo, webhook))
             elif _differs(hooks[0], webhook):
-                changes.append(self._update(hooks[0], webhook))
+                changes.append(self._update(client, repo, hooks[0], webhook))
         return changes
 
     def _ambiguous(self, webhook: Webhook, why: str) -> Change:
@@ -80,29 +77,38 @@ class WebhooksManager:
             "extra hook",
         )
 
-    def _delete(self, hook: Hook) -> Change:
-        def apply() -> None:
-            hook.delete()
+    def _delete(self, client: AsyncGitHubClient, repo: Repo, hook: dict[str, Any]) -> Change:
+        hook_id = int(hook["id"])
+        config = hook.get("config") or {}
+        events = list(hook.get("events") or [])
+
+        async def apply() -> None:
+            await client.request("DELETE", f"{repo.url}/hooks/{hook_id}")
 
         return Change(
             domain=self.domain,
             action=Action.DELETE,
-            # The id tells apart hooks a `["*"]` entry deletes together on one URL.
-            target=f"{_target(hook.config.get('url'), hook.events)} (id {hook.id})",
+            target=f"{_target(config.get('url'), events)} (id {hook_id})",
             before=_display_hook(hook),
             after=None,
             apply=apply,
         )
 
-    def _create(self, repo: Repository, webhook: Webhook) -> Change:
+    def _create(self, client: AsyncGitHubClient, repo: Repo, webhook: Webhook) -> Change:
         events = list(webhook.events)
         active = webhook.active
 
-        # Build the write payload (which resolves the write-only secret) inside apply, not at
-        # plan-build time: like an Actions secret, the webhook secret is never shown (the plan
-        # redacts it to "(set)") and never diffed, so a read-only plan must not demand it.
-        def apply() -> None:
-            repo.create_hook(_HOOK_NAME, _config(webhook), events=events, active=active)
+        async def apply() -> None:
+            await client.request(
+                "POST",
+                f"{repo.url}/hooks",
+                json={
+                    "name": _HOOK_NAME,
+                    "config": _config(webhook),
+                    "events": events,
+                    "active": active,
+                },
+            )
 
         def preflight() -> None:
             webhook.resolve_secret()
@@ -117,13 +123,19 @@ class WebhooksManager:
             preflight=preflight,
         )
 
-    def _update(self, current: Hook, webhook: Webhook) -> Change:
+    def _update(
+        self, client: AsyncGitHubClient, repo: Repo, current: dict[str, Any], webhook: Webhook
+    ) -> Change:
+        hook_id = int(current["id"])
         events = list(webhook.events)
         active = webhook.active
 
-        # Resolve the write-only secret inside apply (see _create) — plan never needs it.
-        def apply() -> None:
-            current.edit(_HOOK_NAME, _config(webhook), events=events, active=active)
+        async def apply() -> None:
+            await client.request(
+                "PATCH",
+                f"{repo.url}/hooks/{hook_id}",
+                json={"config": _config(webhook), "events": events, "active": active},
+            )
 
         def preflight() -> None:
             webhook.resolve_secret()
@@ -156,17 +168,15 @@ def _config(webhook: Webhook) -> dict[str, str]:
     return config
 
 
-def _differs(current: Hook, webhook: Webhook) -> bool:
-    # A configured secret is write-only and can't be diffed, so (like Actions secrets) we
-    # always re-send it — otherwise a secret rotation would be silently skipped.
+def _differs(current: dict[str, Any], webhook: Webhook) -> bool:
     if webhook.secret_from_env is not None:
         return True
+    config = current.get("config") or {}
     return (
-        # Sets: GitHub stores an event once, so a repeated event isn't a difference.
-        set(current.events) != set(webhook.events)
-        or current.active != webhook.active
-        or current.config.get("content_type") != webhook.content_type
-        or current.config.get("insecure_ssl") != ("1" if webhook.insecure_ssl else "0")
+        set(current.get("events") or []) != set(webhook.events)
+        or bool(current.get("active", True)) != webhook.active
+        or config.get("content_type") != webhook.content_type
+        or str(config.get("insecure_ssl", "0")) != ("1" if webhook.insecure_ssl else "0")
     )
 
 
@@ -182,10 +192,11 @@ def _display(webhook: Webhook) -> dict[str, Any]:
     return display
 
 
-def _display_hook(hook: Hook) -> dict[str, Any]:
+def _display_hook(hook: dict[str, Any]) -> dict[str, Any]:
+    config = hook.get("config") or {}
     return {
-        "events": sorted(hook.events),
-        "active": hook.active,
-        "content_type": hook.config.get("content_type"),
-        "insecure_ssl": hook.config.get("insecure_ssl") == "1",
+        "events": sorted(hook.get("events") or []),
+        "active": bool(hook.get("active", True)),
+        "content_type": config.get("content_type"),
+        "insecure_ssl": str(config.get("insecure_ssl", "0")) == "1",
     }

@@ -6,8 +6,9 @@ SPDX-License-Identifier: MIT
 # Repo Management
 
 Declarative, YAML-driven management of GitHub repository configuration. Describe how a
-repo *should* be configured in a YAML file; `repo-management` reads the live state, shows
-you the diff, and reconciles it through the GitHub API (via [PyGithub]).
+repo *should* be configured in a YAML file; `repo-management` reads the live state
+asynchronously, shows you the diff, creates missing repositories if needed, and reconciles
+them through the GitHub REST and GraphQL APIs (via [httpx]).
 
 It is **declarative and idempotent**: re-running when nothing has changed does nothing.
 A section you don't mention is left unmanaged; a section you *do* declare manages what it
@@ -96,7 +97,7 @@ environment/Trusted-Publisher setup.
 [MIT][license] — and [REUSE](https://reuse.software)-compliant.
 
 [docs]: https://nivintw.github.io/repo-management/
-[PyGithub]: https://github.com/PyGithub/PyGithub
+[httpx]: https://www.python-httpx.org/
 [Renovate]: https://docs.renovatebot.com
 [repo]: https://github.com/nivintw/repo-management
 [example-base]: https://github.com/nivintw/repo-management/blob/main/examples/base.yml

@@ -1,21 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Manager for repository Actions permissions and workflow permissions.
-
-PyGithub doesn't model the Actions-permissions endpoints, so this manager drives them
-directly through the authenticated requester, the same way ``RulesetsManager`` does.
-"""
+"""Manager for repository Actions permissions and workflow permissions."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
-from repo_management.changes import Action, Change
+from repo_management.changes import WAVE_DEFAULT, WAVE_FOLLOW_UP, Action, Change
 
 if TYPE_CHECKING:
-    from github.Repository import Repository
-
+    from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import SelectedActions, SharedConfig
 
 
@@ -24,20 +20,25 @@ class ActionsManager:
 
     domain = "actions"
 
-    def plan(self, repo: Repository, desired: SharedConfig) -> list[Change]:
-        """Return changes across the seven Actions settings endpoints this manager reconciles.
+    async def plan(
+        self, client: AsyncGitHubClient, repo: Repo, desired: SharedConfig
+    ) -> list[Change]:
+        """Return changes across the seven Actions settings endpoints, fetched concurrently.
 
         Each endpoint is diffed independently, and an endpoint whose config fields are all
-        unset is skipped without a GET (see :meth:`_partial_change`).
+        unset is skipped without a GET (see :meth:`_partial_change`). The top-level
+        ``/actions/permissions`` write runs in ``WAVE_DEFAULT`` while the dependent sub-endpoints
+        run in ``WAVE_FOLLOW_UP`` so enabling Actions or switching ``allowed_actions: selected``
+        always commits first.
         """
         actions = desired.actions
         if actions is None:
             return []
 
         fork_private = actions.fork_pr_workflows_private_repos
-        candidates = [
+        tasks = [
             self._partial_change(
-                repo,
+                client,
                 target="permissions",
                 url=f"{repo.url}/actions/permissions",
                 wanted={
@@ -45,63 +46,64 @@ class ActionsManager:
                     "allowed_actions": actions.allowed_actions,
                     "sha_pinning_required": actions.sha_pinning_required,
                 },
+                wave=WAVE_DEFAULT,
             ),
-            self._selected_actions_change(repo, actions.selected_actions)
-            if actions.selected_actions is not None
-            else None,
+            self._selected_actions_change(client, repo, actions.selected_actions),
             self._partial_change(
-                repo,
+                client,
                 target="workflow permissions",
                 url=f"{repo.url}/actions/permissions/workflow",
                 wanted={
                     "default_workflow_permissions": actions.default_workflow_permissions,
                     "can_approve_pull_request_reviews": actions.can_approve_pull_request_reviews,
                 },
+                wave=WAVE_FOLLOW_UP,
             ),
             self._partial_change(
-                repo,
+                client,
                 target="external access",
                 url=f"{repo.url}/actions/permissions/access",
                 wanted={"access_level": actions.access_level},
+                wave=WAVE_FOLLOW_UP,
             ),
             self._partial_change(
-                repo,
+                client,
                 target="artifact and log retention",
                 url=f"{repo.url}/actions/permissions/artifact-and-log-retention",
                 wanted={"days": actions.artifact_and_log_retention_days},
+                wave=WAVE_FOLLOW_UP,
             ),
             self._partial_change(
-                repo,
+                client,
                 target="fork PR contributor approval",
                 url=f"{repo.url}/actions/permissions/fork-pr-contributor-approval",
                 wanted={"approval_policy": actions.fork_pr_contributor_approval},
+                wave=WAVE_FOLLOW_UP,
             ),
-            # The sub-model's field names match the API payload keys exactly, so a plain dump
-            # is the wanted dict; a `None` field is unmanaged and written back by _partial_change.
             self._partial_change(
-                repo,
+                client,
                 target="fork PR workflows (private repos)",
                 url=f"{repo.url}/actions/permissions/fork-pr-workflows-private-repos",
-                wanted=fork_private.model_dump(),
-            )
-            if fork_private is not None
-            else None,
+                wanted=fork_private.model_dump() if fork_private is not None else {},
+                wave=WAVE_FOLLOW_UP,
+            ),
         ]
+        candidates = await asyncio.gather(*tasks)
         return [change for change in candidates if change is not None]
 
-    def _partial_change(
-        self, repo: Repository, *, target: str, url: str, wanted: dict[str, Any]
+    async def _partial_change(
+        self,
+        client: AsyncGitHubClient,
+        *,
+        target: str,
+        url: str,
+        wanted: dict[str, Any],
+        wave: int,
     ) -> Change | None:
-        """Diff a subset of fields on a GET/PUT endpoint, preserving whichever are unmanaged.
-
-        Shared by the permissions and workflow-permissions endpoints, which both expose a
-        pair of fields the config may only partly manage; an omitted field is written back
-        with its live value so the PUT doesn't clear it — unless the GET itself omitted
-        that value, in which case it's dropped from the payload rather than sent as null.
-        """
-        if all(want is None for want in wanted.values()):
+        """Diff a subset of fields on a GET/PUT endpoint, preserving whichever are unmanaged."""
+        if not wanted or all(want is None for want in wanted.values()):
             return None
-        _, data = repo.requester.requestJsonAndCheck("GET", url)
+        data = await client.request("GET", url)
         before: dict[str, Any] = {}
         after: dict[str, Any] = {}
         payload: dict[str, Any] = {}
@@ -118,8 +120,8 @@ class ActionsManager:
         if not after:
             return None
 
-        def apply() -> None:
-            repo.requester.requestJsonAndCheck("PUT", url, input=payload)
+        async def apply() -> None:
+            await client.request("PUT", url, json=payload)
 
         return Change(
             domain=self.domain,
@@ -128,18 +130,23 @@ class ActionsManager:
             before=before,
             after=after,
             apply=apply,
+            wave=wave,
         )
 
-    def _selected_actions_change(self, repo: Repository, want: SelectedActions) -> Change | None:
+    async def _selected_actions_change(
+        self, client: AsyncGitHubClient, repo: Repo, want: SelectedActions | None
+    ) -> Change | None:
+        if want is None:
+            return None
         url = f"{repo.url}/actions/permissions/selected-actions"
-        _, data = repo.requester.requestJsonAndCheck("GET", url)
+        data = await client.request("GET", url)
         wanted = want.model_dump()
         before = {field: data.get(field) for field in wanted}
         if before == wanted:
             return None
 
-        def apply() -> None:
-            repo.requester.requestJsonAndCheck("PUT", url, input=wanted)
+        async def apply() -> None:
+            await client.request("PUT", url, json=wanted)
 
         return Change(
             domain=self.domain,
@@ -148,4 +155,5 @@ class ActionsManager:
             before=before,
             after=wanted,
             apply=apply,
+            wave=WAVE_FOLLOW_UP,
         )
