@@ -213,7 +213,7 @@ repos:
 
   # -------------------------------- 📝 Markdown ------------------------------------- #
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.2
+    rev: v0.4.3
     hooks:
       - id: rumdl
         name: "📝 markdown · Lint/format with rumdl"
@@ -230,7 +230,7 @@ repos:
   # Plain Conventional Commits (no gitmoji): release-please derives version bumps from
   # commit types and cannot parse a leading emoji, so commits must start with the bare type.
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: v4.20.2
+    rev: v4.20.5
     hooks:
       - id: commitizen
         name: "✨ commit-msg · Enforce Conventional Commits"
