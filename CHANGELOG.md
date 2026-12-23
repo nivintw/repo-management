@@ -7,6 +7,13 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [5.3.0](https://github.com/nivintw/repo-management/compare/v5.2.0...v5.3.0) (2026-12-23)
+
+
+### Features
+
+* Detect renamed/duplicate repos in plan_repos and allow exempt bypass_mode ([1edd47d](https://github.com/nivintw/repo-management/commit/1edd47d9c57b0e181e493faa124f6d28232cbf98)), closes [#178](https://github.com/nivintw/repo-management/issues/178)
+
 ## [5.2.0](https://github.com/nivintw/repo-management/compare/v5.1.0...v5.2.0) (2026-12-23)
 
 
