@@ -218,12 +218,24 @@ async def test_missing_repo_plans_create_and_applies_full_reconcile(
     assert len(fake_gh.calls_to("PUT", "/repos/org/new-svc/actions/secrets/API_TOK")) == 1
 
 
+async def test_missing_repo_without_visibility_emits_diagnostic(fake_gh: FakeGitHub) -> None:
+    """A 404 repo with neither visibility nor private emits a diagnostic and does not create."""
+    [plan] = await plan_repos(fake_gh.client, [("org/new-svc", SharedConfig())])
+    assert plan.actionable == []
+    assert len(plan.problems) == 1
+    assert "settings.visibility" in (plan.problems[0].error or "")
+    assert preflight_plan(plan) is not None
+
+
 async def test_missing_repo_preflight_blocks_creation_when_secret_unset(
     fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Missing secret env var fails preflight before any repo creation happens."""
     monkeypatch.delenv("MISSING_SECRET", raising=False)
-    desired = SharedConfig(secrets=[Secret(name="TOK", value_from_env="MISSING_SECRET")])
+    desired = SharedConfig(
+        settings=Settings(private=True),
+        secrets=[Secret(name="TOK", value_from_env="MISSING_SECRET")],
+    )
 
     [plan] = await plan_repos(fake_gh.client, [("org/new-svc", desired)])
     reason = preflight_plan(plan)
@@ -236,7 +248,10 @@ async def test_missing_repo_flags_unresolved_variable_at_plan_time(
 ) -> None:
     """An unresolvable variable emits a diagnostic right at plan time for a missing repo."""
     monkeypatch.delenv("MISSING_VAR", raising=False)
-    desired = SharedConfig(variables=[Variable(name="REGION", value_from_env="MISSING_VAR")])
+    desired = SharedConfig(
+        settings=Settings(private=True),
+        variables=[Variable(name="REGION", value_from_env="MISSING_VAR")],
+    )
 
     [plan] = await plan_repos(fake_gh.client, [("org/new-svc", desired)])
     assert len(plan.problems) == 1
@@ -331,7 +346,7 @@ async def test_missing_repo_warns_when_archived_true_and_blocks_fork_only_rulese
 ) -> None:
     """Missing repos warn when archived=True and diagnose fork-only rulesets before creating."""
     desired = SharedConfig(
-        settings=Settings(archived=True),
+        settings=Settings(private=True, archived=True),
         rulesets=[
             {
                 "name": "branch",
@@ -465,7 +480,10 @@ async def test_apply_follow_up_failure_mentions_repo_was_created(fake_gh: FakeGi
     fake_gh.on("GET", "/repos/org/partial/labels", [])
     fake_gh.on("POST", "/repos/org/partial/labels", {"message": "Validation Failed"}, status=422)
 
-    desired = SharedConfig(labels=[Label(name="bug", color="d73a49")])
+    desired = SharedConfig(
+        settings=Settings(private=True),
+        labels=[Label(name="bug", color="d73a49")],
+    )
     [plan] = await plan_repos(fake_gh.client, [("org/partial", desired)])
     reports: list[ApplyReport] = []
     await apply_plans([plan], reports)
