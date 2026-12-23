@@ -137,16 +137,18 @@ def _print_plans(plans: list[Plan]) -> None:
     """Print each plan: warnings, an in-sync line, or a header plus changes and diagnostics."""
     for item in plans:
         title = escape(item.title)
-        if not item.changes and not item.warnings:
+        if not item.changes:
+            if item.skipped:
+                for warning in item.warnings:
+                    console.print(
+                        f"[yellow]⚠[/yellow] [bold]{title}[/bold]: {escape(warning)}",
+                        soft_wrap=True,
+                    )
+                continue
             suffix = f" ({escape(item.note)})" if item.note else ""
             console.print(f"[green]✓[/green] [bold]{title}[/bold]: in sync{suffix}")
-            continue
-        if not item.changes and item.warnings:
             for warning in item.warnings:
-                console.print(
-                    f"[yellow]⚠[/yellow] [bold]{title}[/bold]: {escape(warning)}",
-                    soft_wrap=True,
-                )
+                console.print(f"  [yellow]⚠[/yellow] {escape(warning)}", soft_wrap=True)
             continue
         header = f"{len(item.actionable)} change(s)"
         if item.problems:
@@ -267,26 +269,27 @@ def _print_interrupted(writable: list[Plan], reports: list[ApplyReport]) -> None
         )
 
 
-def _targets(config_dir: Path, repo: str | None) -> list[tuple[str, Config]]:
-    """Every managed repo paired with the settings of the file that lists it."""
+def _targets(config_dir: Path, repo: str | None) -> tuple[list[tuple[str, Config]], list[str]]:
+    """Selected ``(repo, config)`` targets plus every repo name declared in the fleet."""
     try:
         fleet = load_fleet(config_dir)
     except ConfigError as exc:
         raise _fail(str(exc)) from exc
     targets = [(name, item.config) for item in fleet for name in item.config.repos]
+    all_names = [name for name, _ in targets]
     if repo is None:
-        return targets
+        return targets, all_names
     selected = [target for target in targets if target[0].casefold() == repo.casefold()]
     if not selected:
         msg = f"repo {repo!r} not found in any config file in {config_dir}"
         raise _fail(msg)
-    return selected
+    return selected, all_names
 
 
 @app.command()
 def validate(config_dir: _ConfigDirOpt = Path("config")) -> None:
     """Validate every config file without contacting GitHub."""
-    targets = _targets(config_dir, None)
+    targets, _ = _targets(config_dir, None)
     console.print(f"[green]✓[/green] {escape(str(config_dir))} is valid ({len(targets)} repo(s))")
 
 
@@ -315,12 +318,14 @@ def plan(
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
     """Show the changes needed to reconcile every managed repo (no writes)."""
-    targets = _targets(config_dir, repo)
+    targets, all_names = _targets(config_dir, repo)
 
     async def _run() -> list[Plan]:
         with _api_errors():
             async with get_client(token) as client:
-                return await plan_repos(client, targets, force_secrets=force_secrets)
+                return await plan_repos(
+                    client, targets, force_secrets=force_secrets, known_repos=all_names
+                )
 
     plans = asyncio.run(_run())
     _print_plans(plans)
@@ -337,12 +342,14 @@ def apply(
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
     """Apply the planned changes to every managed repo."""
-    targets = _targets(config_dir, repo)
+    targets, all_names = _targets(config_dir, repo)
 
     async def _run(state: list[tuple[list[Plan], list[ApplyReport]]]) -> None:
         with _api_errors():
             async with get_client(token) as client:
-                plans = await plan_repos(client, targets, force_secrets=force_secrets)
+                plans = await plan_repos(
+                    client, targets, force_secrets=force_secrets, known_repos=all_names
+                )
                 _print_plans(plans)
                 await _apply_async(plans, "repo", yes=yes, state=state)
 

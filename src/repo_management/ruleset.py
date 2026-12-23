@@ -344,7 +344,7 @@ class BypassActor(_ApiModel):
     actor_type: Literal["Integration", "OrganizationAdmin", "RepositoryRole", "Team", "DeployKey"]
     actor_id: int | None = None
     actor_slug: str | None = None
-    bypass_mode: Literal["always", "pull_request"] = "always"
+    bypass_mode: Literal["always", "pull_request", "exempt"] = "always"
 
     @field_validator("actor_slug")
     @classmethod

@@ -140,7 +140,7 @@ conditions:
 | `actor_type` | `Integration` \| `OrganizationAdmin` \| `RepositoryRole` \| `Team` \| `DeployKey` | required | |
 | `actor_id` | int | unset | The numeric id. Required for `Integration`, `RepositoryRole`, and `Team` **unless** `actor_slug` is set; must be omitted for `DeployKey`; ignored for `OrganizationAdmin` |
 | `actor_slug` | string | unset | A human-readable name resolved to `actor_id` at plan time — an App slug (`Integration`), a team slug (`Team`), or a **custom** repository-role name (`RepositoryRole`). Set exactly one of `actor_id`/`actor_slug` for those types |
-| `bypass_mode` | `always` \| `pull_request` | `always` | |
+| `bypass_mode` | `always` \| `pull_request` \| `exempt` | `always` | `exempt` skips rule evaluation for the actor without recording a bypass audit entry |
 
 :::tip[Name a bypass actor by slug, not a hidden id]
 You rarely know an App's or team's numeric id off-hand. Give `actor_slug` instead and the

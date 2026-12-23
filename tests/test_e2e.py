@@ -127,7 +127,7 @@ rulesets:
     conditions:
       ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}
     bypass_actors:
-      - {actor_type: Integration, actor_slug: renovate, bypass_mode: always}
+      - {actor_type: Integration, actor_slug: renovate, bypass_mode: exempt}
       - {actor_type: Team, actor_slug: core, bypass_mode: pull_request}
       - {actor_type: RepositoryRole, actor_slug: release-mgr, bypass_mode: always}
     rules:
@@ -262,6 +262,8 @@ def test_full_lifecycle_create_reconcile_update_and_prune(
     )
     assert state.codeowners is not None
     assert "@org/core" in base64.b64decode(state.codeowners["content"]).decode()
+    main_guard = next(rs for rs in state.rulesets.values() if rs["name"] == "main-guard")
+    assert any(a["bypass_mode"] == "exempt" for a in main_guard["bypass_actors"])
 
     # Re-plan proves idempotency across all 13 managers
     replan = runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)])
@@ -767,3 +769,151 @@ fields:
     )
     with pytest.raises(AmbiguousProjectError):
         asyncio.run(ProjectsManager(gql_client).plan(dup_cfg))
+
+
+def test_renamed_and_transferred_repositories(
+    tmp_path: Path, fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same-owner renames warn and reconcile; cross-owner transfers are blocked."""
+    fake_gh.add_repo("org/new-name", description="before")
+    fake_gh.add_repo("org/new-archived", archived=True)
+    fake_gh.add_repo("other-org/moved", description="before")
+    fake_gh.add_repo("org/healthy", description="before")
+    fake_gh.on(
+        "GET",
+        "/repos/org/old-name",
+        status=301,
+        headers={"Location": "https://api.github.com/repos/org/new-name"},
+    )
+    fake_gh.on(
+        "GET",
+        "/repos/org/old-archived",
+        status=301,
+        headers={"Location": "https://api.github.com/repos/org/new-archived"},
+    )
+    fake_gh.on(
+        "GET",
+        "/repos/org/moved",
+        status=301,
+        headers={"Location": "https://api.github.com/repos/other-org/moved"},
+    )
+    _wire_cli(monkeypatch, fake_gh)
+
+    # Single same-owner renames warn and apply; case-only differs stay silent;
+    # in-sync & managed-archived renames keep their ✓ in sync status lines in CLI output
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    _write(
+        single_dir,
+        "active.yml",
+        "repos: [org/old-name, ORG/HEALTHY]\nsettings:\n  description: after\n",
+    )
+    _write(
+        single_dir,
+        "archived.yml",
+        "repos: [org/old-archived]\nsettings:\n  archived: true\n",
+    )
+    applied = runner.invoke(cli.app, ["apply", "--config-dir", str(single_dir), "--yes"])
+    assert applied.exit_code == 0, applied.stdout + applied.stderr
+    assert fake_gh.repos["org/new-name"].payload["description"] == "after"
+
+    replan = runner.invoke(cli.app, ["plan", "--config-dir", str(single_dir)])
+    assert replan.exit_code == 0
+    assert "✓ org/old-name: in sync" in replan.stdout
+    assert "✓ org/old-archived: in sync (archived)" in replan.stdout
+    assert "renamed on GitHub to org/new-name" in replan.stdout
+    assert "renamed on GitHub to org/new-archived" in replan.stdout
+    assert "(2 warning(s))" in replan.stdout
+
+    # Cross-owner transfer is blocked with a diagnostic (never writes across owners)
+    transfer_dir = tmp_path / "transfer"
+    transfer_dir.mkdir()
+    _write(transfer_dir, "fleet.yml", "repos: [org/moved]\nsettings:\n  description: stolen\n")
+    transfer_res = runner.invoke(cli.app, ["apply", "--config-dir", str(transfer_dir), "--yes"])
+    assert transfer_res.exit_code == 1
+    assert "transferred to a different owner (other-org/moved)" in transfer_res.stdout
+    assert fake_gh.repos["other-org/moved"].payload["description"] == "before"
+
+
+def test_duplicate_repository_targets(
+    tmp_path: Path, fake_gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Colliding renamed, filtered, missing, and error targets block every affected plan."""
+    fake_gh.add_repo("org/new-name", description="untouched")
+    fake_gh.add_repo("org/new-archived", archived=True)
+    fake_gh.add_repo("org/healthy", description="before")
+    fake_gh.add_repo("Org/Cased")
+    fake_gh.on(
+        "GET",
+        "/repos/org/old-name",
+        status=301,
+        headers={"Location": "https://api.github.com/repos/org/new-name"},
+    )
+    fake_gh.on(
+        "GET",
+        "/repos/org/old-archived",
+        status=301,
+        headers={"Location": "https://api.github.com/repos/org/new-archived"},
+    )
+    fake_gh.on("GET", "/repos/org/err-repo", {"message": "boom"}, status=403)
+    fake_gh.on("GET", "/repos/ORG/CASED", {"message": "boom"}, status=403)
+    fake_gh.on(
+        "GET",
+        "/repos/org/old-cased",
+        status=301,
+        headers={"Location": "https://api.github.com/repos/Org/Cased"},
+    )
+    _wire_cli(monkeypatch, fake_gh)
+
+    _write(
+        tmp_path,
+        "fleet.yml",
+        """\
+repos:
+  - org/old-name
+  - org/new-name
+  - org/old-archived
+  - org/new-archived
+  - org/healthy
+settings:
+  description: updated
+""",
+    )
+    plan_res = runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)])
+    assert plan_res.exit_code == 1
+    for title in ("org/old-name", "org/new-name", "org/old-archived", "org/new-archived"):
+        assert f"! [repo] {title}:" in plan_res.stdout
+    assert "renamed on GitHub to org/new-name" not in plan_res.stdout
+
+    filtered_dup = runner.invoke(
+        cli.app, ["plan", "--config-dir", str(tmp_path), "--repo", "org/old-name"]
+    )
+    assert filtered_dup.exit_code == 1
+    assert "! [repo] org/old-name:" in filtered_dup.stdout
+
+    apply_res = runner.invoke(cli.app, ["apply", "--config-dir", str(tmp_path), "--yes"])
+    assert apply_res.exit_code == 1
+    assert fake_gh.repos["org/new-name"].payload["description"] == "untouched"
+    assert fake_gh.repos["org/healthy"].payload["description"] == "updated"
+
+    async def _direct_dups() -> None:
+        dup_plans = await plan_repos(
+            fake_gh.client,
+            [
+                ("org/missing", SharedConfig(settings=Settings(visibility="private"))),
+                ("ORG/MISSING", SharedConfig(settings=Settings(visibility="private"))),
+                ("org/err-repo", SharedConfig()),
+                ("org/err-repo", SharedConfig()),
+                ("ORG/CASED", SharedConfig()),
+                ("org/old-cased", SharedConfig()),
+            ],
+        )
+        assert all(plan.problems for plan in dup_plans)
+        assert any("ORG/MISSING" in p.error for p in dup_plans[0].problems if p.error)
+        assert any("org/missing" in p.error for p in dup_plans[1].problems if p.error)
+        assert any("more than once" in p.error for p in dup_plans[2].problems if p.error)
+        assert any("(Org/Cased)" in p.error for p in dup_plans[4].problems if p.error)
+        assert any("(Org/Cased)" in p.error for p in dup_plans[5].problems if p.error)
+        assert not dup_plans[5].warnings
+
+    asyncio.run(_direct_dups())
