@@ -7,6 +7,19 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [5.2.0](https://github.com/nivintw/repo-management/compare/v5.1.0...v5.2.0) (2026-12-23)
+
+
+### Features
+
+* Replace PyGithub with async httpx client, auto-create repos, and handle archived repos ([64e745c](https://github.com/nivintw/repo-management/commit/64e745cfb76c4ce3359ad9d43db75a53bfbfc1ce)), closes [#323](https://github.com/nivintw/repo-management/issues/323)
+
+
+### Bug Fixes
+
+* Require explicit visibility when creating missing repositories ([b76abf2](https://github.com/nivintw/repo-management/commit/b76abf20aaab5dc3c272d583f5d36345a20c9d45))
+* Use full random jitter in exponential backoff ([7e90e40](https://github.com/nivintw/repo-management/commit/7e90e408960ebc44398429544e6bfde802838edc))
+
 ## [5.1.0](https://github.com/nivintw/repo-management/compare/v5.0.0...v5.1.0) (2026-12-20)
 
 
