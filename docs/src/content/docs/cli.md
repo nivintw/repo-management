@@ -322,7 +322,7 @@ Conditions that clear up on their own are waited out rather than failed immediat
 that says how long to wait (`Retry-After`, or `X-RateLimit-Reset` when quota is exhausted,
 capped at one hour) waits that long and pauses concurrent requests behind a shared cooldown
 gate, and anything else — a 429 or secondary rate limit without a wait header, a GitHub server
-error, a network failure — is retried with exponential backoff and equal jitter (up to two
+error, a network failure — is retried with exponential backoff and full random jitter (up to two
 minutes between tries, up to 20 attempts per request).
 
 One condition stops the whole run with a single `error:` line: a token GitHub rejects as

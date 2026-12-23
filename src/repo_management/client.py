@@ -8,7 +8,7 @@ Provides a single pooled HTTP/2 client per run with:
 - **Zero artificial sleeps** between reads or writes (bounded by a concurrency semaphore).
 - **Rate-limit & transient retry policy:** honors ``Retry-After`` (seconds or HTTP-date) and
   ``X-RateLimit-Reset`` when GitHub provides a wait time; falls back to exponential backoff with
-  equal jitter otherwise. A shared rate-limit gate pauses sibling coroutines until the window
+  full random jitter otherwise. A shared rate-limit gate pauses sibling coroutines until the window
   clears instead of piling more requests into the same limit.
 - **Fleet-wide in-flight-coalesced caching** for shared lookups (users, apps, teams, custom
   repository roles, secret public keys, and source-repo secrets) so concurrent repo plans never
@@ -444,11 +444,11 @@ class AsyncGitHubClient:
         await self._http.aclose()
 
     def _backoff_delay(self, attempt: int) -> float:
-        """Exponential backoff with equal jitter when GitHub provides no wait duration."""
+        """Exponential backoff with full random jitter when GitHub provides no wait duration."""
         if self._base_backoff <= 0:
             return 0.0
         cap = min(self._max_backoff, self._base_backoff * (2 ** min(attempt, 30)))
-        return _RNG.uniform(cap / 2, cap)
+        return _RNG.uniform(0.0, cap)
 
     def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
         """Honor GitHub's ``Retry-After`` / ``X-RateLimit-Reset``; else jittered exponential."""
