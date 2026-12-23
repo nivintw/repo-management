@@ -24,8 +24,6 @@ a domain whose read failed, a repository that couldn't be fetched. It is reporte
 its plan, never applied.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING

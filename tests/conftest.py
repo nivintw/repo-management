@@ -3,8 +3,6 @@
 
 """Shared pytest fixtures and HTTP transport fakes for the async test suite."""
 
-from __future__ import annotations
-
 import base64
 import itertools
 import json

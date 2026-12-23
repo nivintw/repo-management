@@ -3,8 +3,6 @@
 
 """Tests for the thin async GraphQL client."""
 
-from __future__ import annotations
-
 import pytest
 from conftest import FakeGitHub
 

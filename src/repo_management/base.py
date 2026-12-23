@@ -3,8 +3,6 @@
 
 """Shared pydantic base model and per-item ``absent`` handling."""
 
-from __future__ import annotations
-
 import warnings
 
 from pydantic import BaseModel, ConfigDict

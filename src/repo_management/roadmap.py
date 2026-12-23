@@ -3,8 +3,6 @@
 
 """Roadmap board automations: the read-and-operate layer behind the `projects` commands."""
 
-from __future__ import annotations
-
 import datetime as dt
 import html
 from dataclasses import dataclass, field

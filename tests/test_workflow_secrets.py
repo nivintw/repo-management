@@ -23,8 +23,6 @@ from its expected set. So the literal blocks stay (a GHA invariant) but can no l
 fall out of sync.
 """
 
-from __future__ import annotations
-
 import functools
 import re
 from pathlib import Path

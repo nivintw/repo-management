@@ -19,8 +19,6 @@ to a ``branch``/``tag`` ruleset. :class:`Ruleset` enforces that partition at loa
 invalid target/rule pairing fails fast rather than 422-ing at apply.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 

@@ -3,8 +3,6 @@
 
 """Tests for config loading, validation, and extends/merge."""
 
-from __future__ import annotations
-
 import warnings
 from pathlib import Path
 

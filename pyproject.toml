@@ -98,6 +98,9 @@ runtime-evaluated-base-classes = [
   "repo_management.base.Strict",
 ]
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Python 3.14+ provides deferred annotations natively (PEP 649); remove `from __future__ import annotations`."
+
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 

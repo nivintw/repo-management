@@ -3,8 +3,6 @@
 
 """Tests for the ruleset schema and its API translation."""
 
-from __future__ import annotations
-
 import pytest
 from pydantic import TypeAdapter, ValidationError
 

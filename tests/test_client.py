@@ -3,8 +3,6 @@
 
 """Tests for AsyncGitHubClient: auth, retries, backoff, caching, pagination, and repo creation."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 from datetime import UTC, datetime, timedelta

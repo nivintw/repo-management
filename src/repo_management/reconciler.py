@@ -18,8 +18,6 @@ concurrently on ``asyncio`` through a single shared :class:`AsyncGitHubClient`.
   and ``WAVE_ARCHIVE`` is skipped if any earlier write in that repository failed.
 """
 
-from __future__ import annotations
-
 import asyncio
 import traceback
 from dataclasses import dataclass, field

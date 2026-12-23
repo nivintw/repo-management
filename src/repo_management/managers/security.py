@@ -9,8 +9,6 @@ payload — no extra GET), one for vulnerability alerts, one for automated secur
 one for private vulnerability reporting. A 404 from PVR is treated as "currently disabled".
 """
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

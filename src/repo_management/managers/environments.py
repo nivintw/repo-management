@@ -8,8 +8,6 @@ fleet-wide cache on :class:`AsyncGitHubClient`, and plans all environments and t
 secrets/variables/branch-policies concurrently.
 """
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 

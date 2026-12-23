@@ -3,8 +3,6 @@
 
 """Manager for repository Actions secrets."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from repo_management.managers._secret_variable import (

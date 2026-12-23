@@ -3,8 +3,6 @@
 
 """Tests for the async reconciliation engine: concurrency, repo creation, archived repos, waves."""
 
-from __future__ import annotations
-
 import asyncio
 from datetime import UTC, datetime
 

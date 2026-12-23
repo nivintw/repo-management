@@ -8,8 +8,6 @@ A changed ``url_template`` or ``is_alphanumeric`` for an existing ``key_prefix``
 a DELETE (``wave=0``) followed by a replacement CREATE (``wave=1``).
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import WAVE_DEFAULT, WAVE_FOLLOW_UP, Action, Change
