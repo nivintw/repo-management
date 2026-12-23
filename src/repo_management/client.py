@@ -236,14 +236,17 @@ def build_create_repo_payload(
 ) -> dict[str, Any]:
     """Build the JSON payload for ``POST /orgs/{org}/repos`` or ``POST /user/repos``.
 
-    When neither ``private`` nor ``visibility`` is declared, defaults to ``private: True`` so a
-    newly created repository is never accidentally exposed publicly.
+    Requires ``settings.visibility`` or ``settings.private`` to be explicitly declared — never
+    guesses or defaults a new repository's visibility.
     """
-    payload: dict[str, Any] = {"name": name, "auto_init": False}
-    if settings is None:
-        payload["private"] = True
-        return payload
+    if settings is None or (settings.visibility is None and settings.private is None):
+        msg = (
+            f"cannot create repository {name!r}: settings.visibility (or settings.private) "
+            "must be explicitly specified"
+        )
+        raise ConfigError(msg)
 
+    payload: dict[str, Any] = {"name": name, "auto_init": False}
     if settings.visibility is not None:
         if is_org:
             payload["visibility"] = settings.visibility
@@ -252,10 +255,8 @@ def build_create_repo_payload(
             raise ConfigError(msg)
         else:
             payload["private"] = settings.visibility == "private"
-    elif settings.private is not None:
-        payload["private"] = settings.private
     else:
-        payload["private"] = True
+        payload["private"] = settings.private
 
     dumped = settings.model_dump(exclude_none=True)
     for field in _CREATE_REPO_FIELDS:

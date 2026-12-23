@@ -288,15 +288,17 @@ def _check_variable_diagnostics(desired: SharedConfig) -> list[Change]:
     return diagnostics
 
 
-def _visibility_preview(desired: SharedConfig) -> str:
+def _declared_visibility(desired: SharedConfig) -> str | None:
     settings = desired.settings
     if settings is None:
-        return "private"
+        return None
     if settings.visibility is not None:
         return settings.visibility
+    if settings.private is True:
+        return "private"
     if settings.private is False:
         return "public"
-    return "private"
+    return None
 
 
 def _check_missing_repo_diagnostics(desired: SharedConfig) -> list[Change]:
@@ -332,9 +334,20 @@ def _plan_missing_repo(
     source_secrets: Mapping[str, datetime],
 ) -> Plan:
     """Plan creation + immediate reconciliation for a repository that returned 404."""
+    diagnostics = _check_missing_repo_diagnostics(desired)
+    visibility = _declared_visibility(desired)
+    if visibility is None:
+        missing_vis = Change.diagnostic(
+            "repo",
+            full_name,
+            "repository does not exist on GitHub; declare settings.visibility (or "
+            "settings.private) explicitly to create it",
+        )
+        return Plan(full_name, [missing_vis, *diagnostics])
+
     sections = _declared_sections(desired)
     after: dict[str, Any] = {
-        "visibility": _visibility_preview(desired),
+        "visibility": visibility,
         "sections": sections,
     }
     if desired.settings and desired.settings.description is not None:
@@ -367,7 +380,6 @@ def _plan_missing_repo(
         apply=apply,
         preflight=lambda: _preflight_repo_payloads(desired),
     )
-    diagnostics = _check_missing_repo_diagnostics(desired)
     return Plan(full_name, [create, *diagnostics], warnings=plan_warnings)
 
 

@@ -287,14 +287,15 @@ tables.
 ### Missing and archived repositories
 
 - **Missing repositories (HTTP 404):** `plan` shows a `+ [repo] {owner}/{repo}` create change
-  with the planned visibility (defaulting to `private` when neither `private` nor `visibility`
-  is declared) and the sections that will be reconciled immediately after creation. `apply`
-  creates the repository empty (`auto_init: false`, via `POST /orgs/{org}/repos` for
-  organizations or `POST /user/repos` for personal accounts, which requires a user PAT) and
-  reconciles all declared sections in the same run. Note that a repository-scoped GitHub App
-  installation token (e.g. `mint-app-token`'s `repositories:` filter) cannot be minted for a
-  repository that does not exist yet — create brand-new repositories with a PAT (or an
-  org-scoped App token) first.
+  with the declared visibility and the sections that will be reconciled immediately after
+  creation. Visibility is never defaulted — `settings.visibility` (or `settings.private`) must
+  be explicitly specified in config, or `plan` emits a `! [repo]` diagnostic and `apply` skips
+  creation. `apply` creates the repository empty (`auto_init: false`, via
+  `POST /orgs/{org}/repos` for organizations or `POST /user/repos` for personal accounts, which
+  requires a user PAT) and reconciles all declared sections in the same run. Note that a
+  repository-scoped GitHub App installation token (e.g. `mint-app-token`'s `repositories:`
+  filter) cannot be minted for a repository that does not exist yet — create brand-new
+  repositories with a PAT (or an org-scoped App token) first.
 - **Archived repositories:**
   - When `settings.archived` is omitted (unmanaged), `plan` and `apply` skip the repository
     with zero extra API calls, print a `⚠` warning advising you to remove it from config (or

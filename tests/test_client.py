@@ -397,7 +397,9 @@ async def test_create_repo_in_personal_account(fake_gh: FakeGitHub) -> None:
         status=201,
     )
 
-    repo = await fake_gh.client.create_repo("alice/tool", SharedConfig())
+    repo = await fake_gh.client.create_repo(
+        "alice/tool", SharedConfig(settings=Settings(private=True))
+    )
     assert repo.full_name == "alice/tool"
     sent = fake_gh.calls_to("POST", "/user/repos")[0].json_body
     assert sent == {"name": "tool", "auto_init": False, "private": True}
@@ -409,7 +411,9 @@ async def test_create_repo_personal_with_app_token_gives_clear_error(fake_gh: Fa
     fake_gh.on("GET", "/user", {"message": "Resource not accessible by integration"}, status=403)
 
     with pytest.raises(ConfigError, match="user-authenticated token"):
-        await fake_gh.client.create_repo("alice/tool", SharedConfig())
+        await fake_gh.client.create_repo(
+            "alice/tool", SharedConfig(settings=Settings(private=True))
+        )
 
 
 async def test_create_repo_already_exists_422_gives_clear_error(fake_gh: FakeGitHub) -> None:
@@ -423,12 +427,18 @@ async def test_create_repo_already_exists_422_gives_clear_error(fake_gh: FakeGit
     )
 
     with pytest.raises(ConfigError, match="already exists"):
-        await fake_gh.client.create_repo("myorg/secret-repo", SharedConfig())
+        await fake_gh.client.create_repo(
+            "myorg/secret-repo", SharedConfig(settings=Settings(private=True))
+        )
 
 
-def test_build_create_repo_payload_defaults_private_and_maps_visibility() -> None:
-    """Unspecified visibility defaults to private; internal is rejected for personal users."""
-    assert build_create_repo_payload("r", None, is_org=False)["private"] is True
+def test_build_create_repo_payload_requires_explicit_visibility_and_maps_values() -> None:
+    """Visibility must be explicitly specified; internal is rejected for personal users."""
+    with pytest.raises(ConfigError, match="explicitly specified"):
+        build_create_repo_payload("r", None, is_org=False)
+    with pytest.raises(ConfigError, match="explicitly specified"):
+        build_create_repo_payload("r", Settings(description="no vis"), is_org=True)
+    assert build_create_repo_payload("r", Settings(private=True), is_org=False)["private"] is True
     assert (
         build_create_repo_payload("r", Settings(visibility="internal"), is_org=True)["visibility"]
         == "internal"
@@ -641,7 +651,7 @@ async def test_create_repo_preserves_bad_credentials_error(fake_gh: FakeGitHub) 
     fake_gh.on("GET", "/users/alice", {"login": "alice", "type": "User"})
     fake_gh.on("GET", "/user", {"message": "Bad credentials"}, status=401)
     with pytest.raises(BadCredentialsError):
-        await fake_gh.client.create_repo("alice/new", SharedConfig())
+        await fake_gh.client.create_repo("alice/new", SharedConfig(settings=Settings(private=True)))
 
 
 async def test_max_retries_caps_permanent_5xx() -> None:
