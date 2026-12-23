@@ -111,8 +111,7 @@ Two things override that skip-if-exists default for an existing secret:
 
   - The env var must be named **identically** to the source secret it reads —
     `FOO: ${{ secrets.FOO }}`, not `FOO: ${{ secrets.BAR }}`. The comparison keys off the
-    source secret's *name*, so a renamed mapping just won't match. (This repo's
-    `test_workflow_secrets` enforces the identity for its own workflows.)
+    source secret's *name*, so a renamed mapping just won't match.
 
   - The source secret must be a **repo-level** Actions secret — org-level secrets inherited
     by the repo aren't returned by the read.

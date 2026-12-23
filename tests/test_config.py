@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tyler Nivin
 # SPDX-License-Identifier: MIT
 
-"""Tests for config loading, validation, and extends/merge."""
+"""Tests for config loading, schema validation, extends/merge, fleet discovery, and rulesets."""
 
 import warnings
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from repo_management.config import (
     ActionsConfig,
@@ -19,194 +21,301 @@ from repo_management.config import (
     Label,
     Pages,
     PagesSource,
+    ProjectField,
+    ProjectFieldOption,
+    ProjectsConfig,
     Reviewer,
     Secret,
     SelectedActions,
     Settings,
     SharedConfig,
+    TeamAccess,
     Variable,
     Webhook,
+    fleet_env_sources,
+    fleet_repo_names,
+    fleet_repos,
+    fleet_variable_env_sources,
     load_config,
+    load_fleet,
+    load_projects_config,
 )
-from repo_management.ruleset import Ruleset
+from repo_management.ruleset import BypassActor, Conditions, CopilotCodeReviewRule, Rule, Ruleset
+
+_RULE: TypeAdapter[Rule] = TypeAdapter(Rule)
+
+_DATE_FIELD = [{"name": "Target", "data_type": "date"}]
+
+_VALID_BOARD = """\
+owner: nivintw
+number: 2
+fields:
+  - name: Status
+    data_type: single_select
+    options:
+      - {name: Todo, color: GRAY}
+      - {name: Done, color: GREEN, description: Completed}
+  - name: Target
+    data_type: date
+"""
 
 
-def write(tmp_path: Path, text: str, name: str = "config.yaml") -> Path:
-    """Write ``text`` to a temp file and return its path."""
-    path = tmp_path / name
+def _write(directory: Path, text: str, name: str = "config.yaml") -> Path:
+    """Write ``text`` to a file in ``directory`` and return its path."""
+    path = directory / name
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def test_load_minimal(tmp_path: Path) -> None:
-    """A minimal config with just a repo list loads and validates."""
-    config = load_config(write(tmp_path, "repos:\n  - owner/repo\n"))
-    assert isinstance(config, Config)
-    assert config.repos == ["owner/repo"]
-    assert config.settings is None
+# ---------------------------------------------------------------------------
+# Config loading & env_sources
+# ---------------------------------------------------------------------------
 
 
-def test_load_full(tmp_path: Path) -> None:
-    """A config exercising every section validates into typed models."""
-    path = write(
-        tmp_path,
-        """
-repos:
-  - owner/repo
-  - owner/other
-settings:
-  description: hello
-  topics: [a, b]
+def test_load_minimal_and_full_config(tmp_path: Path) -> None:
+    """Minimal and full configs load into typed models with add-only defaults."""
+    minimal = load_config(_write(tmp_path, "repos: [owner/repo]\n", name="min.yaml"))
+    assert isinstance(minimal, Config)
+    assert minimal.repos == ["owner/repo"]
+    assert minimal.settings is None
+    for section in ("collaborators", "teams", "deploy_keys", "labels", "autolinks", "rulesets"):
+        assert getattr(minimal, f"{section}_mode") == "add-only"
+
+    full = load_config(
+        _write(
+            tmp_path,
+            """\
+repos: [owner/repo, owner/other]
+settings: {description: hello, topics: [a, b]}
 rulesets:
   - name: main protection
     enforcement: active
-    conditions:
-      ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}
+    conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}}
     rules:
       - {type: pull_request, parameters: {required_approving_review_count: 1}}
       - {type: required_linear_history}
-labels:
-  - {name: bug, color: ff0000}
-collaborators:
-  - {username: alice, permission: admin}
-webhooks:
-  - {url: https://e.x/hook, events: [push]}
-secrets:
-  - {name: TOK, value: shhh}
+labels: [{name: bug, color: ff0000}]
+collaborators: [{username: alice, permission: admin}]
+webhooks: [{url: https://e.x/hook, events: [push]}]
+secrets: [{name: TOK, value: shhh}]
 """,
-    )
-    config = load_config(path)
-    assert config.repos == ["owner/repo", "owner/other"]
-    assert config.settings is not None
-    assert config.rulesets is not None
-    assert config.rulesets[0].rules[0].type == "pull_request"
-    assert config.labels is not None
-    assert config.labels[0].name == "bug"
-
-
-def test_env_sources_unions_secret_variable_and_webhook_names(tmp_path: Path) -> None:
-    """env_sources() returns every value_from_env / secret_from_env across all sections."""
-    config = load_config(
-        write(
-            tmp_path,
-            """
-repos:
-  - owner/repo
-secrets:
-  - {name: TOK, value_from_env: TOK_ENV}
-  - {name: INLINE, value: literal}
-variables:
-  - {name: VAR, value_from_env: VAR_ENV}
-webhooks:
-  - {url: https://e.x/hook, secret_from_env: HOOK_ENV}
-""",
+            name="full.yaml",
         )
     )
-    # Only env-backed values appear; the inline-valued secret contributes nothing.
-    assert config.env_sources() == {"TOK_ENV", "VAR_ENV", "HOOK_ENV"}
-    # variable_env_sources is the plan-side subset: variable value_from_env only (no secrets).
-    assert config.variable_env_sources() == {"VAR_ENV"}
+    assert full.repos == ["owner/repo", "owner/other"]
+    assert full.settings is not None
+    assert full.rulesets is not None
+    assert full.rulesets[0].rules[0].type == "pull_request"
+    assert full.labels is not None
+    assert full.labels[0].name == "bug"
 
 
-def test_env_sources_skip_absent_items(tmp_path: Path) -> None:
-    """An ``absent`` item ignores its value fields, so it requires no env var."""
-    with pytest.warns(UserWarning, match="absent: true"):
-        config = load_config(
-            write(
-                tmp_path,
-                """
-repos:
-  - owner/repo
-secrets:
-  - {name: TOK, value_from_env: TOK_ENV, absent: true}
-variables:
-  - {name: VAR, value_from_env: VAR_ENV, absent: true}
-webhooks:
-  - {url: https://e.x/hook, events: [push], secret_from_env: HOOK_ENV, absent: true}
-""",
-            )
-        )
-    assert config.env_sources() == set()
-    assert config.variable_env_sources() == set()
+_LOAD_ERRORS: dict[str, tuple[str | bytes | None, str]] = {
+    "missing-file": (None, "cannot read"),
+    "non-utf8": (b"\xff\xfe repos: []", "not valid UTF-8"),
+    "invalid-yaml": ("repos: [unterminated\n", "invalid YAML"),
+    "non-mapping-root": ("- a\n- b\n", "must be a mapping"),
+    "repos-required": ("settings: {description: x}\n", "repos"),
+    "empty-repos": ("repos: []\n", "repos"),
+    "bad-repo-name": ("repos: [justname]\n", "owner/repo"),
+    "dot-segment-repo": ("repos: [../repo]\n", "invalid path characters"),
+    "query-char-repo": ('repos: ["owner/r?x=1"]\n', "invalid path characters"),
+    "unknown-key": ("repos: [owner/repo]\nbogus: 1\n", "bogus"),
+    "unknown-mode": ("repos: [o/r]\nteams_mode: authoritatve\n", "teams_mode"),
+    "absent-string": (
+        'repos: [o/r]\nsecrets: [{name: X, value_from_env: E, absent: "true"}]\n',
+        "absent",
+    ),
+    "absent-int": ("repos: [o/r]\nsecrets: [{name: X, value_from_env: E, absent: 1}]\n", "absent"),
+}
 
 
-def test_env_sources_empty_without_env_backed_values(tmp_path: Path) -> None:
-    """A config whose values are all inline (or absent) has an empty env_sources set."""
-    config = load_config(
-        write(tmp_path, "repos:\n  - owner/repo\nsecrets:\n  - {name: T, value: x}\n")
-    )
-    assert config.env_sources() == set()
-
-
-def test_repos_required(tmp_path: Path) -> None:
-    """A config with no repos is rejected."""
-    with pytest.raises(ConfigError):
-        load_config(write(tmp_path, "settings: {description: x}\n"))
-
-
-def test_empty_repos_rejected(tmp_path: Path) -> None:
-    """An empty repo list is rejected (min_length=1)."""
-    with pytest.raises(ConfigError):
-        load_config(write(tmp_path, "repos: []\n"))
-
-
-def test_bad_repo_name(tmp_path: Path) -> None:
-    """A repo name not in owner/repo form is rejected."""
-    with pytest.raises(ConfigError):
-        load_config(write(tmp_path, "repos:\n  - justname\n"))
-
-
-def test_unknown_key_rejected(tmp_path: Path) -> None:
-    """Unknown keys are rejected to catch config typos."""
-    with pytest.raises(ConfigError):
-        load_config(write(tmp_path, "repos:\n  - owner/repo\nbogus: 1\n"))
-
-
-def test_missing_file(tmp_path: Path) -> None:
-    """A missing config file raises ConfigError."""
-    with pytest.raises(ConfigError, match="cannot read"):
-        load_config(tmp_path / "nope.yaml")
-
-
-def test_invalid_yaml(tmp_path: Path) -> None:
-    """Malformed YAML raises ConfigError."""
-    with pytest.raises(ConfigError, match="invalid YAML"):
-        load_config(write(tmp_path, "repos: [unterminated\n"))
-
-
-def test_non_mapping_root(tmp_path: Path) -> None:
-    """A non-mapping YAML root raises ConfigError."""
-    with pytest.raises(ConfigError, match="must be a mapping"):
-        load_config(write(tmp_path, "- a\n- b\n"))
-
-
-def test_non_utf8_file(tmp_path: Path) -> None:
-    """A non-UTF-8 file raises ConfigError, not an uncaught UnicodeDecodeError."""
+@pytest.mark.parametrize(("content", "match"), _LOAD_ERRORS.values(), ids=_LOAD_ERRORS)
+def test_load_config_errors(tmp_path: Path, content: str | bytes | None, match: str) -> None:
+    """Malformed files, bad schemas, and bad repo names raise ConfigError."""
     path = tmp_path / "config.yaml"
-    path.write_bytes(b"\xff\xfe repos: []")
-    with pytest.raises(ConfigError, match="not valid UTF-8"):
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    elif isinstance(content, str):
+        path.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
         load_config(path)
 
 
-def test_label_color_normalized() -> None:
-    """Label color is lowercased and stripped of a leading '#'."""
+def test_env_sources_and_variable_subset(tmp_path: Path) -> None:
+    """env_sources() unions repo and environment env vars, skipping inline and absent entries."""
+    config = load_config(
+        _write(
+            tmp_path,
+            """\
+repos: [owner/repo]
+secrets: [{name: TOK, value_from_env: TOK_ENV}, {name: INLINE, value: literal}]
+variables: [{name: VAR, value_from_env: VAR_ENV}]
+webhooks: [{url: https://e.x/hook, secret_from_env: HOOK_ENV}]
+environments:
+  - name: prod
+    secrets: [{name: ENV_S, value_from_env: ENV_TOK}, {name: OLD, absent: true}]
+    variables: [{name: ENV_V, value_from_env: ENV_VAR}]
+""",
+        )
+    )
+    assert config.env_sources() == {"TOK_ENV", "VAR_ENV", "HOOK_ENV", "ENV_TOK", "ENV_VAR"}
+    assert config.variable_env_sources() == {"VAR_ENV", "ENV_VAR"}
+
+    with pytest.warns(UserWarning, match="absent: true"):
+        absent_only = load_config(
+            _write(
+                tmp_path,
+                """\
+repos: [owner/repo]
+secrets: [{name: INLINE, value: literal}, {name: TOK, value_from_env: TOK_ENV, absent: true}]
+variables: [{name: VAR, value_from_env: VAR_ENV, absent: true}]
+webhooks: [{url: https://e.x/hook, events: [push], secret_from_env: HOOK_ENV, absent: true}]
+""",
+                name="absent.yaml",
+            )
+        )
+    assert absent_only.env_sources() == set()
+    assert absent_only.variable_env_sources() == set()
+
+
+# ---------------------------------------------------------------------------
+# Model validation, normalization, absent handling, and env resolution
+# ---------------------------------------------------------------------------
+
+_MODEL_ERRORS: dict[str, tuple[type[BaseModel], dict[str, Any], str]] = {
+    "secret-no-source": (Secret, {"name": "X"}, "exactly one"),
+    "secret-both": (Secret, {"name": "X", "value": "a", "value_from_env": "B"}, "exactly one"),
+    "secret-absent-typo": (
+        Secret,
+        {"name": "X", "absent": True, "not_a_field": "x"},
+        "not_a_field",
+    ),
+    "var-no-source": (Variable, {"name": "X"}, "exactly one"),
+    "var-both": (Variable, {"name": "X", "value": "a", "value_from_env": "B"}, "exactly one"),
+    "actions-no-policy": (ActionsConfig, {"selected_actions": {}}, "selected"),
+    "actions-all-policy": (
+        ActionsConfig,
+        {"allowed_actions": "all", "selected_actions": {}},
+        "selected",
+    ),
+    "actions-retention": (ActionsConfig, {"artifact_and_log_retention_days": 0}, "greater than 0"),
+    "reviewer-user-slug": (Reviewer, {"type": "User", "slug": "team"}, "'User' reviewer"),
+    "reviewer-team-login": (Reviewer, {"type": "Team", "login": "octocat"}, "'Team' reviewer"),
+    "reviewer-traversal": (
+        Reviewer,
+        {"type": "Team", "slug": "../../orgs/x"},
+        "not a valid GitHub",
+    ),
+    "reviewer-slash": (Reviewer, {"type": "User", "login": "a/b"}, "not a valid GitHub"),
+    "reviewer-hyphen": (Reviewer, {"type": "User", "login": "-lead"}, "not a valid GitHub"),
+    "team-slash": (TeamAccess, {"slug": "bad/slug"}, "not a valid team slug"),
+    "team-dot": (TeamAccess, {"slug": ".dot"}, "not a valid team slug"),
+    "policy-both-true": (
+        DeploymentBranchPolicy,
+        {"protected_branches": True, "custom_branch_policies": True},
+        "cannot both be true",
+    ),
+    "policy-patterns-without-custom": (
+        DeploymentBranchPolicy,
+        {"patterns": [{"name": "v*", "type": "tag"}]},
+        "requires 'custom_branch_policies: true'",
+    ),
+    "policy-duplicate-patterns": (
+        DeploymentBranchPolicy,
+        {"custom_branch_policies": True, "patterns": [{"name": "v*", "type": "tag"}] * 2},
+        "duplicate",
+    ),
+    "pattern-blank": (DeploymentBranchPattern, {"name": "  "}, "non-empty"),
+    "codeowners-empty": (CodeownersEntry, {"pattern": "*", "owners": []}, "owners"),
+    "autolink-no-num": (Autolink, {"key_prefix": "T-", "url_template": "https://x/t"}, "'<num>'"),
+    "autolink-no-url": (Autolink, {"key_prefix": "T-"}, "set 'url_template'"),
+    "squash-msg-no-title": (
+        Settings,
+        {"squash_merge_commit_message": "BLANK"},
+        "squash_merge_commit_title",
+    ),
+    "merge-msg-no-title": (Settings, {"merge_commit_message": "BLANK"}, "merge_commit_title"),
+    "private-and-visibility": (
+        Settings,
+        {"private": True, "visibility": "internal"},
+        "set only one",
+    ),
+    "pages-no-build-type": (Pages, {}, "'build_type' is required"),
+    "pages-legacy-no-src": (Pages, {"build_type": "legacy"}, "'source' is required"),
+    "pages-workflow-src": (
+        Pages,
+        {"build_type": "workflow", "source": {"branch": "m"}},
+        "must not",
+    ),
+    "pages-empty-branch": (PagesSource, {"branch": ""}, r"'source\.branch'"),
+    "pages-blank-branch": (PagesSource, {"branch": "   "}, r"'source\.branch'"),
+    "hook-absent-no-events": (
+        Webhook,
+        {"url": "https://h", "absent": True},
+        r"must list.*\['\*'\]",
+    ),
+    "hook-empty-events": (Webhook, {"url": "https://h", "events": []}, "at least 1"),
+    "hook-absent-empty": (
+        Webhook,
+        {"url": "https://h", "events": [], "absent": True},
+        "at least 1",
+    ),
+}
+
+
+@pytest.mark.parametrize(("model", "payload", "match"), _MODEL_ERRORS.values(), ids=_MODEL_ERRORS)
+def test_model_validation_errors(
+    model: type[BaseModel], payload: dict[str, Any], match: str
+) -> None:
+    """Invalid field values and cross-field combinations fail validation."""
+    with pytest.raises(ValidationError, match=match):
+        model.model_validate(payload)
+
+
+def test_model_valid_edge_cases_and_normalization() -> None:
+    """Valid model combinations and field normalizations succeed."""
     assert Label(name="bug", color="#FF00AA").color == "ff00aa"
-
-
-def test_secret_requires_exactly_one_source() -> None:
-    """A secret with neither or both value sources is rejected."""
-    with pytest.raises(ValueError, match="exactly one"):
-        Secret(name="X")
-    with pytest.raises(ValueError, match="exactly one"):
-        Secret(name="X", value="a", value_from_env="B")
+    assert (
+        ActionsConfig(allowed_actions="selected", selected_actions=SelectedActions()).enabled
+        is None
+    )
+    assert ActionsConfig(artifact_and_log_retention_days=1).artifact_and_log_retention_days == 1
+    assert Reviewer(type="User", login="octocat").login == "octocat"
+    assert Reviewer(type="Team", slug="team").slug == "team"
+    assert TeamAccess(slug="core_team.1").slug == "core_team.1"
+    assert DeploymentBranchPolicy().protected_branches is False
+    assert DeploymentBranchPolicy(protected_branches=True).protected_branches is True
+    assert DeploymentBranchPolicy(custom_branch_policies=True, patterns=[]).patterns == []
+    # Same pattern name with different types (tag vs branch) is distinct and allowed.
+    policy = DeploymentBranchPolicy(
+        custom_branch_policies=True,
+        patterns=[
+            DeploymentBranchPattern(name="release", type="tag"),
+            DeploymentBranchPattern(name="release", type="branch"),
+        ],
+    )
+    assert len(policy.patterns or []) == 2
+    assert CodeownersEntry(pattern="*", owners=["@a"]).owners == ["@a"]
+    assert Autolink(key_prefix="T-", url_template="https://example.com/<num>").is_alphanumeric
+    assert Autolink(key_prefix="T-", absent=True).url_template is None
+    assert Settings(squash_merge_commit_title="PR_TITLE").squash_merge_commit_message is None
+    squash = Settings(squash_merge_commit_title="PR_TITLE", squash_merge_commit_message="BLANK")
+    assert squash.private is None
+    assert Settings(visibility="internal").visibility == "internal"
+    assert Settings(private=True).private is True
+    assert Pages(build_type="workflow").enabled is True
+    assert Pages(enabled=False).build_type is None
+    assert Pages(build_type="legacy", source=PagesSource(branch="gh-pages")).source is not None
 
 
 @pytest.mark.parametrize("model", [Secret, Variable])
-def test_absent_needs_no_source_and_ignores_others(model: type[Secret | Variable]) -> None:
-    """``absent: true`` lifts the exactly-one-source rule; any value fields are just ignored."""
+def test_absent_env_valued_needs_no_source_and_warns(model: type[Secret | Variable]) -> None:
+    """``absent: true`` lifts the source rule and warns only when ignored fields are set."""
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # a bare `absent: true` ignores nothing, so no warning
+        warnings.simplefilter("error")
         assert model(name="X", absent=True).absent
+
     kind = model.__name__.lower()
     expected = rf"{kind} 'X' has 'absent: true', so \['value', 'value_from_env'\] are ignored"
     with pytest.warns(UserWarning, match=expected):
@@ -214,9 +323,21 @@ def test_absent_needs_no_source_and_ignores_others(model: type[Secret | Variable
     assert (item.value, item.value_from_env) == (None, None)
 
 
-def test_absent_warning_fires_once_per_entry_through_load(tmp_path: Path) -> None:
-    """Revalidating a nested model mustn't mistake the cleared fields for user-set ones."""
-    path = write(
+def test_absent_warnings_for_webhook_ruleset_and_revalidation(tmp_path: Path) -> None:
+    """Absent webhooks/rulesets strip ignored fields; revalidating models does not re-warn."""
+    with pytest.warns(UserWarning, match=r"webhook 'https://e\.x/hook'.*\['secret_from_env'\] is"):
+        hook = Webhook(
+            url="https://e.x/hook", events=["push"], secret_from_env="HOOK_ENV", absent=True
+        )
+    assert hook.secret_from_env is None
+
+    with pytest.warns(UserWarning, match=r"\['rules'\] is ignored"):
+        ruleset = Ruleset.model_validate(
+            {"name": "old", "absent": True, "rules": [{"type": "deletion"}]}
+        )
+    assert ruleset.rules == []
+
+    path = _write(
         tmp_path,
         "repos: [o/r]\nsecrets:\n"
         "  - {name: OLD, value_from_env: OLD, absent: true}\n"
@@ -225,7 +346,7 @@ def test_absent_warning_fires_once_per_entry_through_load(tmp_path: Path) -> Non
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         config = load_config(path)
-        SharedConfig(secrets=config.secrets)  # revalidate the already-built entries
+        SharedConfig(secrets=config.secrets)
 
     expected = (
         "secret 'OLD' has 'absent: true', so ['value_from_env'] is ignored: it will only be "
@@ -234,651 +355,230 @@ def test_absent_warning_fires_once_per_entry_through_load(tmp_path: Path) -> Non
     assert [str(w.message) for w in caught] == [expected]
 
 
-def test_absent_webhook_drops_its_secret_source() -> None:
-    """An absent webhook reads no env var: its ``secret_from_env`` is ignored, with a warning."""
-    expected = r"webhook 'https://e.x/hook' has 'absent: true', so \['secret_from_env'\] is"
-    with pytest.warns(UserWarning, match=expected):
-        hook = Webhook(
-            url="https://e.x/hook", events=["push"], secret_from_env="HOOK_ENV", absent=True
-        )
-    assert hook.secret_from_env is None
+@pytest.mark.parametrize("model", [Secret, Variable])
+def test_secret_and_variable_resolve(
+    monkeypatch: pytest.MonkeyPatch, model: type[Secret | Variable]
+) -> None:
+    """Secrets and variables resolve literals or non-empty env vars and reject missing/empty env."""
+    assert model(name="X", value="abc").resolve() == "abc"
+    monkeypatch.setenv("VAL_ENV", "fromenv")
+    assert model(name="X", value_from_env="VAL_ENV").resolve() == "fromenv"
 
-
-def test_secret_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A secret resolves from a literal or the environment."""
-    assert Secret(name="X", value="abc").resolve() == "abc"
-    monkeypatch.setenv("MY_SECRET", "fromenv")
-    assert Secret(name="X", value_from_env="MY_SECRET").resolve() == "fromenv"
-
-
-def test_secret_resolve_missing_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing environment variable raises ConfigError."""
-    monkeypatch.delenv("MISSING", raising=False)
+    monkeypatch.delenv("MISSING_ENV", raising=False)
     with pytest.raises(ConfigError, match="not set"):
-        Secret(name="X", value_from_env="MISSING").resolve()
+        model(name="X", value_from_env="MISSING_ENV").resolve()
 
-
-def test_secret_resolve_empty_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An empty environment variable is treated as unset (Actions expands unset secrets to '')."""
-    monkeypatch.setenv("EMPTY", "")
+    monkeypatch.setenv("EMPTY_ENV", "")
     with pytest.raises(ConfigError, match="not set or is empty"):
-        Secret(name="X", value_from_env="EMPTY").resolve()
-
-
-def test_selected_actions_requires_selected_policy() -> None:
-    """selected_actions is rejected unless allowed_actions is 'selected'."""
-    with pytest.raises(ValueError, match="requires 'allowed_actions: selected'"):
-        ActionsConfig(selected_actions=SelectedActions())
-    with pytest.raises(ValueError, match="requires 'allowed_actions: selected'"):
-        ActionsConfig(allowed_actions="all", selected_actions=SelectedActions())
-    ActionsConfig(allowed_actions="selected", selected_actions=SelectedActions())
-
-
-def test_retention_days_must_be_positive() -> None:
-    """A non-positive artifact/log retention period is rejected at load, never sent to GitHub."""
-    with pytest.raises(ValueError, match="greater than 0"):
-        ActionsConfig(artifact_and_log_retention_days=0)
-    ActionsConfig(artifact_and_log_retention_days=1)
-
-
-def test_reviewer_requires_matching_identifier() -> None:
-    """A User reviewer needs login (not slug); a Team reviewer needs slug (not login)."""
-    with pytest.raises(ValueError, match="'User' reviewer requires 'login'"):
-        Reviewer(type="User", slug="team")
-    with pytest.raises(ValueError, match="'Team' reviewer requires 'slug'"):
-        Reviewer(type="Team", login="octocat")
-    Reviewer(type="User", login="octocat")
-    Reviewer(type="Team", slug="team")
-
-
-def test_reviewer_rejects_unsafe_identifier() -> None:
-    """A login/slug outside GitHub's identifier charset is rejected.
-
-    login/slug are interpolated directly into a raw REST path (managers/environments.py),
-    so a value containing '/' or other path-breaking characters must be rejected at the
-    config layer rather than reaching an API call.
-    """
-    with pytest.raises(ValueError, match="not a valid GitHub login"):
-        Reviewer(type="Team", slug="../../repos/other-org/private")
-    with pytest.raises(ValueError, match="not a valid GitHub login"):
-        Reviewer(type="User", login="a/b")
-    with pytest.raises(ValueError, match="not a valid GitHub login"):
-        Reviewer(type="User", login="-leading-hyphen")
-
-
-def test_deployment_branch_policy_rejects_both_true() -> None:
-    """protected_branches and custom_branch_policies are mutually exclusive on GitHub's API."""
-    with pytest.raises(ValueError, match="cannot both be true"):
-        DeploymentBranchPolicy(protected_branches=True, custom_branch_policies=True)
-    DeploymentBranchPolicy(protected_branches=True)
-    DeploymentBranchPolicy(custom_branch_policies=True)
-    DeploymentBranchPolicy()
-
-
-def test_deployment_branch_policy_patterns_require_custom() -> None:
-    """Declaring patterns requires custom_branch_policies: true (they are its mechanism)."""
-    with pytest.raises(ValueError, match="requires 'custom_branch_policies: true'"):
-        DeploymentBranchPolicy(patterns=[DeploymentBranchPattern(name="v*", type="tag")])
-    # custom_branch_policies with patterns (including an authoritative-empty list) loads.
-    DeploymentBranchPolicy(
-        custom_branch_policies=True, patterns=[DeploymentBranchPattern(name="v*", type="tag")]
-    )
-    DeploymentBranchPolicy(custom_branch_policies=True, patterns=[])
-
-
-def test_deployment_branch_policy_patterns_reject_duplicates() -> None:
-    """Duplicate (name, type) patterns are rejected at load — they'd 422 as double CREATEs."""
-    with pytest.raises(ValueError, match="duplicate"):
-        DeploymentBranchPolicy(
-            custom_branch_policies=True,
-            patterns=[
-                DeploymentBranchPattern(name="v*", type="tag"),
-                DeploymentBranchPattern(name="v*", type="tag"),
-            ],
-        )
-    # Same name, different type is a distinct pattern and is allowed.
-    DeploymentBranchPolicy(
-        custom_branch_policies=True,
-        patterns=[
-            DeploymentBranchPattern(name="release", type="tag"),
-            DeploymentBranchPattern(name="release", type="branch"),
-        ],
-    )
-
-
-def test_deployment_branch_pattern_name_non_empty() -> None:
-    """A pattern name must be a non-empty string."""
-    with pytest.raises(ValueError, match="non-empty"):
-        DeploymentBranchPattern(name="  ")
-    assert DeploymentBranchPattern(name="v*", type="tag").type == "tag"
-
-
-def test_codeowners_entry_requires_owners() -> None:
-    """A CODEOWNERS entry must name at least one owner."""
-    with pytest.raises(ValueError, match="owners"):
-        CodeownersEntry(pattern="*", owners=[])
-    assert CodeownersEntry(pattern="*", owners=["@a"]).owners == ["@a"]
-
-
-def test_autolink_requires_num_placeholder() -> None:
-    """A url_template missing '<num>' would validate but never actually link anything.
-
-    GitHub substitutes the reference number into '<num>' -- a template without it is
-    accepted by the API but produces a non-functional autolink, so it's rejected here
-    instead, at config-validation time.
-    """
-    with pytest.raises(ValueError, match="must contain the '<num>' placeholder"):
-        Autolink(key_prefix="TICKET-", url_template="https://example.com/ticket")
-    Autolink(key_prefix="TICKET-", url_template="https://example.com/TICKET-<num>")
-
-
-def test_settings_requires_title_when_message_is_set() -> None:
-    """GitHub rejects a *_message field without its *_title counterpart in the same PATCH.
-
-    A title alone is fine (it just sets a preference for later); the reverse pairing isn't
-    required.
-    """
-    with pytest.raises(ValueError, match="'squash_merge_commit_title' is required"):
-        Settings(squash_merge_commit_message="BLANK")
-    with pytest.raises(ValueError, match="'merge_commit_title' is required"):
-        Settings(merge_commit_message="BLANK")
-    Settings(squash_merge_commit_title="PR_TITLE")
-    Settings(squash_merge_commit_title="PR_TITLE", squash_merge_commit_message="BLANK")
-
-
-def test_pages_requires_build_type_when_enabled() -> None:
-    """Pages requires build_type unless explicitly disabled."""
-    with pytest.raises(ValueError, match="'build_type' is required"):
-        Pages()
-    Pages(build_type="workflow")
-    Pages(enabled=False)
-
-
-def test_pages_legacy_requires_source() -> None:
-    """A legacy (classic-branch) build requires a source; GitHub 422s without one."""
-    with pytest.raises(ValueError, match="'source' is required when 'build_type' is 'legacy'"):
-        Pages(build_type="legacy")
-    Pages(build_type="legacy", source=PagesSource(branch="gh-pages"))
-
-
-def test_pages_workflow_forbids_source() -> None:
-    """A workflow build must not carry a source; GitHub 422s when one is set."""
-    with pytest.raises(
-        ValueError, match="'source' must not be set when 'build_type' is 'workflow'"
-    ):
-        Pages(build_type="workflow", source=PagesSource(branch="main"))
-    Pages(build_type="workflow")
-
-
-def test_pages_source_branch_non_empty() -> None:
-    """An empty or whitespace-only source branch is rejected at load."""
-    with pytest.raises(ValueError, match=r"'source\.branch' must be a non-empty branch name"):
-        PagesSource(branch="")
-    with pytest.raises(ValueError, match=r"'source\.branch' must be a non-empty branch name"):
-        PagesSource(branch="   ")
-    assert PagesSource(branch="main").branch == "main"
-
-
-def test_settings_visibility_xor_private() -> None:
-    """'private' and 'visibility' are mutually exclusive; either alone (or neither) loads."""
-    with pytest.raises(ValueError, match="set only one of 'private' or 'visibility'"):
-        Settings(private=True, visibility="internal")
-    assert Settings(visibility="internal").visibility == "internal"
-    assert Settings(private=True).private is True
-    assert Settings().visibility is None
-
-
-def test_variable_requires_exactly_one_source() -> None:
-    """A variable with neither or both value sources is rejected."""
-    with pytest.raises(ValueError, match="exactly one"):
-        Variable(name="X")
-    with pytest.raises(ValueError, match="exactly one"):
-        Variable(name="X", value="a", value_from_env="B")
-
-
-def test_variable_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A variable resolves from a literal or the environment."""
-    assert Variable(name="X", value="abc").resolve() == "abc"
-    monkeypatch.setenv("MY_VAR", "fromenv")
-    assert Variable(name="X", value_from_env="MY_VAR").resolve() == "fromenv"
-
-
-def test_variable_resolve_empty_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A variable sourced from an empty env var is treated as unset (shared _require_env)."""
-    monkeypatch.setenv("EMPTY", "")
-    with pytest.raises(ConfigError, match="not set or is empty"):
-        Variable(name="X", value_from_env="EMPTY").resolve()
+        model(name="X", value_from_env="EMPTY_ENV").resolve()
 
 
 def test_webhook_resolve_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A webhook secret resolves from the environment, or None when unset."""
+    """Webhook secret resolves from env, returns None when unset, and rejects empty env."""
     assert Webhook(url="https://e.x").resolve_secret() is None
     monkeypatch.setenv("HOOK_SECRET", "s3cr3t")
     assert Webhook(url="https://e.x", secret_from_env="HOOK_SECRET").resolve_secret() == "s3cr3t"
-
-
-def test_webhook_resolve_empty_secret_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A webhook secret sourced from an empty env var is treated as unset (shared _require_env)."""
-    monkeypatch.setenv("EMPTY", "")
+    monkeypatch.setenv("EMPTY_HOOK", "")
     with pytest.raises(ConfigError, match="not set or is empty"):
-        Webhook(url="https://e.x", secret_from_env="EMPTY").resolve_secret()
+        Webhook(url="https://e.x", secret_from_env="EMPTY_HOOK").resolve_secret()
 
 
-# --- extends / merge ---------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# extends / merge semantics & duplicate detection
+# ---------------------------------------------------------------------------
 
 
-def test_extends_scalar_override_wins(tmp_path: Path) -> None:
-    """An override file's scalar settings win over the base."""
-    write(tmp_path, "settings:\n  private: true\n  has_wiki: true\n", name="base.yml")
-    override = write(
+def test_extends_scalars_modes_and_topology(tmp_path: Path) -> None:
+    """Extends merges scalars, modes, multi-base lists, nested chains, diamonds, and empty bases."""
+    _write(tmp_path, "", name="empty.yml")
+    assert load_config(_write(tmp_path, "extends: empty.yml\nrepos: [o/r]\n")).repos == ["o/r"]
+
+    _write(
         tmp_path,
-        "extends: base.yml\nrepos: [o/r]\nsettings:\n  has_wiki: false\n",
+        "settings: {private: true, has_projects: true}\n"
+        "collaborators_mode: authoritative\nteams_mode: authoritative\n",
+        name="grand.yaml",
     )
-    config = load_config(override)
+    _write(
+        tmp_path,
+        "extends: grand.yaml\nsettings: {has_wiki: false}\n"
+        "rulesets: [{name: main, enforcement: active}]\n",
+        name="left.yaml",
+    )
+    _write(
+        tmp_path,
+        "extends: grand.yaml\nsettings: {has_issues: true}\n"
+        "rulesets: [{name: main, enforcement: disabled}]\n",
+        name="right.yaml",
+    )
+    child = _write(
+        tmp_path,
+        "extends: [left.yaml, right.yaml]\nrepos: [o/r]\n"
+        "settings: {has_projects: false}\nteams_mode: add-only\n",
+        name="child.yaml",
+    )
+    config = load_config(child)
     assert config.settings is not None
-    assert config.settings.private is True  # inherited
-    assert config.settings.has_wiki is False  # overridden
+    assert (
+        config.settings.private,
+        config.settings.has_projects,
+        config.settings.has_wiki,
+        config.settings.has_issues,
+    ) == (True, False, False, True)
+    assert (config.collaborators_mode, config.teams_mode, config.deploy_keys_mode) == (
+        "authoritative",
+        "add-only",
+        "add-only",
+    )
+    assert [(r.name, r.enforcement) for r in config.rulesets or []] == [("main", "disabled")]
 
 
-def test_extends_lists_merge_by_key(tmp_path: Path) -> None:
-    """Override list items replace same-key base items and append new ones."""
-    write(
+def test_extends_keyed_list_merges(tmp_path: Path) -> None:
+    """Keyed lists merge by their normalized identity, preserving order and appending new items."""
+    _write(
         tmp_path,
-        """
-rulesets:
-  - {name: main, enforcement: active}
-  - {name: tags, enforcement: active, target: tag}
+        """\
+rulesets: [{name: main, enforcement: active}, {name: tags, enforcement: active, target: tag}]
+deploy_keys: [{title: old, key: "ssh-ed25519 AAA old@host", read_only: true}]
+autolinks: [{key_prefix: "TICKET-", url_template: "https://old.example/<num>"}]
+collaborators: [{username: alice, permission: admin}]
+teams: [{slug: core, permission: admin}]
 """,
         name="base.yml",
     )
-    override = write(
-        tmp_path,
-        """
+    config = load_config(
+        _write(
+            tmp_path,
+            """\
 extends: base.yml
 repos: [o/r]
-rulesets:
-  - {name: main, enforcement: evaluate}
-  - {name: release, enforcement: active}
-""",
-    )
-    config = load_config(override)
-    assert config.rulesets is not None
-    by_name = {r.name: r for r in config.rulesets}
-    assert by_name["main"].enforcement == "evaluate"  # replaced
-    assert by_name["tags"].enforcement == "active"  # preserved
-    assert "release" in by_name  # appended
-    assert [r.name for r in config.rulesets] == ["main", "tags", "release"]
-
-
-def test_extends_lists_merge_by_key_deploy_keys_and_autolinks(tmp_path: Path) -> None:
-    """deploy_keys/autolinks merge by their own natural key, same as rulesets/labels."""
-    write(
-        tmp_path,
-        """
-deploy_keys:
-  - {title: ci, key: "ssh-ed25519 AAA", read_only: true}
-autolinks:
-  - {key_prefix: "TICKET-", url_template: "https://old.example/<num>"}
-""",
-        name="base.yml",
-    )
-    override = write(
-        tmp_path,
-        """
-extends: base.yml
-repos: [o/r]
-deploy_keys:
-  - {title: ci, key: "ssh-ed25519 AAA", read_only: false}
-  - {title: deploy, key: "ssh-ed25519 BBB"}
-autolinks:
-  - {key_prefix: "TICKET-", url_template: "https://new.example/<num>"}
-""",
-    )
-    config = load_config(override)
-    assert config.deploy_keys is not None
-    by_key = {k.key: k for k in config.deploy_keys}
-    assert by_key["ssh-ed25519 AAA"].read_only is False  # replaced
-    assert "ssh-ed25519 BBB" in by_key  # appended
-    assert config.autolinks is not None
-    assert config.autolinks[0].url_template == "https://new.example/<num>"  # replaced
-
-
-def test_extends_merge_deploy_keys_matches_by_normalized_key(tmp_path: Path) -> None:
-    """deploy_keys merges by the same normalized identity DeployKeysManager diffs by.
-
-    A base and override entry for the same key material but a different comment (or
-    YAML-introduced trailing whitespace) must be treated as the *same* entry during the
-    merge -- not as two, which would otherwise produce two desired deploy keys for one
-    underlying live key.
-    """
-    write(
-        tmp_path,
-        'deploy_keys:\n  - {title: old, key: "ssh-ed25519 AAA old@host", read_only: true}\n',
-        name="base.yml",
-    )
-    override = write(
-        tmp_path,
-        """
-extends: base.yml
-repos: [o/r]
+rulesets: [{name: main, enforcement: evaluate}, {name: release, enforcement: active}]
 deploy_keys:
   - {title: new, key: "ssh-ed25519 AAA new@host", read_only: false}
+  - {title: deploy, key: "ssh-ed25519 BBB"}
+autolinks: [{key_prefix: "TICKET-", url_template: "https://new.example/<num>"}]
+collaborators: [{username: Alice, permission: pull}]
+teams: [{slug: Core, permission: pull}]
 """,
+        )
     )
-    config = load_config(override)
-    assert config.deploy_keys is not None
-    assert len(config.deploy_keys) == 1
-    assert config.deploy_keys[0].title == "new"  # override wins, not appended alongside base
+    assert [(r.name, r.enforcement) for r in config.rulesets or []] == [
+        ("main", "evaluate"),
+        ("tags", "active"),
+        ("release", "active"),
+    ]
+    assert [(k.title, k.read_only) for k in config.deploy_keys or []] == [
+        ("new", False),
+        ("deploy", True),
+    ]
+    assert [a.url_template for a in config.autolinks or []] == ["https://new.example/<num>"]
+    assert [(c.username, c.permission) for c in config.collaborators or []] == [("Alice", "pull")]
+    assert [(t.slug, t.permission) for t in config.teams or []] == [("Core", "pull")]
 
 
-def test_extends_lists_merge_by_key_environments(tmp_path: Path) -> None:
-    """Environments merges by name, same as every other keyed-list section."""
-    write(tmp_path, "environments:\n  - {name: staging, wait_timer: 5}\n", name="base.yml")
-    override = write(
+def test_extends_environments_merge_field_by_field(tmp_path: Path) -> None:
+    """Environments merge field by field, merging nested secrets/variables per item."""
+    _write(
         tmp_path,
-        """
+        """\
+environments:
+  - name: prod
+    wait_timer: 5
+    deployment_branch_policy: {protected_branches: true}
+    secrets: [{name: OLD, absent: true}, {name: KEEP, value: k}]
+    variables: [{name: REGION, value: us}]
+""",
+        name="base.yml",
+    )
+    merged = load_config(
+        _write(
+            tmp_path,
+            """\
 extends: base.yml
 repos: [o/r]
 environments:
-  - {name: staging, wait_timer: 30}
-  - {name: prod, wait_timer: 60}
+  - name: prod
+    prevent_self_review: true
+    secrets: [{name: KEEP, absent: true}, {name: NEW, value: n}]
+  - {name: staging, wait_timer: 10}
 """,
+            name="merged.yaml",
+        )
     )
-    config = load_config(override)
-    assert config.environments is not None
-    by_name = {e.name: e for e in config.environments}
-    assert by_name["staging"].wait_timer == 30  # replaced
-    assert "prod" in by_name  # appended
+    assert [e.name for e in merged.environments or []] == ["prod", "staging"]
+    prod = (merged.environments or [])[0]
+    assert (prod.wait_timer, prod.prevent_self_review) == (5, True)
+    assert [(s.name, s.absent) for s in prod.secrets or []] == [
+        ("OLD", True),
+        ("KEEP", True),
+        ("NEW", False),
+    ]
+    assert [v.name for v in prod.variables or []] == ["REGION"]
 
-
-def test_extends_list_of_bases(tmp_path: Path) -> None:
-    """Extends accepts a list of bases merged in order."""
-    write(tmp_path, "settings: {private: true}\n", name="a.yaml")
-    write(tmp_path, "settings: {has_wiki: false}\n", name="b.yaml")
-    override = write(tmp_path, "extends: [a.yaml, b.yaml]\nrepos: [o/r]\n")
-    config = load_config(override)
-    assert config.settings is not None
-    assert config.settings.private is True
-    assert config.settings.has_wiki is False
-
-
-def test_extends_nested(tmp_path: Path) -> None:
-    """A base may itself extend another base (recursive resolution)."""
-    write(tmp_path, "settings: {private: true}\n", name="grand.yaml")
-    write(tmp_path, "extends: grand.yaml\nsettings: {has_wiki: false}\n", name="base.yml")
-    override = write(tmp_path, "extends: base.yml\nrepos: [o/r]\n")
-    config = load_config(override)
-    assert config.settings is not None
-    assert config.settings.private is True
-    assert config.settings.has_wiki is False
-
-
-def test_extends_cycle_detected(tmp_path: Path) -> None:
-    """A circular extends chain raises ConfigError instead of recursing forever."""
-    write(tmp_path, "extends: b.yaml\nrepos: [o/r]\n", name="a.yaml")
-    write(tmp_path, "extends: a.yaml\n", name="b.yaml")
-    with pytest.raises(ConfigError, match="circular extends"):
-        load_config(tmp_path / "a.yaml")
-
-
-def test_extends_missing_base(tmp_path: Path) -> None:
-    """A missing base file raises ConfigError."""
-    override = write(tmp_path, "extends: nope.yaml\nrepos: [o/r]\n")
-    with pytest.raises(ConfigError, match="cannot read"):
-        load_config(override)
-
-
-def test_extends_bad_type(tmp_path: Path) -> None:
-    """A non-string extends value raises ConfigError."""
-    override = write(tmp_path, "extends: 42\nrepos: [o/r]\n")
-    with pytest.raises(ConfigError, match="must be a string or list"):
-        load_config(override)
-
-
-def test_extends_empty_base(tmp_path: Path) -> None:
-    """An empty base file resolves to an empty mapping and merges cleanly."""
-    write(tmp_path, "", name="base.yml")
-    override = write(tmp_path, "extends: base.yml\nrepos: [o/r]\n")
-    config = load_config(override)
-    assert config.repos == ["o/r"]
-
-
-def test_extends_diamond(tmp_path: Path) -> None:
-    """A shared base reached via two branches resolves once and merges cleanly."""
-    write(tmp_path, "settings: {private: true}\n", name="grand.yaml")
-    write(tmp_path, "extends: grand.yaml\nsettings: {has_wiki: false}\n", name="left.yaml")
-    write(tmp_path, "extends: grand.yaml\nsettings: {has_issues: true}\n", name="right.yaml")
-    override = write(tmp_path, "extends: [left.yaml, right.yaml]\nrepos: [o/r]\n")
-    config = load_config(override)
-    assert config.settings is not None
-    assert config.settings.private is True  # from the shared grandparent
-    assert config.settings.has_wiki is False  # from left
-    assert config.settings.has_issues is True  # from right
-
-
-def test_extends_multi_base_same_key_last_wins(tmp_path: Path) -> None:
-    """When two bases set the same keyed-list item, the later base wins."""
-    write(tmp_path, "rulesets: [{name: main, enforcement: active}]\n", name="a.yaml")
-    write(tmp_path, "rulesets: [{name: main, enforcement: disabled}]\n", name="b.yaml")
-    override = write(tmp_path, "extends: [a.yaml, b.yaml]\nrepos: [o/r]\n")
-    config = load_config(override)
-    assert config.rulesets is not None
-    assert len(config.rulesets) == 1
-    assert config.rulesets[0].enforcement == "disabled"  # b, merged after a
-
-
-def test_extends_unhashable_merge_key_clean_error(tmp_path: Path) -> None:
-    """A malformed (non-string) merge key fails schema validation, not with a TypeError."""
-    write(tmp_path, "rulesets: [{name: [a, b], enforcement: active}]\n", name="base.yml")
-    override = write(
+    # Switching branch-policy mode across extends requires turning the inherited flag off.
+    half = _write(
         tmp_path,
-        "extends: base.yml\nrepos: [o/r]\nrulesets: [{name: [a, b], enforcement: disabled}]\n",
+        "extends: base.yml\nrepos: [o/r]\nenvironments:\n"
+        "  - name: prod\n"
+        "    deployment_branch_policy: {custom_branch_policies: true, patterns: [{name: main}]}\n",
+        name="half.yaml",
     )
-    with pytest.raises(ConfigError):
-        load_config(override)
+    with pytest.raises(ConfigError, match="protected_branches"):
+        load_config(half)
 
-
-def test_section_modes_default_to_add_only(tmp_path: Path) -> None:
-    """The three access-granting sections never remove anyone unless asked to."""
-    config = load_config(write(tmp_path, "repos:\n  - o/r\n"))
-
-    assert config.collaborators_mode == "add-only"
-    assert config.teams_mode == "add-only"
-    assert config.deploy_keys_mode == "add-only"
-
-
-def test_section_mode_rejects_an_unknown_value(tmp_path: Path) -> None:
-    """A typo'd mode is a load error, not a silent fallback to the permissive default.
-
-    Getting this wrong the other way would be the dangerous direction: `authoritatve` quietly
-    reading as add-only would leave an operator believing pruning is on when it isn't.
-    """
-    path = write(tmp_path, "repos:\n  - o/r\nteams_mode: authoritatve\n")
-    with pytest.raises(ConfigError):
-        load_config(path)
-
-
-def test_section_mode_overrides_through_extends(tmp_path: Path) -> None:
-    """A child can opt one section back into pruning without restating the others."""
-    (tmp_path / "base.yml").write_text(
-        "repos:\n  - o/r\ncollaborators_mode: authoritative\nteams_mode: authoritative\n",
-        encoding="utf-8",
-    )
-    child = write(tmp_path, "extends: base.yml\nteams_mode: add-only\n", name="child.yaml")
-
-    config = load_config(child)
-
-    assert config.teams_mode == "add-only"  # the child's override wins...
-    assert config.collaborators_mode == "authoritative"  # ...and leaves its sibling alone
-    assert config.deploy_keys_mode == "add-only"  # untouched by either file
-
-
-@pytest.mark.parametrize(("section", "key"), [("collaborators", "username"), ("teams", "slug")])
-def test_extends_override_with_different_case_replaces_the_base_entry(
-    tmp_path: Path, section: str, key: str
-) -> None:
-    """A case-variant override must replace the base entry, or both survive and fight."""
-    write(tmp_path, f"{section}:\n  - {{{key}: alice, permission: admin}}\n", name="base.yml")
-    path = write(
+    full = _write(
         tmp_path,
-        f"extends: base.yml\nrepos: [o/r]\n{section}:\n  - {{{key}: Alice, permission: pull}}\n",
-    )
-
-    entries = getattr(load_config(path), section)
-
-    assert [(getattr(entry, key), entry.permission) for entry in entries] == [("Alice", "pull")]
-
-
-@pytest.mark.parametrize(("section", "key"), [("collaborators", "username"), ("teams", "slug")])
-def test_case_insensitive_duplicate_access_entries_are_rejected(
-    tmp_path: Path, section: str, key: str
-) -> None:
-    """Two entries for one principal would flip their permission on every apply."""
-    path = write(
-        tmp_path,
-        f"repos: [o/r]\n{section}:\n"
-        f"  - {{{key}: alice, permission: admin}}\n"
-        f"  - {{{key}: Alice, permission: pull}}\n",
-    )
-
-    with pytest.raises(ConfigError, match="more than once"):
-        load_config(path)
-
-
-@pytest.mark.parametrize(("section", "key"), [("collaborators", "username"), ("teams", "slug")])
-def test_case_duplicates_in_an_extending_config_are_rejected(
-    tmp_path: Path, section: str, key: str
-) -> None:
-    """Merging keeps one entry per name, so it must not silently pick a winner among duplicates."""
-    write(tmp_path, f"{section}:\n  - {{{key}: zed, permission: pull}}\n", name="base.yml")
-    path = write(
-        tmp_path,
-        f"extends: base.yml\nrepos: [o/r]\n{section}:\n"
-        f"  - {{{key}: Alice, permission: pull}}\n"
-        f"  - {{{key}: alice, permission: admin}}\n",
-    )
-
-    with pytest.raises(ConfigError, match="more than once"):
-        load_config(path)
-
-
-@pytest.mark.parametrize(("section", "key"), [("collaborators", "username"), ("teams", "slug")])
-def test_case_duplicates_in_a_base_config_are_rejected_when_merged(
-    tmp_path: Path, section: str, key: str
-) -> None:
-    """A child declaring the section mustn't hide a duplicate pair in its base."""
-    write(
-        tmp_path,
-        f"{section}:\n  - {{{key}: Alice, permission: pull}}\n"
-        f"  - {{{key}: alice, permission: admin}}\n",
-        name="base.yml",
-    )
-    path = write(
-        tmp_path,
-        f"extends: base.yml\nrepos: [o/r]\n{section}:\n  - {{{key}: zed, permission: pull}}\n",
-    )
-
-    with pytest.raises(ConfigError, match="more than once"):
-        load_config(path)
-
-
-_PER_ITEM_DUPLICATES = pytest.mark.parametrize(
-    "entries",
-    [
-        "secrets:\n  - {name: D, value: x}\n  - {name: D, absent: true}\n",
-        "variables:\n  - {name: V, value: a}\n  - {name: V, value: b}\n",
-        "webhooks:\n  - {url: https://h}\n  - {url: https://h, events: [push], absent: true}\n",
-        (
-            "environments:\n  - name: prod\n    secrets:\n"
-            "      - {name: D, value: x}\n      - {name: D, absent: true}\n"
+        half.read_text(encoding="utf-8").replace(
+            "{custom_branch_policies: true",
+            "{protected_branches: false, custom_branch_policies: true",
         ),
-        (
-            "environments:\n"
-            "  - {name: prod, secrets: [{name: D, value: x}]}\n"
-            "  - {name: prod, secrets: [{name: D, absent: true}]}\n"
-        ),
-    ],
-    ids=["secrets", "variables", "webhooks", "environment-secrets", "environments"],
-)
-
-
-@_PER_ITEM_DUPLICATES
-def test_per_item_duplicates_are_rejected(tmp_path: Path, entries: str) -> None:
-    """One item listed present and absent would be deleted and recreated on alternate applies."""
-    path = write(tmp_path, f"repos: [o/r]\n{entries}")
-
-    with pytest.raises(ConfigError, match="more than once"):
-        load_config(path)
-
-
-@_PER_ITEM_DUPLICATES
-def test_per_item_duplicates_are_rejected_through_extends(tmp_path: Path, entries: str) -> None:
-    """Merging keeps one entry per key, so a duplicate pair in a base must not collapse silently."""
-    write(tmp_path, entries, name="base.yml")
-    path = write(tmp_path, "extends: base.yml\nrepos: [o/r]\n")
-
-    with pytest.raises(ConfigError, match="more than once"):
-        load_config(path)
-
-
-def test_merge_rejects_a_base_duplicate_the_child_section_would_collapse(tmp_path: Path) -> None:
-    """With the child declaring the section too, the merge itself must catch the base's pair."""
-    write(
-        tmp_path,
-        "secrets:\n  - {name: D, value: x}\n  - {name: D, absent: true}\n",
-        name="base.yml",
+        name="full.yaml",
     )
-    path = write(tmp_path, "extends: base.yml\nrepos: [o/r]\nsecrets:\n  - {name: Z, value: z}\n")
-
-    with pytest.raises(ConfigError, match=r"name \['D'\] listed more than once"):
-        load_config(path)
-
-
-def test_merge_only_rejects_duplicates_the_schema_rejects(tmp_path: Path) -> None:
-    """A section that tolerates duplicates standalone mustn't start rejecting them via extends."""
-    write(tmp_path, "codeowners:\n  - {pattern: base, owners: ['@a']}\n", name="base.yml")
-    owners = "codeowners:\n  - {pattern: x, owners: ['@a']}\n  - {pattern: x, owners: ['@b']}\n"
-
-    load_config(write(tmp_path, f"repos: [o/r]\n{owners}", name="solo.yaml"))
-    load_config(write(tmp_path, f"extends: base.yml\nrepos: [o/r]\n{owners}"))
+    [env] = load_config(full).environments or []
+    assert env.deployment_branch_policy is not None
+    assert env.deployment_branch_policy.custom_branch_policies
 
 
-def test_deploy_keys_differing_only_by_comment_are_rejected(tmp_path: Path) -> None:
-    """Both entries name one key, so each apply would swap its title and read_only."""
-    path = write(
-        tmp_path,
-        "repos: [o/r]\ndeploy_keys:\n"
-        "  - {title: reader, key: ssh-ed25519 AAAA one, read_only: true}\n"
-        "  - {title: writer, key: ssh-ed25519 AAAA two, read_only: false}\n",
-    )
-
-    with pytest.raises(ConfigError, match=r"deploy_keys lists \['reader', 'writer'\]"):
-        load_config(path)
+_ABSENT_LAYERS: dict[str, tuple[str, str, str, str | None]] = {
+    "secrets-casefold": (
+        "secrets",
+        "{name: GIST_PAT, value_from_env: E}",
+        "{name: gist_pat, absent: true}",
+        "E",
+    ),
+    "webhooks": (
+        "webhooks",
+        "{url: https://h, secret_from_env: E}",
+        "{url: https://h, events: [push], absent: true}",
+        "E",
+    ),
+    "labels": ("labels", "{name: Bug, color: ffffff}", "{name: bug, absent: true}", None),
+    "autolinks": (
+        "autolinks",
+        "{key_prefix: T-, url_template: 'https://x/<num>'}",
+        "{key_prefix: T-, absent: true}",
+        None,
+    ),
+    "rulesets": ("rulesets", "{name: main}", "{name: main, absent: true}", None),
+}
 
 
 @pytest.mark.parametrize(
-    ("section", "present", "child_absent"),
-    [
-        ("secrets", "{name: X, value_from_env: E}", "{name: X, absent: true}"),
-        (
-            "webhooks",
-            "{url: https://h, secret_from_env: E}",
-            "{url: https://h, events: [push], absent: true}",
-        ),
-    ],
-    ids=["secrets", "webhooks"],
+    ("section", "present", "child_absent", "env_var"),
+    _ABSENT_LAYERS.values(),
+    ids=_ABSENT_LAYERS,
 )
-def test_nearest_layer_wins_for_absent_in_both_directions(
-    tmp_path: Path, section: str, present: str, child_absent: str
+def test_extends_nearest_layer_wins_for_absent(
+    tmp_path: Path, section: str, present: str, child_absent: str, env_var: str | None
 ) -> None:
-    """A child's entry replaces the base's for that key, whichever side carries ``absent``."""
-    write(tmp_path, f"{section}:\n  - {present}\n", name="present.yaml")
-    write(tmp_path, f"{section}:\n  - {child_absent}\n", name="absent.yaml")
+    """A child can retire an inherited item or restore an inherited absent item."""
+    _write(tmp_path, f"{section}: [{present}]\n", name="present.yaml")
+    _write(tmp_path, f"{section}: [{child_absent}]\n", name="absent.yaml")
 
     retired = load_config(
-        write(
+        _write(
             tmp_path,
-            f"extends: present.yaml\nrepos: [o/r]\n{section}:\n  - {child_absent}\n",
+            f"extends: present.yaml\nrepos: [o/r]\n{section}: [{child_absent}]\n",
             name="retire.yaml",
         )
     )
@@ -887,310 +587,775 @@ def test_nearest_layer_wins_for_absent_in_both_directions(
     assert retired.env_sources() == set()
 
     restored = load_config(
-        write(
+        _write(
             tmp_path,
-            f"extends: absent.yaml\nrepos: [o/r]\n{section}:\n  - {present}\n",
+            f"extends: absent.yaml\nrepos: [o/r]\n{section}: [{present}]\n",
             name="restore.yaml",
         )
     )
     [item] = getattr(restored, section)
     assert not item.absent
-    assert restored.env_sources() == {"E"}
+    assert restored.env_sources() == ({env_var} if env_var else set())
 
 
-def test_environments_merge_field_by_field_and_their_secrets_per_item(tmp_path: Path) -> None:
-    """A child that redeclares an environment keeps the base's other settings and items."""
-    write(
-        tmp_path,
-        "environments:\n"
-        "  - name: prod\n"
-        "    wait_timer: 5\n"
-        "    secrets: [{name: OLD, absent: true}, {name: KEEP, value: k}]\n"
-        "    variables: [{name: REGION, value: us}]\n",
-        name="base.yml",
-    )
-    path = write(
-        tmp_path,
-        "extends: base.yml\nrepos: [o/r]\nenvironments:\n"
-        "  - name: prod\n"
-        "    prevent_self_review: true\n"
-        "    secrets: [{name: KEEP, absent: true}, {name: NEW, value: n}]\n",
-    )
-
-    [env] = load_config(path).environments or []
-
-    assert (env.wait_timer, env.prevent_self_review) == (5, True)
-    assert [(s.name, s.absent) for s in env.secrets or []] == [
-        ("OLD", True),
-        ("KEEP", True),
-        ("NEW", False),
-    ]
-    assert [v.name for v in env.variables or []] == ["REGION"]
+def test_extends_non_unique_section_allows_duplicates(tmp_path: Path) -> None:
+    """A section that tolerates duplicates standalone (codeowners) also allows them via extends."""
+    _write(tmp_path, "codeowners: [{pattern: base, owners: ['@a']}]\n", name="base.yml")
+    owners = "codeowners: [{pattern: x, owners: ['@a']}, {pattern: x, owners: ['@b']}]\n"
+    load_config(_write(tmp_path, f"repos: [o/r]\n{owners}", name="solo.yaml"))
+    load_config(_write(tmp_path, f"extends: base.yml\nrepos: [o/r]\n{owners}"))
 
 
-@pytest.mark.parametrize(
-    "entries",
-    [
-        "secrets:\n  - {name: TOKEN, value: x}\n  - {name: token, absent: true}\n",
-        "variables:\n  - {name: REGION, value: a}\n  - {name: region, value: b}\n",
-        "environments:\n  - {name: Prod}\n  - {name: prod}\n",
-    ],
-    ids=["secrets", "variables", "environments"],
-)
-def test_duplicates_differing_only_by_case_are_rejected(tmp_path: Path, entries: str) -> None:
-    """GitHub matches these names case-insensitively, so the two entries name one item."""
-    with pytest.raises(ConfigError, match="more than once"):
-        load_config(write(tmp_path, f"repos: [o/r]\n{entries}"))
+_EXTENDS_ERRORS: dict[str, tuple[dict[str, str], str]] = {
+    "cycle": (
+        {"a.yaml": "extends: b.yaml\nrepos: [o/r]\n", "b.yaml": "extends: a.yaml\n"},
+        "circular extends",
+    ),
+    "missing": ({"a.yaml": "extends: nope.yaml\nrepos: [o/r]\n"}, "cannot read"),
+    "bad-type": ({"a.yaml": "extends: 42\nrepos: [o/r]\n"}, "must be a string or list"),
+    "unhashable-merge-key": (
+        {
+            "base.yml": "rulesets: [{name: [a, b], enforcement: active}]\n",
+            "a.yaml": (
+                "extends: base.yml\nrepos: [o/r]\n"
+                "rulesets: [{name: [a, b], enforcement: disabled}]\n"
+            ),
+        },
+        "invalid configuration",
+    ),
+}
 
 
-def test_child_absent_overrides_base_entry_of_different_case(tmp_path: Path) -> None:
-    """``gist_pat`` in a child is the base's ``GIST_PAT``, so it replaces it rather than adding."""
-    write(tmp_path, "secrets:\n  - {name: GIST_PAT, value_from_env: GIST_PAT}\n", name="base.yml")
-    path = write(
-        tmp_path, "extends: base.yml\nrepos: [o/r]\nsecrets:\n  - {name: gist_pat, absent: true}\n"
-    )
-
-    config = load_config(path)
-
-    assert [(s.name, s.absent) for s in config.secrets or []] == [("gist_pat", True)]
-    assert config.env_sources() == set()
+@pytest.mark.parametrize(("files", "match"), _EXTENDS_ERRORS.values(), ids=_EXTENDS_ERRORS)
+def test_extends_errors(tmp_path: Path, files: dict[str, str], match: str) -> None:
+    """Broken extends chains and unhashable merge keys raise clean ConfigErrors."""
+    for name, text in files.items():
+        _write(tmp_path, text, name=name)
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path / "a.yaml")
 
 
-def test_misspelt_key_next_to_absent_is_still_rejected() -> None:
-    """Dropping ignored fields must not swallow a typo that ``extra="forbid"`` should catch."""
-    with pytest.raises(ValueError, match="not_a_field"):
-        Secret.model_validate({"name": "X", "absent": True, "not_a_field": "x"})
-
-
-@pytest.mark.parametrize("raw", ['"true"', "1"])
-def test_absent_must_be_a_real_boolean(tmp_path: Path, raw: str) -> None:
-    """A coercible stand-in for true would skip the ignored-field handling, so it's rejected."""
-    path = write(
-        tmp_path, f"repos: [o/r]\nsecrets:\n  - {{name: X, value_from_env: E, absent: {raw}}}\n"
-    )
-
-    with pytest.raises(ConfigError, match="absent"):
-        load_config(path)
-
-
-def test_switching_branch_policy_mode_through_extends_needs_the_other_flag_off(
-    tmp_path: Path,
-) -> None:
-    """Environments merge field by field, so a child switching modes turns the old one off."""
-    write(
-        tmp_path,
-        "environments:\n  - {name: prod, deployment_branch_policy: {protected_branches: true}}\n",
-        name="base.yml",
-    )
-    switch = (
-        "extends: base.yml\nrepos: [o/r]\nenvironments:\n"
-        "  - name: prod\n    deployment_branch_policy:\n"
-        "      {custom_branch_policies: true, patterns: [{name: main}]}\n"
-    )
-    with pytest.raises(ConfigError, match="protected_branches"):
-        load_config(write(tmp_path, switch, name="half.yaml"))
-
-    explicit = switch.replace(
-        "{custom_branch_policies: true", "{protected_branches: false, custom_branch_policies: true"
-    )
-    [env] = load_config(write(tmp_path, explicit, name="full.yaml")).environments or []
-    assert env.deployment_branch_policy is not None
-    assert env.deployment_branch_policy.custom_branch_policies
-
-
-def test_env_sources_include_environment_scoped_values(tmp_path: Path) -> None:
-    """Environment-scoped secrets and variables read env vars too, which workflows must export."""
-    config = load_config(
-        write(
-            tmp_path,
-            "repos: [o/r]\nenvironments:\n  - name: prod\n"
-            "    secrets: [{name: TOK, value_from_env: ENV_TOK}, {name: OLD, absent: true}]\n"
-            "    variables: [{name: REGION, value_from_env: ENV_REGION}]\n",
-        )
-    )
-
-    assert config.env_sources() == {"ENV_TOK", "ENV_REGION"}
-    assert config.variable_env_sources() == {"ENV_REGION"}
-
-
-def test_webhooks_share_a_url_when_their_events_do_not_overlap(tmp_path: Path) -> None:
-    """GitHub allows hooks on one URL with disjoint events, so the config allows them too."""
-    config = load_config(
-        write(
+def test_webhooks_events_overlap_and_extends(tmp_path: Path) -> None:
+    """Webhooks share a URL when events are disjoint and merge by overlapping events."""
+    disjoint = load_config(
+        _write(
             tmp_path,
             "repos: [o/r]\nwebhooks:\n"
             "  - {url: https://h, events: [push]}\n  - {url: https://h, events: [issues]}\n",
+            name="disjoint.yaml",
         )
     )
+    assert [h.events for h in disjoint.webhooks or []] == [["push"], ["issues"]]
 
-    assert [hook.events for hook in config.webhooks or []] == [["push"], ["issues"]]
-
-
-@pytest.mark.parametrize("second", ["[push, issues]", "['*']"])
-def test_webhooks_on_one_url_with_overlapping_events_are_rejected(
-    tmp_path: Path, second: str
-) -> None:
-    """Overlapping events on one URL would name the same hook twice (``*`` overlaps everything)."""
-    path = write(
+    # Malformed non-list events gets a schema error, not a duplicate error.
+    malformed = _write(
         tmp_path,
-        f"repos: [o/r]\nwebhooks:\n  - {{url: https://h, events: [push]}}\n"
-        f"  - {{url: https://h, events: {second}}}\n",
+        "repos: [o/r]\nwebhooks: [{url: https://h}, {url: https://h, events: issues}]\n",
+        name="malformed.yaml",
     )
-
-    with pytest.raises(ConfigError, match="more than once with overlapping events"):
-        load_config(path)
-
-
-def test_absent_webhook_must_name_its_events(tmp_path: Path) -> None:
-    """An absent webhook without events can't say which hook on its URL to delete."""
-    path = write(tmp_path, "repos: [o/r]\nwebhooks:\n  - {url: https://h, absent: true}\n")
-
-    with pytest.raises(ConfigError, match=r"must list the events.*\['\*'\]"):
-        load_config(path)
-
-
-@pytest.mark.parametrize("flag", ["", ", absent: true"])
-def test_webhook_events_must_not_be_empty(tmp_path: Path, flag: str) -> None:
-    """An entry with no events overlaps no hook, so it could neither match nor delete one."""
-    path = write(tmp_path, f"repos: [o/r]\nwebhooks:\n  - {{url: https://h, events: []{flag}}}\n")
-
-    with pytest.raises(ConfigError, match="at least 1 item"):
-        load_config(path)
-
-
-def test_malformed_webhook_events_get_the_schema_error(tmp_path: Path) -> None:
-    """A non-list ``events`` is reported as a type error, not as a duplicate of a default entry."""
-    path = write(
-        tmp_path,
-        "repos: [o/r]\nwebhooks:\n  - {url: https://h}\n  - {url: https://h, events: issues}\n",
-    )
-
     with pytest.raises(ConfigError, match="valid list") as excinfo:
-        load_config(path)
+        load_config(malformed)
     assert "more than once" not in str(excinfo.value)
 
-
-def test_extends_merges_webhooks_by_url_and_overlapping_events(tmp_path: Path) -> None:
-    """A child hook replaces the base hook its events overlap and keeps a disjoint one."""
-    write(
+    # Extends replaces overlapping base hooks and preserves disjoint ones; '*' collapses both.
+    _write(
         tmp_path,
-        "webhooks:\n  - {url: https://h, events: [push]}\n  - {url: https://h, events: [issues]}\n",
+        "webhooks: [{url: https://h, events: [push]}, {url: https://h, events: [issues]}]\n",
         name="base.yml",
     )
-    config = load_config(
-        write(
+    merged = load_config(
+        _write(
             tmp_path,
             "extends: base.yml\nrepos: [o/r]\n"
-            "webhooks:\n  - {url: https://h, events: [push, pull_request], active: false}\n",
+            "webhooks: [{url: https://h, events: [push, pull_request], active: false}]\n",
+            name="merged.yaml",
         )
     )
-
-    assert [(hook.events, hook.active) for hook in config.webhooks or []] == [
+    assert [(h.events, h.active) for h in merged.webhooks or []] == [
         (["push", "pull_request"], False),
         (["issues"], True),
     ]
 
-
-@pytest.mark.parametrize("absent_events", ['["*"]', "[push, issues]"])
-def test_extends_rejects_restoring_part_of_an_inherited_absent(
-    tmp_path: Path, absent_events: str
-) -> None:
-    """Deleting every listed hook and also keeping one of them is a contradiction, not a merge."""
-    write(tmp_path, "webhooks:\n  - {url: https://h, events: [push]}\n", name="grand.yaml")
-    write(
-        tmp_path,
-        f"extends: grand.yaml\nwebhooks:\n  - {{url: https://h, events: {absent_events}, "
-        "absent: true}\n",
-        name="parent.yaml",
-    )
-    child = write(
-        tmp_path,
-        "extends: parent.yaml\nrepos: [o/r]\nwebhooks:\n  - {url: https://h, events: [push]}\n",
-    )
-
-    with pytest.raises(ConfigError, match=r"restores only part of an inherited absent"):
-        load_config(child)
-
-
-@pytest.mark.parametrize("restored", ['["*"]', "[push, issues]", "[push, issues, release]"])
-def test_extends_allows_restoring_all_of_an_inherited_absent(tmp_path: Path, restored: str) -> None:
-    """A child whose events cover the inherited absent entry's replaces it whole."""
-    write(
-        tmp_path,
-        "webhooks:\n  - {url: https://h, events: [push, issues], absent: true}\n",
-        name="base.yml",
-    )
-    config = load_config(
-        write(
+    collapsed = load_config(
+        _write(
             tmp_path,
             "extends: base.yml\nrepos: [o/r]\n"
-            f"webhooks:\n  - {{url: https://h, events: {restored}}}\n",
+            "webhooks: [{url: https://h, events: ['*'], active: false}]\n",
+            name="collapsed.yaml",
         )
     )
+    assert [(h.events, h.active) for h in collapsed.webhooks or []] == [(["*"], False)]
 
-    assert [hook.absent for hook in config.webhooks or []] == [False]
 
-
-@pytest.mark.parametrize(
-    ("section", "first", "second"),
-    [
-        ("labels", "{name: Bug}", "{name: bug, absent: true}"),
-        (
-            "autolinks",
-            "{key_prefix: T-, url_template: 'https://x/<num>'}",
-            "{key_prefix: T-, absent: true}",
-        ),
-        ("rulesets", "{name: main}", "{name: main, absent: true}"),
-    ],
-)
-def test_per_item_sections_reject_an_item_listed_twice(
-    tmp_path: Path, section: str, first: str, second: str
-) -> None:
-    """Present and absent entries for one item would undo each other on every apply."""
-    path = write(tmp_path, f"repos: [o/r]\n{section}:\n  - {first}\n  - {second}\n")
-
-    with pytest.raises(ConfigError, match="more than once"):
+@pytest.mark.parametrize("second", ["[push, issues]", "['*']"], ids=["overlap", "wildcard"])
+def test_webhooks_overlapping_events_rejected(tmp_path: Path, second: str) -> None:
+    """Two webhooks on one URL with overlapping events are rejected."""
+    path = _write(
+        tmp_path,
+        "repos: [o/r]\nwebhooks:\n"
+        f"  - {{url: https://h, events: [push]}}\n  - {{url: https://h, events: {second}}}\n",
+    )
+    with pytest.raises(ConfigError, match="more than once with overlapping events"):
         load_config(path)
 
 
-@pytest.mark.parametrize("section", ["labels", "autolinks", "rulesets"])
-def test_per_item_sections_default_to_add_only(section: str) -> None:
-    """Unlisted labels, autolinks and rulesets are left alone unless the mode says otherwise."""
-    assert getattr(SharedConfig(), f"{section}_mode") == "add-only"
-
-
-def test_absent_ruleset_ignores_its_other_fields() -> None:
-    """An absent ruleset keeps only its name, warning about the fields it ignores."""
-    with pytest.warns(UserWarning, match=r"\['rules'\] is ignored"):
-        ruleset = Ruleset.model_validate(
-            {"name": "old", "absent": True, "rules": [{"type": "deletion"}]}
-        )
-
-    assert ruleset.rules == []
+_WEBHOOK_RESTORE_CASES: dict[str, tuple[str, str, str | None]] = {
+    "partial-from-wildcard": ('["*"]', "[push]", "restores only part"),
+    "partial-from-list": ("[push, issues]", "[push]", "restores only part"),
+    "full-via-wildcard": ("[push, issues]", '["*"]', None),
+    "full-exact": ("[push, issues]", "[push, issues]", None),
+    "full-superset": ("[push, issues]", "[push, issues, release]", None),
+}
 
 
 @pytest.mark.parametrize(
-    ("section", "present", "child_absent"),
-    [
-        ("labels", "{name: Bug, color: ffffff}", "{name: bug, absent: true}"),
-        (
-            "autolinks",
-            "{key_prefix: T-, url_template: 'https://x/<num>'}",
-            "{key_prefix: T-, absent: true}",
-        ),
-        ("rulesets", "{name: main}", "{name: main, absent: true}"),
-    ],
-    ids=["labels", "autolinks", "rulesets"],
+    ("absent_events", "child_events", "error_match"),
+    _WEBHOOK_RESTORE_CASES.values(),
+    ids=_WEBHOOK_RESTORE_CASES,
 )
-def test_child_can_retire_an_inherited_item(
-    tmp_path: Path, section: str, present: str, child_absent: str
+def test_extends_webhook_restore_of_inherited_absent(
+    tmp_path: Path, absent_events: str, child_events: str, error_match: str | None
 ) -> None:
-    """A child's ``absent`` entry replaces the base's item with the same key."""
-    write(tmp_path, f"{section}:\n  - {present}\n", name="base.yml")
+    """Restoring only part of an inherited absent webhook is rejected; full restore replaces it."""
+    _write(
+        tmp_path,
+        f"webhooks: [{{url: https://h, events: {absent_events}, absent: true}}]\n",
+        name="base.yml",
+    )
+    child = _write(
+        tmp_path,
+        "extends: base.yml\nrepos: [o/r]\n"
+        f"webhooks: [{{url: https://h, events: {child_events}}}]\n",
+    )
+    if error_match is None:
+        config = load_config(child)
+        assert [hook.absent for hook in config.webhooks or []] == [False]
+    else:
+        with pytest.raises(ConfigError, match=error_match):
+            load_config(child)
 
-    config = load_config(
-        write(tmp_path, f"extends: base.yml\nrepos: [o/r]\n{section}:\n  - {child_absent}\n")
+
+_DUPLICATE_CASES: dict[str, tuple[str, str]] = {
+    "collaborators-case": (
+        "collaborators: [{username: alice, permission: admin}, {username: Alice}]\n",
+        "more than once",
+    ),
+    "teams-case": ("teams: [{slug: core, permission: admin}, {slug: Core}]\n", "more than once"),
+    "deploy-keys-comment": (
+        (
+            "deploy_keys:\n"
+            "  - {title: reader, key: ssh-ed25519 AAAA one}\n"
+            "  - {title: writer, key: ssh-ed25519 AAAA two}\n"
+        ),
+        r"deploy_keys lists \['reader', 'writer'\]",
+    ),
+    "secrets-case": ("secrets: [{name: D, value: x}, {name: d, absent: true}]\n", "more than once"),
+    "variables-case": ("variables: [{name: V, value: a}, {name: v, value: b}]\n", "more than once"),
+    "webhooks": (
+        "webhooks: [{url: https://h}, {url: https://h, events: [push], absent: true}]\n",
+        "more than once",
+    ),
+    "labels-case": ("labels: [{name: Bug}, {name: bug, absent: true}]\n", "more than once"),
+    "autolinks": (
+        (
+            "autolinks:\n"
+            "  - {key_prefix: T-, url_template: 'https://x/<num>'}\n"
+            "  - {key_prefix: T-, absent: true}\n"
+        ),
+        "more than once",
+    ),
+    "rulesets": ("rulesets: [{name: main}, {name: main, absent: true}]\n", "more than once"),
+    "environments-case": ("environments: [{name: Prod}, {name: prod}]\n", "more than once"),
+    "environment-secrets": (
+        (
+            "environments:\n  - name: prod\n"
+            "    secrets: [{name: D, value: x}, {name: D, absent: true}]\n"
+        ),
+        "more than once",
+    ),
+}
+
+
+@pytest.mark.parametrize(("entries", "match"), _DUPLICATE_CASES.values(), ids=_DUPLICATE_CASES)
+def test_duplicate_entries_rejected_standalone_and_via_extends(
+    tmp_path: Path, entries: str, match: str
+) -> None:
+    """Duplicate items in any unique section fail both standalone and inherited via extends."""
+    with pytest.raises(ConfigError, match=match):
+        load_config(_write(tmp_path, f"repos: [o/r]\n{entries}", name="solo.yaml"))
+
+    _write(tmp_path, entries, name="base.yml")
+    with pytest.raises(ConfigError, match=match):
+        load_config(_write(tmp_path, "extends: base.yml\nrepos: [o/r]\n", name="child.yaml"))
+
+
+_MERGE_DUP_CASES: dict[str, tuple[str, str, str]] = {
+    "base-dup-with-child": (
+        "secrets: [{name: D, value: x}, {name: D, absent: true}]\n",
+        "secrets: [{name: Z, value: z}]\n",
+        r"name \['D'\] listed more than once",
+    ),
+    "child-dup-on-merge": (
+        "collaborators: [{username: zed, permission: pull}]\n",
+        "collaborators: [{username: Alice, permission: pull}, {username: alice}]\n",
+        "more than once",
+    ),
+    "base-team-dup-on-merge": (
+        "teams: [{slug: Alpha, permission: pull}, {slug: alpha, permission: admin}]\n",
+        "teams: [{slug: zed, permission: pull}]\n",
+        "more than once",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("base", "child", "match"), _MERGE_DUP_CASES.values(), ids=_MERGE_DUP_CASES
+)
+def test_merge_does_not_collapse_duplicates(
+    tmp_path: Path, base: str, child: str, match: str
+) -> None:
+    """Merging two lists must reject duplicates on either side instead of silently picking one."""
+    _write(tmp_path, base, name="base.yml")
+    with pytest.raises(ConfigError, match=match):
+        load_config(_write(tmp_path, f"extends: base.yml\nrepos: [o/r]\n{child}"))
+
+
+# ---------------------------------------------------------------------------
+# Fleet loading & discovery
+# ---------------------------------------------------------------------------
+
+
+def test_load_fleet_and_helpers(tmp_path: Path) -> None:
+    """Fleet discovery loads repo configs, skips bases/boards/non-YAML, and exposes helpers."""
+    _write(tmp_path, "settings: {has_wiki: false}\n", name="base.yml")
+    _write(
+        tmp_path,
+        "extends: base.yml\nrepos: [o/a]\n"
+        "secrets: [{name: S, value_from_env: SECRET_ENV}]\n"
+        "variables: [{name: V, value_from_env: VAR_ENV}]\n",
+        name="a.yaml",
+    )
+    # Extending an applied file takes its settings, not its repos.
+    _write(tmp_path, "extends: a.yaml\nrepos: [o/b]\n", name="b.yml")
+    _write(tmp_path, _VALID_BOARD, name="projects.yml")
+    _write(tmp_path, "repos: [o/ignored]\n", name="notes.txt")
+
+    fleet = load_fleet(tmp_path)
+    assert [(item.path.name, item.config.repos) for item in fleet] == [
+        ("a.yaml", ["o/a"]),
+        ("b.yml", ["o/b"]),
+    ]
+    assert fleet[0].config.settings is not None
+    assert fleet[0].config.settings.has_wiki is False
+    assert fleet[1].config.settings is not None
+    assert fleet[1].config.settings.has_wiki is False
+
+    assert fleet_repos(tmp_path) == ["o/a", "o/b"]
+    assert fleet_repo_names(tmp_path) == ["a", "b"]
+    assert fleet_env_sources(tmp_path) == {"SECRET_ENV", "VAR_ENV"}
+    assert fleet_variable_env_sources(tmp_path) == {"VAR_ENV"}
+
+
+_FLEET_ERRORS: dict[str, tuple[dict[str, str], str]] = {
+    "empty-dir": ({}, "declares repos"),
+    "only-bases": ({"base.yml": "settings: {has_wiki: false}\n"}, "declares repos"),
+    "repo-in-two-files": (
+        {"a.yml": "repos: [o/x]\n", "b.yml": "repos: [o/x]\n"},
+        r"o/x is listed in both .*a\.yml and .*b\.yml",
+    ),
+    "repo-case-duplicate": (
+        {"a.yml": "repos: [Owner/Repo]\n", "b.yml": "repos: [owner/repo]\n"},
+        r"owner/repo is listed in both .*a\.yml and .*b\.yml",
+    ),
+    "repo-twice": ({"a.yml": "repos: [o/x, o/x]\n"}, r"o/x is listed twice in .*a\.yml"),
+    "broken-yaml": ({"a.yml": "repos: [o/a]\n", "broken.yml": "repos: [o/b\n"}, r"broken\.yml"),
+    "orphan-file": (
+        {"a.yml": "repos: [o/a]\n", "new.yml": "repo: [o/b]\n"},
+        r"new\.yml declares no repos:, no applied config",
+    ),
+    "inherits-without-repos": (
+        {
+            "fleet.yml": "repos: [o/a]\n",
+            "hardening.yml": "extends: fleet.yml\nsettings: {has_wiki: false}\n",
+        },
+        r"hardening\.yml declares no repos:",
+    ),
+    "invalid-board": (
+        {"a.yml": "repos: [o/a]\n", "projects.yml": _VALID_BOARD.replace("fields:", "fieldz:")},
+        r"fieldz",
+    ),
+    "commented-repos": ({"a.yml": "repos: [o/a]\n", "b.yml": "repos:\n#  - o/b\n"}, r"b\.yml"),
+}
+
+
+@pytest.mark.parametrize(("files", "match"), _FLEET_ERRORS.values(), ids=_FLEET_ERRORS)
+def test_load_fleet_errors(tmp_path: Path, files: dict[str, str], match: str) -> None:
+    """Fleet loading rejects missing repos, duplicate repos, broken files, and orphans."""
+    for name, text in files.items():
+        _write(tmp_path, text, name=name)
+    with pytest.raises(ConfigError, match=match):
+        load_fleet(tmp_path)
+
+
+def test_fleet_missing_dir_and_multi_owner_names(tmp_path: Path) -> None:
+    """Missing config dirs and multi-owner fleets for bare names raise ConfigError."""
+    with pytest.raises(ConfigError, match="cannot read config directory"):
+        load_fleet(tmp_path / "nope")
+    with pytest.raises(ConfigError, match="declares repos"):
+        fleet_repos(tmp_path)
+
+    _write(tmp_path, "repos: [alice/svc]\n", name="a.yml")
+    _write(tmp_path, "repos: [bob/svc]\n", name="b.yml")
+    with pytest.raises(ConfigError, match="single-owner fleet"):
+        fleet_repo_names(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Projects v2 board config
+# ---------------------------------------------------------------------------
+
+
+def test_projects_config_valid_and_labels(tmp_path: Path) -> None:
+    """Number-addressed and title-addressed board configs load with expected defaults and labels."""
+    by_num = load_projects_config(_write(tmp_path, _VALID_BOARD, name="num.yml"))
+    assert (by_num.owner, by_num.owner_type, by_num.title, by_num.label) == (
+        "nivintw",
+        "user",
+        None,
+        "nivintw/#2",
+    )
+    assert [f.name for f in by_num.fields] == ["Status", "Target"]
+    assert by_num.fields[0].options is not None
+    assert by_num.fields[0].options[1].description == "Completed"
+
+    by_title = load_projects_config(
+        _write(
+            tmp_path,
+            "owner: nivintw\ntitle: ' Fleet Roadmap '\nfields: [{name: Target, data_type: date}]\n",
+            name="title.yml",
+        )
+    )
+    assert (by_title.number, by_title.title, by_title.label) == (
+        None,
+        "Fleet Roadmap",
+        "nivintw/'Fleet Roadmap'",
     )
 
-    [item] = getattr(config, section)
-    assert item.absent
+
+_PROJECTS_ERRORS: dict[str, tuple[type[BaseModel], dict[str, Any], str]] = {
+    "blank-option": (ProjectFieldOption, {"name": "  "}, "option 'name'"),
+    "blank-field": (ProjectField, {"name": "  ", "data_type": "date"}, "field 'name'"),
+    "single-select-no-options": (
+        ProjectField,
+        {"name": "Status", "data_type": "single_select"},
+        "non-empty 'options'",
+    ),
+    "non-single-select-with-options": (
+        ProjectField,
+        {"name": "T", "data_type": "date", "options": [{"name": "x"}]},
+        "only valid",
+    ),
+    "duplicate-options": (
+        ProjectField,
+        {"name": "S", "data_type": "single_select", "options": [{"name": "A"}] * 2},
+        "duplicate option",
+    ),
+    "bad-color": (
+        ProjectField,
+        {"name": "S", "data_type": "single_select", "options": [{"name": "A", "color": "MAUVE"}]},
+        "color",
+    ),
+    "duplicate-fields": (
+        ProjectsConfig,
+        {"owner": "nivintw", "number": 2, "fields": _DATE_FIELD * 2},
+        "duplicate field",
+    ),
+    "invalid-owner": (
+        ProjectsConfig,
+        {"owner": "not/valid", "number": 2, "fields": _DATE_FIELD},
+        "not a valid GitHub owner",
+    ),
+    "neither-addr": (
+        ProjectsConfig,
+        {"owner": "nivintw", "fields": _DATE_FIELD},
+        "exactly one of 'number'",
+    ),
+    "both-addrs": (
+        ProjectsConfig,
+        {"owner": "nivintw", "number": 2, "title": "R", "fields": _DATE_FIELD},
+        "exactly one of 'number'",
+    ),
+    "blank-title": (
+        ProjectsConfig,
+        {"owner": "nivintw", "title": "  ", "fields": _DATE_FIELD},
+        "'title' must be non-empty",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "payload", "match"), _PROJECTS_ERRORS.values(), ids=_PROJECTS_ERRORS
+)
+def test_projects_config_validation_errors(
+    model: type[BaseModel], payload: dict[str, Any], match: str
+) -> None:
+    """Invalid board, field, and option schemas raise ValidationError."""
+    with pytest.raises(ValidationError, match=match):
+        model.model_validate(payload)
+
+
+def test_load_projects_config_errors(tmp_path: Path) -> None:
+    """Missing files and schema errors surface as ConfigError."""
+    with pytest.raises(ConfigError, match="cannot read config file"):
+        load_projects_config(tmp_path / "nope.yaml")
+
+    bad = _write(tmp_path, "owner: nivintw\nnumber: 2\nfields: []\n", name="bad.yml")
+    with pytest.raises(ConfigError, match="invalid projects configuration"):
+        load_projects_config(bad)
+
+
+# ---------------------------------------------------------------------------
+# Ruleset schema & API translation
+# ---------------------------------------------------------------------------
+
+_RULE_API_CASES: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None]] = {
+    "simple": ("required_linear_history", None, None),
+    "pattern-unnamed": (
+        "branch_name_pattern",
+        {"operator": "starts_with", "pattern": "rel/"},
+        {"operator": "starts_with", "pattern": "rel/", "negate": False},
+    ),
+    "pattern-named": (
+        "commit_message_pattern",
+        {"operator": "regex", "pattern": "x", "name": "n"},
+        {"operator": "regex", "pattern": "x", "name": "n", "negate": False},
+    ),
+    "update": ("update", None, {"update_allows_fetch_and_merge": False}),
+    "pull-request": (
+        "pull_request",
+        {"required_approving_review_count": 2, "allowed_merge_methods": ["squash"]},
+        {
+            "required_approving_review_count": 2,
+            "require_code_owner_review": False,
+            "allowed_merge_methods": ["squash"],
+        },
+    ),
+    "status-checks-coercion": (
+        "required_status_checks",
+        {"required_status_checks": ["ci", {"context": "lint", "integration_id": 7}]},
+        {"required_status_checks": [{"context": "ci"}, {"context": "lint", "integration_id": 7}]},
+    ),
+    "required-deployments": (
+        "required_deployments",
+        {"required_deployment_environments": ["prod"]},
+        {"required_deployment_environments": ["prod"]},
+    ),
+    "merge-queue": (
+        "merge_queue",
+        {"merge_method": "SQUASH"},
+        {"merge_method": "SQUASH", "grouping_strategy": "ALLGREEN"},
+    ),
+    "file-path": (
+        "file_path_restriction",
+        {"restricted_file_paths": ["secrets/*"]},
+        {"restricted_file_paths": ["secrets/*"]},
+    ),
+    "max-path-len": (
+        "max_file_path_length",
+        {"max_file_path_length": 200},
+        {"max_file_path_length": 200},
+    ),
+    "file-ext": (
+        "file_extension_restriction",
+        {"restricted_file_extensions": [".exe"]},
+        {"restricted_file_extensions": [".exe"]},
+    ),
+    "max-file-size": ("max_file_size", {"max_file_size": 100}, {"max_file_size": 100}),
+    "workflows": (
+        "workflows",
+        {
+            "workflows": [
+                {"repository_id": 1, "path": "ci.yml"},
+                {"repository_id": 2, "path": "r.yml", "ref": "refs/heads/main", "sha": "abc"},
+            ]
+        },
+        {
+            "workflows": [
+                {"repository_id": 1, "path": "ci.yml"},
+                {"repository_id": 2, "path": "r.yml", "ref": "refs/heads/main", "sha": "abc"},
+            ]
+        },
+    ),
+    "code-scanning": (
+        "code_scanning",
+        {"code_scanning_tools": [{"tool": "CodeQL"}]},
+        {
+            "code_scanning_tools": [
+                {
+                    "tool": "CodeQL",
+                    "security_alerts_threshold": "high_or_higher",
+                    "alerts_threshold": "errors",
+                }
+            ]
+        },
+    ),
+    "copilot-review": (
+        "copilot_code_review",
+        {"review_on_push": True, "review_draft_pull_requests": True},
+        {"review_on_push": True, "review_draft_pull_requests": True},
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("rule_type", "params", "expected_params"),
+    _RULE_API_CASES.values(),
+    ids=_RULE_API_CASES,
+)
+def test_rule_to_api(
+    rule_type: str, params: dict[str, Any] | None, expected_params: dict[str, Any] | None
+) -> None:
+    """Every rule variant validates via the Rule union and renders its API payload."""
+    raw: dict[str, Any] = {"type": rule_type}
+    if params is not None:
+        raw["parameters"] = params
+    rule = _RULE.validate_python(raw)
+    body = rule.to_api()
+    assert body["type"] == rule_type
+    if expected_params is None:
+        assert "parameters" not in body
+    else:
+        for key, value in expected_params.items():
+            assert body["parameters"][key] == value
+        if rule_type == "branch_name_pattern":
+            assert "name" not in body["parameters"]
+    if rule_type == "copilot_code_review":
+        assert isinstance(rule, CopilotCodeReviewRule)
+
+
+@pytest.mark.parametrize(
+    "rule_type",
+    [
+        "update",
+        "pull_request",
+        "required_status_checks",
+        "required_deployments",
+        "merge_queue",
+        "file_path_restriction",
+        "file_extension_restriction",
+        "workflows",
+        "code_scanning",
+        "copilot_code_review",
+    ],
+)
+def test_rule_with_all_defaults_may_omit_parameters(rule_type: str) -> None:
+    """Omitting ``parameters`` renders default parameters whenever every field has a default."""
+    assert "parameters" in _RULE.validate_python({"type": rule_type}).to_api()
+
+
+@pytest.mark.parametrize(
+    ("rule_type", "field", "value"),
+    [
+        ("branch_name_pattern", "pattern", "rel/"),
+        ("update", "update_allows_fetch_and_merge", True),
+        ("pull_request", "required_approving_review_count", 1),
+        ("required_status_checks", "required_status_checks", ["ci"]),
+        ("required_deployments", "required_deployment_environments", ["prod"]),
+        ("merge_queue", "merge_method", "SQUASH"),
+        ("file_path_restriction", "restricted_file_paths", ["a"]),
+        ("max_file_path_length", "max_file_path_length", 200),
+        ("file_extension_restriction", "restricted_file_extensions", [".exe"]),
+        ("max_file_size", "max_file_size", 100),
+        ("workflows", "workflows", []),
+        ("code_scanning", "code_scanning_tools", []),
+        ("copilot_code_review", "review_on_push", True),
+    ],
+)
+def test_flat_rule_field_rejected(rule_type: str, field: str, value: object) -> None:
+    """A field outside ``parameters`` is a load error so it cannot be silently ignored."""
+    with pytest.raises(ValidationError, match=field):
+        _RULE.validate_python({"type": rule_type, field: value})
+
+
+_RULE_ERRORS: dict[str, tuple[dict[str, Any], str]] = {
+    "wrong-status-checks-key": (
+        {"type": "required_status_checks", "parameters": {"required_checks": ["ci"]}},
+        "required_checks",
+    ),
+    "non-list-status-checks": (
+        {"type": "required_status_checks", "parameters": {"required_status_checks": "ci"}},
+        "required_status_checks",
+    ),
+    "missing-pattern-params": ({"type": "branch_name_pattern"}, "parameters"),
+    "missing-path-len-params": ({"type": "max_file_path_length"}, "parameters"),
+    "missing-file-size-params": ({"type": "max_file_size"}, "parameters"),
+    "extra-params": ({"type": "deletion", "parameters": {}}, "parameters"),
+    "unknown-rule-type": ({"type": "made_up_rule"}, "made_up_rule"),
+}
+
+
+@pytest.mark.parametrize(("raw", "match"), _RULE_ERRORS.values(), ids=_RULE_ERRORS)
+def test_rule_validation_errors(raw: dict[str, Any], match: str) -> None:
+    """Missing/extra parameters, wrong parameter keys, and unknown rule types are rejected."""
+    with pytest.raises(ValidationError, match=match):
+        _RULE.validate_python(raw)
+
+
+def test_bypass_actor_rendering_and_resolution() -> None:
+    """Bypass actors render actor_id directly or resolve actor_slug via the supplied callback."""
+    assert BypassActor(actor_type="OrganizationAdmin").to_api() == {
+        "actor_type": "OrganizationAdmin",
+        "bypass_mode": "always",
+    }
+    assert BypassActor(actor_type="OrganizationAdmin", actor_id=1).actor_id == 1
+    assert BypassActor(actor_type="DeployKey").to_api() == {
+        "actor_type": "DeployKey",
+        "bypass_mode": "always",
+    }
+    assert BypassActor(actor_type="RepositoryRole", actor_slug="Security Team Lead").actor_slug == (
+        "Security Team Lead"
+    )
+
+    def fail_resolver(_actor_type: str, _slug: str) -> int:  # pragma: no cover
+        msg = "resolver must not be called for a literal actor_id"
+        raise AssertionError(msg)
+
+    assert BypassActor(actor_type="Team", actor_id=5, bypass_mode="pull_request").to_api(
+        fail_resolver
+    ) == {"actor_type": "Team", "bypass_mode": "pull_request", "actor_id": 5}
+
+    calls: list[tuple[str, str]] = []
+
+    def resolve(actor_type: str, slug: str) -> int:
+        calls.append((actor_type, slug))
+        return 42
+
+    slug_actor = BypassActor(actor_type="Integration", actor_slug="my-ci-app")
+    assert slug_actor.to_api(resolve) == {
+        "actor_type": "Integration",
+        "bypass_mode": "always",
+        "actor_id": 42,
+    }
+    assert calls == [("Integration", "my-ci-app")]
+
+    with pytest.raises(ValueError, match="needs a resolver"):
+        slug_actor.to_api()
+
+
+_BYPASS_ERRORS: dict[str, tuple[dict[str, Any], str]] = {
+    "dk-id": ({"actor_type": "DeployKey", "actor_id": 5}, "'DeployKey'"),
+    "dk-slug": ({"actor_type": "DeployKey", "actor_slug": "k"}, "'DeployKey'"),
+    "org-admin-slug": (
+        {"actor_type": "OrganizationAdmin", "actor_slug": "a"},
+        "'OrganizationAdmin'",
+    ),
+    **{
+        f"{a.lower()}-neither": ({"actor_type": a}, "requires exactly one")
+        for a in ("Integration", "RepositoryRole", "Team")
+    },
+    **{
+        f"{a.lower()}-both": (
+            {"actor_type": a, "actor_id": 5, "actor_slug": "x"},
+            "requires exactly one",
+        )
+        for a in ("Integration", "RepositoryRole", "Team")
+    },
+    "slug-empty": ({"actor_type": "Team", "actor_slug": ""}, "must not be empty"),
+    "slug-blank": ({"actor_type": "Team", "actor_slug": "   "}, "must not be empty"),
+    "slug-traversal": (
+        {"actor_type": "Team", "actor_slug": "../other/teams/admins"},
+        "must not contain",
+    ),
+    "slug-lf": ({"actor_type": "Team", "actor_slug": "a\nb"}, "must not contain"),
+    "slug-cr": ({"actor_type": "Team", "actor_slug": "a\rb"}, "must not contain"),
+    "slug-slash": ({"actor_type": "Team", "actor_slug": "org/team"}, "must not contain"),
+    "slug-dot": ({"actor_type": "Team", "actor_slug": "."}, "must not be"),
+    "slug-dotdot": ({"actor_type": "Team", "actor_slug": ".."}, "must not be"),
+}
+
+
+@pytest.mark.parametrize(("payload", "match"), _BYPASS_ERRORS.values(), ids=_BYPASS_ERRORS)
+def test_bypass_actor_validation_errors(payload: dict[str, Any], match: str) -> None:
+    """Invalid bypass-actor type/id/slug combinations and unsafe slugs are rejected."""
+    with pytest.raises(ValidationError, match=match):
+        BypassActor.model_validate(payload)
+
+
+def test_ruleset_to_api_branch_and_push() -> None:
+    """Branch and push rulesets render complete API bodies with target-appropriate conditions."""
+    assert Conditions().to_api() == {"ref_name": {"include": [], "exclude": []}}
+
+    branch = Ruleset.model_validate(
+        {
+            "name": "main",
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "bypass_actors": [{"actor_type": "OrganizationAdmin"}],
+            "rules": [{"type": "non_fast_forward"}],
+        }
+    )
+    assert branch.to_api() == {
+        "name": "main",
+        "target": "branch",
+        "enforcement": "active",
+        "bypass_actors": [{"actor_type": "OrganizationAdmin", "bypass_mode": "always"}],
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "rules": [{"type": "non_fast_forward"}],
+    }
+
+    push = Ruleset.model_validate(
+        {
+            "name": "no-binaries",
+            "target": "push",
+            "rules": [
+                {
+                    "type": "file_extension_restriction",
+                    "parameters": {"restricted_file_extensions": [".exe"]},
+                }
+            ],
+        }
+    )
+    assert push.to_api() == {
+        "name": "no-binaries",
+        "target": "push",
+        "enforcement": "active",
+        "bypass_actors": [],
+        "conditions": {},
+        "rules": [
+            {
+                "type": "file_extension_restriction",
+                "parameters": {"restricted_file_extensions": [".exe"]},
+            }
+        ],
+    }
+
+
+_TARGET_ERRORS: dict[str, tuple[dict[str, Any], str]] = {
+    "push-rule-on-branch": (
+        {
+            "name": "b",
+            "target": "branch",
+            "rules": [{"type": "max_file_size", "parameters": {"max_file_size": 100}}],
+        },
+        "require 'target: push'",
+    ),
+    "branch-rule-on-push": (
+        {"name": "b", "target": "push", "rules": [{"type": "non_fast_forward"}]},
+        "require a branch/tag target",
+    ),
+    "push-with-ref-name": (
+        {
+            "name": "b",
+            "target": "push",
+            "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
+            "rules": [{"type": "max_file_size", "parameters": {"max_file_size": 100}}],
+        },
+        r"must not set 'conditions\.ref_name'",
+    ),
+}
+
+
+@pytest.mark.parametrize(("payload", "match"), _TARGET_ERRORS.values(), ids=_TARGET_ERRORS)
+def test_ruleset_target_partition_errors(payload: dict[str, Any], match: str) -> None:
+    """Rulesets enforce the branch/tag vs push rule and condition partition at load."""
+    with pytest.raises(ValidationError, match=match):
+        Ruleset.model_validate(payload)
