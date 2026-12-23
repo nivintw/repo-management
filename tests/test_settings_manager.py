@@ -3,8 +3,6 @@
 
 """Tests for the settings manager."""
 
-from __future__ import annotations
-
 import typing
 
 from conftest import FakeGitHub, make_repo, make_repo_payload

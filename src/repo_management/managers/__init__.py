@@ -9,8 +9,6 @@ objects needed to bring that slice into the desired state. Managers act only whe
 config section is present; an absent section is left entirely unmanaged.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Protocol
 
 from repo_management.managers.actions import ActionsManager

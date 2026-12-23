@@ -3,8 +3,6 @@
 
 """Tests for the Actions permissions manager."""
 
-from __future__ import annotations
-
 from conftest import FakeGitHub, make_repo
 
 from repo_management.changes import Action

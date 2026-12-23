@@ -10,8 +10,6 @@ for declared collaborators who are not direct grants. In ``add-only`` mode, chec
 collaborators concurrently via point lookups without paginating all org members.
 """
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any

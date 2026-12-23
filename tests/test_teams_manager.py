@@ -3,8 +3,6 @@
 
 """Tests for the team-grants manager."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import pytest

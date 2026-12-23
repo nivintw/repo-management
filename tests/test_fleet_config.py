@@ -3,8 +3,6 @@
 
 """Tests for fleet config discovery/loading and the vault secret invariant."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

@@ -3,8 +3,6 @@
 
 """Tests for the security posture manager."""
 
-from __future__ import annotations
-
 import httpx
 import pytest
 from conftest import FakeGitHub, make_repo

@@ -12,8 +12,6 @@ tool — the same "pin the invariant so a later edit can't silently disarm it" p
 ``tests/test_renovate_global.py`` and ``tests/test_workflow_secrets.py``.
 """
 
-from __future__ import annotations
-
 import re
 from pathlib import Path
 

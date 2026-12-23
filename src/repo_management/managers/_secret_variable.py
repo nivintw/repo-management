@@ -8,8 +8,6 @@ repo-scoped (``/repos/{owner}/{repo}/actions/{secrets,variables}``) and environm
 (``/repos/{owner}/{repo}/environments/{env}/{secrets,variables}``) endpoints.
 """
 
-from __future__ import annotations
-
 import datetime as dt
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any

@@ -8,8 +8,6 @@ differs for the same normalized key content, this manager emits a DELETE (``wave
 with a replacement CREATE (``wave=1``) so the delete finishes before the recreate runs.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import WAVE_DEFAULT, WAVE_FOLLOW_UP, Action, Change

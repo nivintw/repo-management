@@ -3,8 +3,6 @@
 
 """How a mode and an empty or omitted section interact, across the access-granting managers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 import pytest

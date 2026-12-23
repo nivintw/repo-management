@@ -3,8 +3,6 @@
 
 """Tests for the GitHub Pages manager."""
 
-from __future__ import annotations
-
 import pytest
 from conftest import FakeGitHub, make_repo
 

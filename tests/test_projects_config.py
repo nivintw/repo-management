@@ -3,8 +3,6 @@
 
 """Tests for the Projects v2 board config schema and loader."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

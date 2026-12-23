@@ -11,8 +11,6 @@ runtime against the API. That conformance is deliberately out of scope for the u
 (`GraphQLClient.query` raising on `errors`) is what surfaces such a mistake at runtime.
 """
 
-from __future__ import annotations
-
 import datetime as dt
 from typing import Any
 

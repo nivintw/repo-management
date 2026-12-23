@@ -17,8 +17,6 @@ Provides a single pooled HTTP/2 client per run with:
   ``POST /user/repos`` for personal accounts).
 """
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import datetime as dt

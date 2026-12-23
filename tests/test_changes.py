@@ -3,8 +3,6 @@
 
 """Tests for the Change type and its rendering."""
 
-from __future__ import annotations
-
 import pytest
 
 from repo_management.changes import REDACTED, Action, Change

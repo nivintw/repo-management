@@ -3,8 +3,6 @@
 
 """Manager for repository settings, features, and merge options."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import WAVE_ARCHIVE, WAVE_UNARCHIVE, Action, Change

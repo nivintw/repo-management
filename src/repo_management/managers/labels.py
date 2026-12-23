@@ -3,8 +3,6 @@
 
 """Manager for repository issue/PR labels."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import Action, Change

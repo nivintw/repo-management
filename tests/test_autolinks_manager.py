@@ -3,8 +3,6 @@
 
 """Tests for the AutolinksManager."""
 
-from __future__ import annotations
-
 import pytest
 from conftest import FakeGitHub, make_repo
 from pydantic import ValidationError

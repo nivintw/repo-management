@@ -20,8 +20,6 @@ item marked ``absent: true`` is deleted in every one of these sections except ``
 whole domain untouched.
 """
 
-from __future__ import annotations
-
 import copy
 import os
 import re

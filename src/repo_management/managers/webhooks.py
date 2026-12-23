@@ -10,8 +10,6 @@ hook marked ``absent: true`` deletes the live hooks it matches, and an unlisted 
 touched.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import Action, Change

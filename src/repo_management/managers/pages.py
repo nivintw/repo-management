@@ -3,8 +3,6 @@
 
 """Manager for GitHub Pages configuration."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from repo_management.changes import WAVE_FOLLOW_UP, Action, Change

@@ -3,8 +3,6 @@
 
 """Manager for a GitHub Projects v2 board — the board itself, and its custom-field schema."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 

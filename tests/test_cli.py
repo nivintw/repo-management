@@ -3,8 +3,6 @@
 
 """Tests for the command-line interface."""
 
-from __future__ import annotations
-
 import datetime as dt
 from typing import TYPE_CHECKING, Self
 

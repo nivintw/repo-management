@@ -10,8 +10,6 @@ deletes the file if present. An unset section is unmanaged, consistent with ever
 manager.
 """
 
-from __future__ import annotations
-
 import base64
 from typing import TYPE_CHECKING
 

@@ -3,8 +3,6 @@
 
 """Contract between ``.github/renovate-global.json`` and ``scripts/refresh-binary-checksums.sh``."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 

@@ -8,8 +8,6 @@ concurrently via the fleet-wide coalesced cache on :class:`AsyncGitHubClient`, a
 every matching live ruleset's full body concurrently before diffing.
 """
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 

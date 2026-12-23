@@ -15,8 +15,6 @@ have PyYAML, so we don't import it. We only need a single scalar line, which we 
 with a regex — this is NOT a general YAML parser.
 """
 
-from __future__ import annotations
-
 import re
 import sys
 from pathlib import Path

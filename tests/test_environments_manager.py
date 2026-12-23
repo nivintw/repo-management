@@ -3,8 +3,6 @@
 
 """Tests for the deployment environments manager."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 from datetime import UTC, datetime

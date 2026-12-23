@@ -10,8 +10,6 @@ wraps the authenticated :class:`AsyncGitHubClient`, reusing its HTTP/2 pool, rat
 policy, and concurrency semaphore.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
