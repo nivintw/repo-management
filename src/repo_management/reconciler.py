@@ -14,6 +14,15 @@ concurrently on ``asyncio`` through a single shared :class:`AsyncGitHubClient`.
     warning advising removal from config (or setting ``settings.archived: false``), exiting 0.
   - When ``settings.archived: true``: skipped cleanly as in sync (archived).
   - When ``settings.archived: false``: unarchived first, then reconciled in the same apply run.
+- **Renamed and duplicate repositories:**
+  - When a config entry redirects to a different live ``full_name`` under the same owner (ignoring
+    case), its plan carries a non-blocking warning advising a config update.
+  - When a config entry redirects to a different owner (repository transfer), planning
+    short-circuits with a ``! [repo]`` diagnostic so ``apply`` never writes secrets or settings
+    across an ownership boundary.
+  - When multiple targets resolve to the same live repository (e.g. both an old name and its
+    renamed target are listed, or duplicate names differ only in case), every colliding plan
+    receives a ``! [repo]`` diagnostic so ``plan`` fails and ``apply`` skips all of them.
 - **Wave ordering:** writes within a plan run concurrently per ``wave`` in ascending order,
   and ``WAVE_ARCHIVE`` is skipped if any earlier write in that repository failed.
 """
@@ -21,7 +30,7 @@ concurrently on ``asyncio`` through a single shared :class:`AsyncGitHubClient`.
 import asyncio
 import traceback
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx
 
@@ -123,6 +132,7 @@ class Plan:
     changes: list[Change] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     note: str | None = None
+    skipped: bool = False
 
     @property
     def actionable(self) -> list[Change]:
@@ -195,11 +205,18 @@ async def plan_repo(
     return [change for group in grouped for change in group]
 
 
+class _PlannedTarget(NamedTuple):
+    canonical_name: str
+    is_live: bool
+    plan: Plan
+
+
 async def plan_repos(
     client: AsyncGitHubClient,
     targets: Sequence[tuple[str, SharedConfig]],
     *,
     force_secrets: bool = False,
+    known_repos: Iterable[str] | None = None,
 ) -> list[Plan]:
     """Plan every ``(repo, settings)`` target concurrently, returning plans in target order."""
     read_timestamps = not force_secrets and any(
@@ -209,42 +226,127 @@ async def plan_repos(
     )
     source_secrets = await source_secret_timestamps(client) if read_timestamps else {}
 
-    async def plan_one(target: tuple[str, SharedConfig]) -> Plan:
+    async def plan_one(target: tuple[str, SharedConfig]) -> _PlannedTarget:
         name, desired = target
         try:
             repo = await client.get_repo(name)
         except FLEET_FATAL:
             raise
         except NotFoundError:
-            return _plan_missing_repo(
-                client,
+            return _PlannedTarget(
                 name,
-                desired,
+                is_live=False,
+                plan=_plan_missing_repo(
+                    client,
+                    name,
+                    desired,
+                    force_secrets=force_secrets,
+                    source_secrets=source_secrets,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - one repo's read failure becomes a diagnostic
+            return _PlannedTarget(
+                name,
+                is_live=False,
+                plan=Plan(name, [Change.diagnostic("repo", "plan", describe_failure(exc))]),
+            )
+
+        configured_owner = name.split("/", 1)[0]
+        if repo.owner.casefold() != configured_owner.casefold():
+            return _PlannedTarget(
+                repo.full_name,
+                is_live=True,
+                plan=Plan(
+                    name,
+                    [
+                        Change.diagnostic(
+                            "repo",
+                            name,
+                            f"transferred to a different owner ({repo.full_name}) — update or "
+                            "remove it from config",
+                        )
+                    ],
+                ),
+            )
+
+        if repo.archived:
+            plan = await _plan_archived_repo(
+                client,
+                target,
+                repo,
                 force_secrets=force_secrets,
                 source_secrets=source_secrets,
             )
-        except Exception as exc:  # noqa: BLE001 - one repo's read failure becomes a diagnostic
-            return Plan(name, [Change.diagnostic("repo", "plan", describe_failure(exc))])
-
-        if repo.archived:
-            return await _plan_archived_repo(
+        else:
+            changes = await plan_repo(
                 client,
                 repo,
                 desired,
                 force_secrets=force_secrets,
                 source_secrets=source_secrets,
             )
+            plan = Plan(name, changes)
 
-        changes = await plan_repo(
-            client,
-            repo,
-            desired,
-            force_secrets=force_secrets,
-            source_secrets=source_secrets,
+        return _PlannedTarget(repo.full_name, is_live=True, plan=plan)
+
+    planned = await _gather_fail_fast(plan_one(target) for target in targets)
+    _annotate_renames_and_duplicates(planned, known_repos)
+    return [item.plan for item in planned]
+
+
+def _annotate_renames_and_duplicates(
+    planned: Sequence[_PlannedTarget],
+    known_repos: Iterable[str] | None = None,
+) -> None:
+    """Warn on single same-owner renames; flag every plan colliding on the same repository."""
+    known_by_key = {repo.casefold(): repo for repo in known_repos or ()}
+    groups: dict[str, list[_PlannedTarget]] = {}
+    for item in planned:
+        groups.setdefault(item.canonical_name.casefold(), []).append(item)
+
+    for key, group in groups.items():
+        canonical_name = next(
+            (item.canonical_name for item in group if item.is_live),
+            group[0].canonical_name,
         )
-        return Plan(name, changes)
+        if len(group) > 1:
+            for index, item in enumerate(group):
+                others = [
+                    other.plan.title
+                    for other_index, other in enumerate(group)
+                    if other_index != index
+                ]
+                if all(title == item.plan.title for title in others):
+                    detail = (
+                        f"listed more than once ({canonical_name}) — remove the duplicate entry"
+                    )
+                else:
+                    detail = (
+                        f"resolves to the same repository ({canonical_name}) as "
+                        f"{', '.join(others)} — remove the duplicate entry"
+                    )
+                item.plan.changes.append(Change.diagnostic("repo", item.plan.title, detail))
+            continue
 
-    return await _gather_fail_fast(plan_one(target) for target in targets)
+        item = group[0]
+        if not item.is_live or key == item.plan.title.casefold():
+            continue
+        other = known_by_key.get(key)
+        if other is not None and other.casefold() != item.plan.title.casefold():
+            detail = (
+                f"resolves to the same repository ({canonical_name}) as "
+                f"{other} — remove the duplicate entry"
+            )
+            item.plan.changes.append(Change.diagnostic("repo", item.plan.title, detail))
+            continue
+        same_owner = (
+            canonical_name.split("/", 1)[0].casefold()
+            == item.plan.title.split("/", 1)[0].casefold()
+        )
+        if same_owner:
+            item.plan.warnings.append(
+                f"renamed on GitHub to {canonical_name} — update config to use the new name"
+            )
 
 
 def _declared_sections(desired: SharedConfig) -> list[str]:
@@ -383,18 +485,19 @@ def _plan_missing_repo(
 
 async def _plan_archived_repo(
     client: AsyncGitHubClient,
+    target: tuple[str, SharedConfig],
     repo: Repo,
-    desired: SharedConfig,
     *,
     force_secrets: bool,
     source_secrets: Mapping[str, datetime],
 ) -> Plan:
     """Handle a repository that is currently archived on GitHub."""
+    name, desired = target
     want_archived = desired.settings.archived if desired.settings is not None else None
     if want_archived is None:
-        return Plan(repo.full_name, warnings=[_ARCHIVED_WARNING])
+        return Plan(name, warnings=[_ARCHIVED_WARNING], skipped=True)
     if want_archived is True:
-        return Plan(repo.full_name, note="archived")
+        return Plan(name, note="archived")
 
     # settings.archived is explicitly False -> plan every section upfront so `plan` previews all
     # post-unarchive writes (including authoritative deletes). SettingsManager puts the unarchive
@@ -406,7 +509,7 @@ async def _plan_archived_repo(
         force_secrets=force_secrets,
         source_secrets=source_secrets,
     )
-    return Plan(repo.full_name, changes)
+    return Plan(name, changes)
 
 
 async def _apply_follow_up(full_name: str, verb: str, changes: list[Change]) -> None:

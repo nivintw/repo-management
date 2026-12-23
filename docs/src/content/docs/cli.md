@@ -284,7 +284,7 @@ Sources: GitHub's
 and [GitHub App permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)
 tables.
 
-### Missing and archived repositories
+### Missing, archived, and renamed repositories
 
 - **Missing repositories (HTTP 404):** `plan` shows a `+ [repo] {owner}/{repo}` create change
   with the declared visibility and the sections that will be reconciled immediately after
@@ -305,6 +305,18 @@ tables.
   - When `settings.archived: false`, `plan` previews both the unarchive and all pending
     post-unarchive changes upfront, and `apply` unarchives the repository in the first wave
     before reconciling the remaining sections in the same run.
+- **Renamed and duplicate repositories:**
+  - When a configured repo has been renamed under the same owner on GitHub, the initial
+    `GET /repos/{owner}/{repo}` redirect resolves its live `full_name`. If only the old name is
+    in config, `plan` and `apply` emit a non-blocking `⚠` warning naming the new `owner/repo`
+    and reconcile against the live repository.
+  - If a repo was transferred to a **different owner**, planning stops immediately with a
+    `! [repo]` diagnostic so `apply` never writes secrets or settings across an ownership
+    boundary.
+  - If multiple entries resolve to the same repository (ignoring case) — for example, both the
+    old name and the new name are listed in config — every colliding plan gets a `! [repo]`
+    diagnostic so `plan` exits non-zero and `apply` skips all of them rather than writing
+    conflicting config to the same repository.
 
 ### Errors
 

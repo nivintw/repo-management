@@ -248,6 +248,9 @@ def test_ruleset_api_translation_and_change_invariants() -> None:
         name="main",
         enforcement="active",
         conditions=Conditions(ref_name={"include": ["~DEFAULT_BRANCH"], "exclude": []}),
+        bypass_actors=[
+            BypassActor(actor_type="OrganizationAdmin", bypass_mode="exempt"),
+        ],
         rules=[
             {"type": "deletion"},
             CopilotCodeReviewRule(type="copilot_code_review"),
@@ -256,6 +259,9 @@ def test_ruleset_api_translation_and_change_invariants() -> None:
     payload = rs.to_api()
     assert payload["name"] == "main"
     assert payload["target"] == "branch"
+    assert payload["bypass_actors"] == [
+        {"actor_type": "OrganizationAdmin", "bypass_mode": "exempt"}
+    ]
     assert len(payload["rules"]) == 2
     assert Ruleset.model_validate({"name": "old", "absent": True}).absent is True
 
