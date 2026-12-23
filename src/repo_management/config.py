@@ -771,8 +771,7 @@ class SharedConfig(Strict):
         The union of ``value_from_env`` across ``secrets`` and ``variables`` (repo-level and
         each environment's) plus ``secret_from_env`` across ``webhooks`` — i.e. the env vars
         that must be set for an apply/plan of this config to resolve its values. The apply/plan
-        workflows must export exactly the fleet's union of these (enforced by
-        ``tests/test_workflow_secrets.py``).
+        workflows must export the fleet's union of these.
         """
         names: set[str] = set()
         for secret in self.all_secrets():
@@ -790,8 +789,7 @@ class SharedConfig(Strict):
         update-vs-no-op), so ``plan`` must resolve it and therefore needs its env var exported.
         A secret's value is write-only payload resolved only at ``apply``, and a webhook secret
         likewise, so ``plan`` needs neither. This is the strict subset of :meth:`env_sources`
-        the plan workflow exports; apply exports the full set. (See
-        ``tests/test_workflow_secrets.py``.)
+        the plan workflow exports; apply exports the full set.
         """
         return {
             variable.value_from_env
