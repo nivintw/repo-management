@@ -1135,13 +1135,18 @@ def _resolve(
     path: Path,
     stack: tuple[Path, ...],
     cache: dict[Path, dict[str, Any]],
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Load a config file, resolving and merging any ``extends:`` bases beneath it.
 
     ``cache`` memoizes each fully-resolved file by absolute path so a shared base reached
-    via several paths (a diamond) is read once, not re-expanded exponentially.
+    via several paths (a diamond) is read once, not re-expanded exponentially. When ``root``
+    is set, every resolved file must stay inside ``root`` (prevents ``extends:`` traversal).
     """
     resolved = path.resolve()
+    if root is not None and not resolved.is_relative_to(root):
+        msg = f"{path}: extends target escapes repository root"
+        raise ConfigError(msg)
     if resolved in stack:
         chain = " -> ".join(str(p) for p in (*stack, resolved))
         msg = f"circular extends detected: {chain}"
@@ -1162,19 +1167,25 @@ def _resolve(
 
     merged: dict[str, Any] = {}
     for base in bases:
-        base_data = _resolve(path.parent / base, (*stack, resolved), cache)
+        base_data = _resolve(path.parent / base, (*stack, resolved), cache, root)
         merged = _deep_merge(merged, base_data, ())
     result = _deep_merge(merged, data, ())
     cache[resolved] = result
     return copy.deepcopy(result)
 
 
-def load_config(path: Path, cache: dict[Path, dict[str, Any]] | None = None) -> Config:
+def load_config(
+    path: Path,
+    cache: dict[Path, dict[str, Any]] | None = None,
+    *,
+    root: Path | None = None,
+) -> Config:
     """Load and validate a YAML config file, applying any ``extends:`` bases.
 
     Args:
         path: Path to the YAML configuration file.
         cache: Resolved files shared across calls, so a base several files extend is read once.
+        root: Optional directory boundary that ``extends:`` targets may not escape.
 
     Returns:
         The validated :class:`Config`.
@@ -1183,7 +1194,7 @@ def load_config(path: Path, cache: dict[Path, dict[str, Any]] | None = None) -> 
         ConfigError: If a file is missing, not valid YAML/UTF-8, has a bad ``extends``
             chain, or fails schema validation.
     """
-    data = _resolve(path, (), {} if cache is None else cache)
+    data = _resolve(path, (), {} if cache is None else cache, root)
     try:
         return Config.model_validate(data)
     except ValidationError as exc:
@@ -1222,7 +1233,7 @@ class AppliedConfig(NamedTuple):
     config: Config
 
 
-def load_fleet(config_dir: Path) -> list[AppliedConfig]:
+def load_fleet(config_dir: Path, *, root: Path | None = None) -> list[AppliedConfig]:
     """Load every config file in ``config_dir`` and return the ones that apply to repos.
 
     Every file must be applied (it declares its own ``repos:``), a base that an applied file
@@ -1243,7 +1254,7 @@ def load_fleet(config_dir: Path) -> list[AppliedConfig]:
     others: list[Path] = []
     for path in paths:
         if "repos" in _read_yaml(path):
-            applied.append(AppliedConfig(path, load_config(path, cache)))
+            applied.append(AppliedConfig(path, load_config(path, cache, root=root)))
         else:
             others.append(path)
     if not applied:
@@ -1299,19 +1310,26 @@ def fleet_variable_env_sources(config_dir: Path) -> set[str]:
     return {name for item in load_fleet(config_dir) for name in item.config.variable_env_sources()}
 
 
-def fleet_repo_names(config_dir: Path) -> list[str]:
-    """The managed repos as bare names, for a GitHub App token's owner-relative scope.
+def bare_repo_names(repos: Iterable[str]) -> list[str]:
+    """Strip owners from a single-owner repo list for a GitHub App token's ``repositories:``.
 
     Raises:
         ConfigError: If the repos span more than one owner — an App token is per-owner, so
             stripping owners would scope it to the wrong repos.
     """
-    repos = fleet_repos(config_dir)
-    owners = {repo.split("/", 1)[0] for repo in repos}
+    ordered = sorted(set(repos))
+    if not ordered:
+        return []
+    owners = {repo.split("/", 1)[0] for repo in ordered}
     if len(owners) > 1:
         msg = (
             "a single-owner fleet is required to derive bare repo names (a GitHub App token "
             f"is per-owner); found {len(owners)} owners: {', '.join(sorted(owners))}"
         )
         raise ConfigError(msg)
-    return [repo.split("/", 1)[1] for repo in repos]
+    return [repo.split("/", 1)[1] for repo in ordered]
+
+
+def fleet_repo_names(config_dir: Path) -> list[str]:
+    """The managed repos as bare names, for a GitHub App token's owner-relative scope."""
+    return bare_repo_names(fleet_repos(config_dir))
