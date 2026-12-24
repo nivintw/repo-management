@@ -174,7 +174,7 @@ class Settings(Strict):
     # mutually exclusive with ``private`` (setting both is rejected below). A personal-account
     # repo can't be ``internal``, so ``private`` remains the natural choice there.
     visibility: Literal["public", "private", "internal"] | None = None
-    topics: list[str] | None = None
+    topics: frozenset[str] | None = None
     has_issues: bool | None = None
     has_wiki: bool | None = None
     has_projects: bool | None = None
@@ -261,7 +261,9 @@ class Webhook(Strict):
 
     url: str
     # Non-empty: an entry with no events overlaps no hook, so it could never match one.
-    events: list[str] = Field(default_factory=lambda: list(_DEFAULT_WEBHOOK_EVENTS), min_length=1)
+    events: frozenset[str] = Field(
+        default_factory=lambda: frozenset(_DEFAULT_WEBHOOK_EVENTS), min_length=1
+    )
     active: bool = True
     content_type: Literal["json", "form"] = "json"
     insecure_ssl: bool = False
@@ -341,7 +343,7 @@ class CodeownersEntry(Strict):
     """
 
     pattern: str
-    owners: list[str] = Field(min_length=1)
+    owners: tuple[str, ...] = Field(min_length=1)
 
 
 class TeamAccess(Strict):
@@ -419,7 +421,7 @@ class SelectedActions(Strict):
 
     github_owned_allowed: bool = True
     verified_allowed: bool = False
-    patterns_allowed: list[str] = Field(default_factory=list)
+    patterns_allowed: frozenset[str] = Field(default_factory=frozenset)
 
 
 class ForkPrWorkflowsPrivateRepos(Strict):
@@ -562,7 +564,20 @@ class DeploymentBranchPolicy(Strict):
 
     protected_branches: bool = False
     custom_branch_policies: bool = False
-    patterns: list[DeploymentBranchPattern] | None = None
+    patterns: frozenset[DeploymentBranchPattern] | None = None
+
+    @field_validator("patterns", mode="before")
+    @classmethod
+    def _patterns_unique(cls, value: object) -> object:
+        if isinstance(value, list | tuple):
+            keys = [
+                (p.get("name"), p.get("type", "branch")) if isinstance(p, dict) else p
+                for p in value
+            ]
+            if len(keys) != len(set(keys)):
+                msg = "'deployment_branch_policy.patterns' has duplicate (name, type) entries"
+                raise ValueError(msg)
+        return value
 
     @model_validator(mode="after")
     def _mutually_exclusive(self) -> DeploymentBranchPolicy:
@@ -578,28 +593,26 @@ class DeploymentBranchPolicy(Strict):
             raise ValueError(msg)
         return self
 
-    @model_validator(mode="after")
-    def _patterns_unique(self) -> DeploymentBranchPolicy:
-        # A pattern's identity is (name, type); a duplicate would emit two CREATEs for the same
-        # policy, the second of which 422s at apply. Reject it at load rather than mid-reconcile.
-        if self.patterns is not None:
-            keys = [(pattern.name, pattern.type) for pattern in self.patterns]
-            if len(keys) != len(set(keys)):
-                msg = "'deployment_branch_policy.patterns' has duplicate (name, type) entries"
-                raise ValueError(msg)
-        return self
-
 
 class Environment(Strict):
     """A deployment environment: protection rules plus environment-scoped secrets/variables."""
 
     name: str
     wait_timer: int | None = None
-    reviewers: list[Reviewer] | None = None
+    reviewers: frozenset[Reviewer] | None = None
     prevent_self_review: bool | None = None
     deployment_branch_policy: DeploymentBranchPolicy | None = None
-    secrets: list[Secret] | None = None
-    variables: list[Variable] | None = None
+    secrets: frozenset[Secret] | None = None
+    variables: frozenset[Variable] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_raw_duplicates(cls, data: object) -> object:
+        if isinstance(data, dict):
+            for field in ("secrets", "variables"):
+                if isinstance(raw := data.get(field), list):
+                    _reject_duplicates(raw, ("environments", field))
+        return data
 
     @model_validator(mode="after")
     def _one_entry_per_item(self) -> Environment:
@@ -612,7 +625,7 @@ class Environment(Strict):
         return self
 
 
-def _reject_repeated(label: str, path: tuple[str, ...], items: list[Any] | None) -> None:
+def _reject_repeated(label: str, path: tuple[str, ...], items: Iterable[Any] | None) -> None:
     """Reject a keyed section listing one item twice, by the identity ``_KEYED_LISTS`` gives it.
 
     Two entries for one item (say one present, one ``absent``) would each reconcile it their own
@@ -663,6 +676,13 @@ class Pages(Strict):
     cname: str | None = None
     https_enforced: bool | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _disabled_ignores_build_fields(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("enabled") is False:
+            return {k: v for k, v in data.items() if k not in cls.model_fields or k == "enabled"}
+        return data
+
     @model_validator(mode="after")
     def _build_type_required_when_enabled(self) -> Pages:
         if self.enabled and self.build_type is None:
@@ -688,29 +708,38 @@ class SharedConfig(Strict):
     settings: Settings | None = None
     actions: ActionsConfig | None = None
     security: Security | None = None
-    rulesets: list[Ruleset] | None = None
+    rulesets: frozenset[Ruleset] | None = None
     rulesets_mode: SectionMode = "add-only"
-    labels: list[Label] | None = None
+    labels: frozenset[Label] | None = None
     labels_mode: SectionMode = "add-only"
-    collaborators: list[Collaborator] | None = None
+    collaborators: frozenset[Collaborator] | None = None
     collaborators_mode: SectionMode = "add-only"
-    teams: list[TeamAccess] | None = None
+    teams: frozenset[TeamAccess] | None = None
     teams_mode: SectionMode = "add-only"
-    codeowners: list[CodeownersEntry] | None = None
+    codeowners: tuple[CodeownersEntry, ...] | None = None
     # The comment placed at the top of a managed CODEOWNERS file, as plain text (rendered with a
     # leading "# "). Unset falls back to the manager's default; only rendered when `codeowners`
     # writes a file, so it has no effect when `codeowners` is unset or authoritative-empty.
     codeowners_header: str | None = None
-    webhooks: list[Webhook] | None = None
-    secrets: list[Secret] | None = None
-    variables: list[Variable] | None = None
-    deploy_keys: list[DeployKey] | None = None
+    webhooks: frozenset[Webhook] | None = None
+    secrets: frozenset[Secret] | None = None
+    variables: frozenset[Variable] | None = None
+    deploy_keys: frozenset[DeployKey] | None = None
     # Machine access, so same default as human access.
     deploy_keys_mode: SectionMode = "add-only"
-    autolinks: list[Autolink] | None = None
+    autolinks: frozenset[Autolink] | None = None
     autolinks_mode: SectionMode = "add-only"
-    environments: list[Environment] | None = None
+    environments: frozenset[Environment] | None = None
     pages: Pages | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_raw_duplicates(cls, data: object) -> object:
+        if isinstance(data, dict):
+            for path, spec in _KEYED_LISTS.items():
+                if len(path) == 1 and spec.unique and isinstance(raw := data.get(path[0]), list):
+                    _reject_duplicates(raw, path)
+        return data
 
     @model_validator(mode="after")
     def _one_entry_per_principal(self) -> SharedConfig:
@@ -801,11 +830,11 @@ class SharedConfig(Strict):
 class Config(SharedConfig):
     """Top-level config: the repositories to manage plus the shared section block."""
 
-    repos: list[str] = Field(min_length=1)
+    repos: tuple[str, ...] = Field(min_length=1)
 
     @field_validator("repos")
     @classmethod
-    def _full_names(cls, value: list[str]) -> list[str]:
+    def _full_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         for name in value:
             if name.count("/") != 1 or name.startswith("/") or name.endswith("/"):
                 msg = f"repo name {name!r} must be in 'owner/repo' form"
@@ -860,7 +889,7 @@ class ProjectField(Strict):
 
     name: str
     data_type: Literal["single_select", "date", "text", "number"] = "single_select"
-    options: list[ProjectFieldOption] | None = None
+    options: tuple[ProjectFieldOption, ...] | None = None
 
     @field_validator("name")
     @classmethod
@@ -915,7 +944,7 @@ class ProjectsConfig(Strict):
     owner_type: Literal["user", "organization"] = "user"
     number: int | None = None
     title: str | None = None
-    fields: list[ProjectField] = Field(min_length=1)
+    fields: tuple[ProjectField, ...] = Field(min_length=1)
 
     @field_validator("owner")
     @classmethod
@@ -1135,13 +1164,18 @@ def _resolve(
     path: Path,
     stack: tuple[Path, ...],
     cache: dict[Path, dict[str, Any]],
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Load a config file, resolving and merging any ``extends:`` bases beneath it.
 
     ``cache`` memoizes each fully-resolved file by absolute path so a shared base reached
-    via several paths (a diamond) is read once, not re-expanded exponentially.
+    via several paths (a diamond) is read once, not re-expanded exponentially. When ``root``
+    is set, every resolved file must stay inside ``root`` (prevents ``extends:`` traversal).
     """
     resolved = path.resolve()
+    if root is not None and not resolved.is_relative_to(root):
+        msg = f"{path}: extends target escapes repository root"
+        raise ConfigError(msg)
     if resolved in stack:
         chain = " -> ".join(str(p) for p in (*stack, resolved))
         msg = f"circular extends detected: {chain}"
@@ -1162,19 +1196,25 @@ def _resolve(
 
     merged: dict[str, Any] = {}
     for base in bases:
-        base_data = _resolve(path.parent / base, (*stack, resolved), cache)
+        base_data = _resolve(path.parent / base, (*stack, resolved), cache, root)
         merged = _deep_merge(merged, base_data, ())
     result = _deep_merge(merged, data, ())
     cache[resolved] = result
     return copy.deepcopy(result)
 
 
-def load_config(path: Path, cache: dict[Path, dict[str, Any]] | None = None) -> Config:
+def load_config(
+    path: Path,
+    cache: dict[Path, dict[str, Any]] | None = None,
+    *,
+    root: Path | None = None,
+) -> Config:
     """Load and validate a YAML config file, applying any ``extends:`` bases.
 
     Args:
         path: Path to the YAML configuration file.
         cache: Resolved files shared across calls, so a base several files extend is read once.
+        root: Optional directory boundary that ``extends:`` targets may not escape.
 
     Returns:
         The validated :class:`Config`.
@@ -1183,7 +1223,7 @@ def load_config(path: Path, cache: dict[Path, dict[str, Any]] | None = None) -> 
         ConfigError: If a file is missing, not valid YAML/UTF-8, has a bad ``extends``
             chain, or fails schema validation.
     """
-    data = _resolve(path, (), {} if cache is None else cache)
+    data = _resolve(path, (), {} if cache is None else cache, root)
     try:
         return Config.model_validate(data)
     except ValidationError as exc:
@@ -1222,7 +1262,9 @@ class AppliedConfig(NamedTuple):
     config: Config
 
 
-def load_fleet(config_dir: Path) -> list[AppliedConfig]:
+def load_fleet(
+    config_dir: Path, *, root: Path | None = None, allow_empty: bool = False
+) -> list[AppliedConfig]:
     """Load every config file in ``config_dir`` and return the ones that apply to repos.
 
     Every file must be applied (it declares its own ``repos:``), a base that an applied file
@@ -1230,8 +1272,9 @@ def load_fleet(config_dir: Path) -> list[AppliedConfig]:
     ``repos:``. The extension (``.yml`` or ``.yaml``) carries no meaning.
 
     Raises:
-        ConfigError: If a file fails to load or is none of those, no file declares ``repos:``,
-            or a repo is listed more than once (compared case-insensitively, as GitHub does).
+        ConfigError: If a file fails to load or is none of those, no file declares ``repos:``
+            (unless ``allow_empty`` is true), or a repo is listed more than once (compared
+            case-insensitively, as GitHub does).
     """
     try:
         paths = sorted(p for p in config_dir.iterdir() if p.suffix in {".yml", ".yaml"})
@@ -1243,15 +1286,22 @@ def load_fleet(config_dir: Path) -> list[AppliedConfig]:
     others: list[Path] = []
     for path in paths:
         if "repos" in _read_yaml(path):
-            applied.append(AppliedConfig(path, load_config(path, cache)))
+            applied.append(AppliedConfig(path, load_config(path, cache, root=root)))
         else:
             others.append(path)
     if not applied:
+        if allow_empty:
+            return []
         msg = f"no config file in {config_dir} declares repos:"
         raise ConfigError(msg)
     for path in others:
         if path.resolve() not in cache:
             _require_board(path)
+    _check_unique_repos(applied)
+    return applied
+
+
+def _check_unique_repos(applied: list[AppliedConfig]) -> None:
     listed_in: dict[str, Path] = {}
     for item in applied:
         for repo in item.config.repos:
@@ -1266,7 +1316,6 @@ def load_fleet(config_dir: Path) -> list[AppliedConfig]:
                 msg = f"{repo} is listed {where}"
                 raise ConfigError(msg)
             listed_in[key] = item.path
-    return applied
 
 
 def _require_board(path: Path) -> None:
@@ -1299,19 +1348,26 @@ def fleet_variable_env_sources(config_dir: Path) -> set[str]:
     return {name for item in load_fleet(config_dir) for name in item.config.variable_env_sources()}
 
 
-def fleet_repo_names(config_dir: Path) -> list[str]:
-    """The managed repos as bare names, for a GitHub App token's owner-relative scope.
+def bare_repo_names(repos: Iterable[str]) -> list[str]:
+    """Strip owners from a single-owner repo list for a GitHub App token's ``repositories:``.
 
     Raises:
         ConfigError: If the repos span more than one owner — an App token is per-owner, so
             stripping owners would scope it to the wrong repos.
     """
-    repos = fleet_repos(config_dir)
-    owners = {repo.split("/", 1)[0] for repo in repos}
+    ordered = sorted(set(repos))
+    if not ordered:
+        return []
+    owners = {repo.split("/", 1)[0] for repo in ordered}
     if len(owners) > 1:
         msg = (
             "a single-owner fleet is required to derive bare repo names (a GitHub App token "
             f"is per-owner); found {len(owners)} owners: {', '.join(sorted(owners))}"
         )
         raise ConfigError(msg)
-    return [repo.split("/", 1)[1] for repo in repos]
+    return [repo.split("/", 1)[1] for repo in ordered]
+
+
+def fleet_repo_names(config_dir: Path) -> list[str]:
+    """The managed repos as bare names, for a GitHub App token's owner-relative scope."""
+    return bare_repo_names(fleet_repos(config_dir))

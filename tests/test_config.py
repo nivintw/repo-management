@@ -105,7 +105,7 @@ environments:
     assert cfg.env_sources() == {"S1_ENV", "WH_ENV", "ES_ENV", "V1_ENV"}
     assert cfg.variable_env_sources() == {"V1_ENV"}
     assert cfg.environments is not None
-    assert cfg.environments[0].wait_timer == 10
+    assert next(iter(cfg.environments)).wait_timer == 10
 
     # Cycles and missing parents raise ConfigError
     _write(tmp_path, "cyc_a.yml", "extends: cyc_b.yml\nrepos: [o/a]\n")

@@ -137,7 +137,7 @@ class SettingsManager:
         )
 
     async def _topics_change(
-        self, client: AsyncGitHubClient, repo: Repo, want: list[str]
+        self, client: AsyncGitHubClient, repo: Repo, want: frozenset[str]
     ) -> Change | None:
         # GET /repos/{owner}/{repo} normally includes `topics`, avoiding an extra GET /topics call;
         # fall back to GET /topics only if a partial repo payload omitted the key.
@@ -147,11 +147,11 @@ class SettingsManager:
             data = await client.request("GET", f"{repo.url}/topics")
             names = data.get("names")
             current = [str(name) for name in names] if isinstance(names, list) else []
-        if sorted(current) == sorted(want):
+        if set(current) == want:
             return None
 
         async def apply() -> None:
-            await client.request("PUT", f"{repo.url}/topics", json={"names": want})
+            await client.request("PUT", f"{repo.url}/topics", json={"names": sorted(want)})
 
         return Change(
             domain=self.domain,

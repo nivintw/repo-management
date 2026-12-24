@@ -24,6 +24,7 @@ from repo_management.config import (
     load_fleet,
     load_projects_config,
 )
+from repo_management.diff import FleetDiff, changed_fleet, changed_repo_names
 from repo_management.graphql import GraphQLClient
 from repo_management.managers.projects import ProjectError, ProjectsManager
 from repo_management.reconciler import (
@@ -100,6 +101,31 @@ _ForceSecretsOpt = Annotated[
         "Actions); otherwise it's left untouched.",
     ),
 ]
+_BaseOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--base",
+        help="Git ref to compare resolved per-repo configs against (defaults to the repo's "
+        "default branch). Unchanged repos and sections make zero API calls.",
+        show_default=False,
+    ),
+]
+_DriftOpt = Annotated[
+    bool,
+    typer.Option(
+        "--drift",
+        help="Check every managed repo and every section against live GitHub, ignoring the "
+        "git baseline (full drift check).",
+    ),
+]
+_ChangedOpt = Annotated[
+    bool,
+    typer.Option(
+        "--changed",
+        help="List only repos whose resolved config changed relative to --base (or the "
+        "default branch).",
+    ),
+]
 
 
 def _fail(message: str) -> typer.Exit:
@@ -160,13 +186,18 @@ def _print_plans(plans: list[Plan]) -> None:
             console.print(f"  {escape(change.describe())}", soft_wrap=True)
 
 
-def _report_plans(plans: list[Plan], noun: str) -> None:
-    """Print the change count (plus any warnings), then exit non-zero on problems."""
+def _report_plans(plans: list[Plan], noun: str, *, unchanged: int = 0) -> None:
+    """Print the change count (plus any warnings/skipped count), then exit non-zero on problems."""
     total = sum(len(item.actionable) for item in plans)
     warning_count = sum(len(item.warnings) for item in plans)
     summary = f"\n{total} change(s) across {len(plans)} {noun}(s)."
+    notes: list[str] = []
     if warning_count:
-        summary += f" ({warning_count} warning(s))"
+        notes.append(f"{warning_count} warning(s)")
+    if unchanged:
+        notes.append(f"{unchanged} unchanged, skipped")
+    if notes:
+        summary += f" ({', '.join(notes)})"
     console.print(summary)
     unhealthy = [item for item in plans if item.problems]
     if unhealthy:
@@ -286,6 +317,34 @@ def _targets(config_dir: Path, repo: str | None) -> tuple[list[tuple[str, Config
     return selected, all_names
 
 
+def _resolve_targets(
+    config_dir: Path,
+    repo: str | None,
+    *,
+    base: str | None,
+    drift: bool,
+    force_secrets: bool,
+) -> FleetDiff:
+    """Resolve targets for ``plan``/``apply`` (with ``sections_by_repo=None`` for full check)."""
+    if drift and base is not None:
+        msg = "--drift and --base cannot be used together"
+        raise _fail(msg)
+    if drift or (repo is not None and base is None):
+        targets, all_names = _targets(config_dir, repo)
+        return FleetDiff(targets, None, 0, all_names)
+    try:
+        diff = changed_fleet(config_dir, base=base, force_secrets=force_secrets)
+    except ConfigError as exc:
+        raise _fail(str(exc)) from exc
+    if repo is None:
+        return diff
+    if not any(name.casefold() == repo.casefold() for name in diff.all_names):
+        msg = f"repo {repo!r} not found in any config file in {config_dir}"
+        raise _fail(msg)
+    selected = [target for target in diff.targets if target[0].casefold() == repo.casefold()]
+    return FleetDiff(selected, diff.sections_by_repo, 0 if selected else 1, diff.all_names)
+
+
 @app.command()
 def validate(config_dir: _ConfigDirOpt = Path("config")) -> None:
     """Validate every config file without contacting GitHub."""
@@ -297,9 +356,22 @@ def validate(config_dir: _ConfigDirOpt = Path("config")) -> None:
 def list_repos(
     config_dir: _ConfigDirOpt = Path("config"),
     output_format: _ReposFormatOpt = ReposFormat.lines,
+    base: _BaseOpt = None,
+    *,
+    changed: _ChangedOpt = False,
 ) -> None:
-    """List every managed repo. Reads the config files only."""
+    """List managed repos (all by default, or only those changed relative to --base)."""
     try:
+        if changed or base is not None:
+            if output_format is ReposFormat.names:
+                names = changed_repo_names(config_dir, base=base)
+                if names:
+                    typer.echo(",".join(names))
+            else:
+                diff = changed_fleet(config_dir, base=base)
+                for repo in sorted(name for name, _ in diff.targets):
+                    typer.echo(repo)
+            return
         if output_format is ReposFormat.names:
             typer.echo(",".join(fleet_repo_names(config_dir)))
         else:
@@ -310,45 +382,72 @@ def list_repos(
 
 
 @app.command()
-def plan(
+def plan(  # noqa: PLR0913 — Typer CLI command options map 1:1 to parameters
     config_dir: _ConfigDirOpt = Path("config"),
     repo: _RepoOpt = None,
     token: _TokenOpt = None,
+    base: _BaseOpt = None,
     *,
+    drift: _DriftOpt = False,
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
-    """Show the changes needed to reconcile every managed repo (no writes)."""
-    targets, all_names = _targets(config_dir, repo)
+    """Show the changes needed to reconcile managed repos (no writes).
+
+    Compares resolved per-repo config against --base (defaulting to the repo's default branch)
+    and skips unchanged repos and sections. Pass --drift to check every repo against live GitHub.
+    """
+    diff = _resolve_targets(config_dir, repo, base=base, drift=drift, force_secrets=force_secrets)
+    if not diff.targets:
+        _report_plans([], "repo", unchanged=diff.unchanged_count)
+        return
 
     async def _run() -> list[Plan]:
         with _api_errors():
             async with get_client(token) as client:
                 return await plan_repos(
-                    client, targets, force_secrets=force_secrets, known_repos=all_names
+                    client,
+                    diff.targets,
+                    force_secrets=force_secrets,
+                    known_repos=diff.all_names,
+                    sections_by_repo=diff.sections_by_repo,
                 )
 
     plans = asyncio.run(_run())
     _print_plans(plans)
-    _report_plans(plans, "repo")
+    _report_plans(plans, "repo", unchanged=diff.unchanged_count)
 
 
 @app.command()
-def apply(
+def apply(  # noqa: PLR0913 — Typer CLI command options map 1:1 to parameters
     config_dir: _ConfigDirOpt = Path("config"),
     repo: _RepoOpt = None,
     token: _TokenOpt = None,
+    base: _BaseOpt = None,
     *,
+    drift: _DriftOpt = False,
     yes: _YesOpt = False,
     force_secrets: _ForceSecretsOpt = False,
 ) -> None:
-    """Apply the planned changes to every managed repo."""
-    targets, all_names = _targets(config_dir, repo)
+    """Apply the planned changes to managed repos.
+
+    Compares resolved per-repo config against --base (defaulting to the repo's default branch)
+    and skips unchanged repos and sections. Pass --drift to reconcile every repo against GitHub.
+    """
+    diff = _resolve_targets(config_dir, repo, base=base, drift=drift, force_secrets=force_secrets)
+    if not diff.targets:
+        suffix = f" ({diff.unchanged_count} unchanged, skipped)" if diff.unchanged_count else ""
+        console.print(f"\n[green]nothing to do[/green]{suffix}")
+        return
 
     async def _run(state: list[tuple[list[Plan], list[ApplyReport]]]) -> None:
         with _api_errors():
             async with get_client(token) as client:
                 plans = await plan_repos(
-                    client, targets, force_secrets=force_secrets, known_repos=all_names
+                    client,
+                    diff.targets,
+                    force_secrets=force_secrets,
+                    known_repos=diff.all_names,
+                    sections_by_repo=diff.sections_by_repo,
                 )
                 _print_plans(plans)
                 await _apply_async(plans, "repo", yes=yes, state=state)

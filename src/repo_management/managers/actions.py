@@ -138,8 +138,11 @@ class ActionsManager:
             return None
         url = f"{repo.url}/actions/permissions/selected-actions"
         data = await client.request("GET", url)
-        wanted = want.model_dump()
+        wanted = want.model_dump(mode="json")
+        wanted["patterns_allowed"] = sorted(wanted["patterns_allowed"])
         before = {field: data.get(field) for field in wanted}
+        if isinstance(live_patterns := before.get("patterns_allowed"), list):
+            before["patterns_allowed"] = sorted(live_patterns)
         if before == wanted:
             return None
 
