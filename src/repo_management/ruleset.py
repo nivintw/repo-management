@@ -32,7 +32,7 @@ class _ApiModel(Strict):
 
     def to_api(self) -> dict[str, Any]:
         """Render to the API shape, omitting unset optional fields."""
-        return self.model_dump(exclude_none=True)
+        return self.model_dump(mode="json", exclude_none=True)
 
 
 class SimpleRule(_ApiModel):
@@ -79,7 +79,7 @@ class UpdateRule(_ApiModel):
     """The ``update`` rule (restrict branch updates)."""
 
     type: Literal["update"]
-    parameters: UpdateParameters = Field(default_factory=UpdateParameters)
+    parameters: UpdateParameters | None = None
 
 
 class PullRequestParameters(Strict):
@@ -90,7 +90,7 @@ class PullRequestParameters(Strict):
     require_code_owner_review: bool = False
     require_last_push_approval: bool = False
     required_review_thread_resolution: bool = False
-    allowed_merge_methods: list[Literal["merge", "squash", "rebase"]] | None = None
+    allowed_merge_methods: frozenset[Literal["merge", "squash", "rebase"]] | None = None
 
 
 class PullRequestRule(_ApiModel):
@@ -110,7 +110,7 @@ class StatusCheck(Strict):
 class RequiredStatusChecksParameters(Strict):
     """Parameters of the ``required_status_checks`` rule."""
 
-    required_status_checks: list[StatusCheck] = Field(default_factory=list)
+    required_status_checks: frozenset[StatusCheck] = Field(default_factory=frozenset)
     strict_required_status_checks_policy: bool = False
     do_not_enforce_on_create: bool = False
 
@@ -119,7 +119,7 @@ class RequiredStatusChecksParameters(Strict):
     def _coerce_strings(cls, value: object) -> object:
         # Accept the shorthand `required_status_checks: [ci, lint]` alongside the API's
         # `{context, integration_id}` object form.
-        if isinstance(value, list):
+        if isinstance(value, list | tuple | set | frozenset):
             return [{"context": item} if isinstance(item, str) else item for item in value]
         return value
 
@@ -136,7 +136,7 @@ class RequiredStatusChecksRule(_ApiModel):
 class RequiredDeploymentsParameters(Strict):
     """Parameters of the ``required_deployments`` rule."""
 
-    required_deployment_environments: list[str] = Field(default_factory=list)
+    required_deployment_environments: frozenset[str] = Field(default_factory=frozenset)
 
 
 class RequiredDeploymentsRule(_ApiModel):
@@ -168,7 +168,7 @@ class MergeQueueRule(_ApiModel):
 class FilePathRestrictionParameters(Strict):
     """Parameters of the ``file_path_restriction`` rule."""
 
-    restricted_file_paths: list[str] = Field(default_factory=list)
+    restricted_file_paths: frozenset[str] = Field(default_factory=frozenset)
 
 
 class FilePathRestrictionRule(_ApiModel):
@@ -194,7 +194,7 @@ class MaxFilePathLengthRule(_ApiModel):
 class FileExtensionRestrictionParameters(Strict):
     """Parameters of the ``file_extension_restriction`` rule."""
 
-    restricted_file_extensions: list[str] = Field(default_factory=list)
+    restricted_file_extensions: frozenset[str] = Field(default_factory=frozenset)
 
 
 class FileExtensionRestrictionRule(_ApiModel):
@@ -231,7 +231,7 @@ class Workflow(Strict):
 class WorkflowsParameters(Strict):
     """Parameters of the ``workflows`` rule."""
 
-    workflows: list[Workflow] = Field(default_factory=list)
+    workflows: frozenset[Workflow] = Field(default_factory=frozenset)
     do_not_enforce_on_create: bool = False
 
 
@@ -253,7 +253,7 @@ class CodeScanningTool(Strict):
 class CodeScanningParameters(Strict):
     """Parameters of the ``code_scanning`` rule."""
 
-    code_scanning_tools: list[CodeScanningTool] = Field(default_factory=list)
+    code_scanning_tools: frozenset[CodeScanningTool] = Field(default_factory=frozenset)
 
 
 class CodeScanningRule(_ApiModel):
@@ -369,6 +369,13 @@ class BypassActor(_ApiModel):
             raise ValueError(msg)
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_org_admin_actor_id(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("actor_type") == "OrganizationAdmin":
+            return {k: v for k, v in data.items() if k != "actor_id"}
+        return data
+
     @model_validator(mode="after")
     def _actor_id_matches_type(self) -> BypassActor:
         if self.actor_type == "DeployKey":
@@ -409,8 +416,8 @@ class BypassActor(_ApiModel):
 class RefNameCondition(Strict):
     """Branch/tag name include & exclude patterns (e.g. ``~DEFAULT_BRANCH``, ``~ALL``)."""
 
-    include: list[str] = Field(default_factory=list)
-    exclude: list[str] = Field(default_factory=list)
+    include: frozenset[str] = Field(default_factory=frozenset)
+    exclude: frozenset[str] = Field(default_factory=frozenset)
 
 
 class Conditions(_ApiModel):
@@ -428,9 +435,9 @@ class Ruleset(Strict):
     name: str
     target: Literal["branch", "tag", "push"] = "branch"
     enforcement: Literal["active", "evaluate", "disabled"] = "active"
-    bypass_actors: list[BypassActor] = Field(default_factory=list)
+    bypass_actors: frozenset[BypassActor] = Field(default_factory=frozenset)
     conditions: Conditions = Field(default_factory=Conditions)
-    rules: list[Rule] = Field(default_factory=list)
+    rules: frozenset[Rule] = Field(default_factory=frozenset)
     absent: StrictBool = False
 
     @model_validator(mode="before")

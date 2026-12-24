@@ -61,6 +61,8 @@ jobs:
       # the exact repo set BEFORE minting the App token — scoping it to just those repos.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history so pull_request.base.sha is available for resolved-state config diffing.
+          fetch-depth: 0
           # Read-only gate — don't leave the checkout token in .git/config (zizmor artipacked).
           persist-credentials: false
 
@@ -80,10 +82,12 @@ jobs:
           client-id: ${{ vars.CI_CLIENT_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           mode: read
+          base: ${{ github.event.pull_request.base.sha }}
 
-      - name: Plan every config (read-only) and write the diff to the job summary
+      - name: Plan changed configs (read-only) and write the diff to the job summary
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
           # plan resolves only VARIABLE values — they're shown in the diff and compared to decide
           # update-vs-no-op. Secret values (Actions and webhook) are write-only payload resolved
           # only at apply, so a read-only plan needs none of them and exports none. apply-config.yml
@@ -107,7 +111,7 @@ jobs:
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
           # tee, not a bare redirect: the diff lands in the job summary AND the step log.
-          if ! uv run repo-management plan 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; then
+          if ! uv run repo-management plan --base "$BASE_REF" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; then
             status=1
           fi
           echo '```' >>"$GITHUB_STEP_SUMMARY"

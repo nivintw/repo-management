@@ -120,7 +120,7 @@ class EnvironmentsManager:
         client: AsyncGitHubClient,
         repo: Repo,
         env_name: str,
-        patterns: list[DeploymentBranchPattern],
+        patterns: frozenset[DeploymentBranchPattern],
     ) -> list[Change]:
         current_list = await self._list_patterns(client, repo, env_name)
         current = {(str(p["name"]), str(p["type"])): p for p in current_list}
@@ -196,7 +196,7 @@ class EnvironmentsManager:
         )
 
     async def _resolve_reviewers(
-        self, client: AsyncGitHubClient, repo: Repo, reviewers: list[Reviewer] | None
+        self, client: AsyncGitHubClient, repo: Repo, reviewers: frozenset[Reviewer] | None
     ) -> list[dict[str, Any]] | None:
         if reviewers is None:
             return None
@@ -357,8 +357,8 @@ def _resolve_secret_values(item: Environment) -> None:
         secret.resolve()
 
 
-def _present[T: (Secret, Variable)](items: list[T] | None) -> list[T] | None:
-    return None if items is None else [item for item in items if not item.absent]
+def _present[T: (Secret, Variable)](items: frozenset[T] | None) -> frozenset[T] | None:
+    return None if items is None else frozenset(item for item in items if not item.absent)
 
 
 def _env_url(repo: Repo, env_name: str) -> str:

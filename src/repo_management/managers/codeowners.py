@@ -17,6 +17,8 @@ from repo_management.changes import Action, Change
 from repo_management.client import NotFoundError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import CodeownersEntry, SharedConfig
 
@@ -120,7 +122,7 @@ class CodeownersManager:
         )
 
 
-def _render(entries: list[CodeownersEntry], header: str) -> str | None:
+def _render(entries: Sequence[CodeownersEntry], header: str) -> str | None:
     """Render entries to a CODEOWNERS file body, or ``None`` for an authoritative-empty set."""
     if not entries:
         return None

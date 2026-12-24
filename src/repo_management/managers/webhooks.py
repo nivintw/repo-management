@@ -16,6 +16,8 @@ from repo_management.changes import Action, Change
 from repo_management.config import events_overlap
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from repo_management.client import AsyncGitHubClient, Repo
     from repo_management.config import SharedConfig, Webhook
 
@@ -35,6 +37,7 @@ class WebhooksManager:
             return []
 
         live = await client.paginate(f"{repo.url}/hooks")
+        desired_webhooks = list(desired.webhooks)
         matches = [
             [
                 hook
@@ -42,7 +45,7 @@ class WebhooksManager:
                 if (hook.get("config") or {}).get("url") == webhook.url
                 and events_overlap(hook.get("events") or [], webhook.events)
             ]
-            for webhook in desired.webhooks
+            for webhook in desired_webhooks
         ]
         claims: dict[int, int] = {}
         for hooks in matches:
@@ -50,7 +53,7 @@ class WebhooksManager:
                 hook_id = int(hook["id"])
                 claims[hook_id] = claims.get(hook_id, 0) + 1
         changes: list[Change] = []
-        for webhook, hooks in zip(desired.webhooks, matches, strict=True):
+        for webhook, hooks in zip(desired_webhooks, matches, strict=True):
             shared = sorted(int(hook["id"]) for hook in hooks if claims[int(hook["id"])] > 1)
             if shared:
                 changes.append(
@@ -149,7 +152,7 @@ class WebhooksManager:
         )
 
 
-def _target(url: object, events: list[str]) -> str:
+def _target(url: object, events: Iterable[str]) -> str:
     """A hook's plan target: its URL plus its events, which together identify it."""
     return f"webhook:{url} [{','.join(sorted(events))}]"
 

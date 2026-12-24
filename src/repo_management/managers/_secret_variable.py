@@ -17,7 +17,7 @@ from repo_management.client import encode_path_segment
 from repo_management.config import ConfigError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from repo_management.client import AsyncGitHubClient
     from repo_management.config import Secret, Variable
@@ -49,7 +49,7 @@ class SecretVariableScope:
 
 async def plan_secrets(
     scope: SecretVariableScope,
-    desired: list[Secret],
+    desired: Collection[Secret],
     *,
     policy: SecretsPolicy | None = None,
     live_secrets: list[dict[str, Any]] | None = None,
@@ -135,7 +135,7 @@ def _upsert_secret(scope: SecretVariableScope, secret: Secret, *, exists: bool) 
     )
 
 
-async def plan_variables(scope: SecretVariableScope, desired: list[Variable]) -> list[Change]:
+async def plan_variables(scope: SecretVariableScope, desired: Collection[Variable]) -> list[Change]:
     """Diff ``desired`` variables against live variables under ``scope.base_path``."""
     if not desired:
         return []

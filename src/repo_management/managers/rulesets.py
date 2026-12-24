@@ -264,9 +264,7 @@ _UNMATCHED = object()
 
 def _declares_fork_sync(ruleset: Ruleset) -> bool:
     return any(
-        isinstance(rule, UpdateRule)
-        and "update_allows_fetch_and_merge" in rule.parameters.model_fields_set
-        for rule in ruleset.rules
+        isinstance(rule, UpdateRule) and rule.parameters is not None for rule in ruleset.rules
     )
 
 

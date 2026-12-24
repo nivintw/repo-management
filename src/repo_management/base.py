@@ -9,9 +9,9 @@ from pydantic import BaseModel, ConfigDict
 
 
 class Strict(BaseModel):
-    """Base model that rejects unknown keys, catching config typos early."""
+    """Base model that rejects unknown keys and freezes instances for hashing/equality."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 def strip_absent_fields(model: type[Strict], data: object, key_fields: tuple[str, ...]) -> object:

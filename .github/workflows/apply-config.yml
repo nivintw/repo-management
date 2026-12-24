@@ -78,6 +78,8 @@ jobs:
       # token to just those repos instead of the whole owner (zizmor github-app).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history so github.event.before is available for resolved-state diffing on push.
+          fetch-depth: 0
           # Read-only checkout — the API writes use the App token, not git (zizmor artipacked).
           persist-credentials: false
 
@@ -85,6 +87,21 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+
+      - name: Decide diff vs full drift mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.before }}
+        run: |
+          # Manual workflow_dispatch — or a push touching apply-config.yml itself (e.g. adding a
+          # forgotten secret export to recover a previous failure) — runs a full drift apply.
+          if [ "$EVENT_NAME" != "push" ] \
+            || ! git diff --quiet "$BASE_REF" HEAD -- .github/workflows/apply-config.yml; then
+            echo "base=" >>"$GITHUB_OUTPUT"
+          else
+            echo "base=$BASE_REF" >>"$GITHUB_OUTPUT"
+          fi
 
       - name: Mint an installation token scoped to the managed repos + permissions
         id: app-token
@@ -98,10 +115,12 @@ jobs:
           client-id: ${{ vars.CI_CLIENT_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           mode: write
+          base: ${{ steps.mode.outputs.base }}
 
       - name: Apply the config
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          BASE_REF: ${{ steps.mode.outputs.base }}
           # Every `value_from_env` secret across the configs must be exported here so the CLI
           # can propagate it to the managed repos (the API can't read a secret back). apply
           # skips any repo whose secret value is unset or empty and exits non-zero, so a
@@ -116,7 +135,11 @@ jobs:
           ROADMAP_PROJECT_TOKEN: ${{ secrets.ROADMAP_PROJECT_TOKEN }}
           RENOVATE_APP_PRIVATE_KEY: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
         run: |
-          uv run repo-management apply --yes
+          if [ -n "$BASE_REF" ]; then
+            uv run repo-management apply --base "$BASE_REF" --yes
+          else
+            uv run repo-management apply --drift --yes
+          fi
 
       - name: Revoke the installation token
         # The token isn't auto-revoked (we mint it ourselves, not via create-github-app-token,
