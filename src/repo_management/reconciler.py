@@ -179,16 +179,27 @@ async def _gather_fail_fast[T](coros: Iterable[Coroutine[Any, Any, T]]) -> list[
         raise
 
 
+@dataclass(frozen=True)
+class PlanOptions:
+    """Options controlling secret rotation and per-section filtering during planning."""
+
+    force_secrets: bool = False
+    source_secrets: Mapping[str, datetime] | None = None
+    sections: frozenset[str] | None = None
+
+
 async def plan_repo(
     client: AsyncGitHubClient,
     repo: Repo,
     desired: SharedConfig,
     *,
-    force_secrets: bool = False,
-    source_secrets: Mapping[str, datetime] | None = None,
+    options: PlanOptions | None = None,
 ) -> list[Change]:
     """Every manager's changes for one repository, planned concurrently in registry order."""
-    managers = build_managers(force_secrets=force_secrets, source_secrets=source_secrets)
+    opts = options or PlanOptions()
+    managers = build_managers(force_secrets=opts.force_secrets, source_secrets=opts.source_secrets)
+    if opts.sections is not None:
+        managers = [manager for manager in managers if manager.domain in opts.sections]
 
     async def run_manager(manager: Manager) -> list[Change]:
         result: list[Change] = []
@@ -211,23 +222,48 @@ class _PlannedTarget(NamedTuple):
     plan: Plan
 
 
+def needs_source_timestamps(
+    targets: Sequence[tuple[str, SharedConfig]],
+    sections_by_repo: Mapping[str, frozenset[str] | None] | None,
+) -> bool:
+    """Whether any targeted repo will inspect ``value_from_env`` source secret timestamps."""
+    for name, desired in targets:
+        sections = None if sections_by_repo is None else sections_by_repo.get(name.casefold())
+        unarchiving = desired.settings is not None and desired.settings.archived is False
+        if sections is None or unarchiving:
+            if any(s.value_from_env is not None for s in desired.all_secrets()):
+                return True
+            continue
+        if "secrets" in sections and any(
+            s.value_from_env is not None for s in desired.secrets or []
+        ):
+            return True
+        if "environments" in sections and any(
+            s.value_from_env is not None
+            for env in desired.environments or []
+            for s in env.secrets or []
+        ):
+            return True
+    return False
+
+
 async def plan_repos(
     client: AsyncGitHubClient,
     targets: Sequence[tuple[str, SharedConfig]],
     *,
     force_secrets: bool = False,
     known_repos: Iterable[str] | None = None,
+    sections_by_repo: Mapping[str, frozenset[str] | None] | None = None,
 ) -> list[Plan]:
     """Plan every ``(repo, settings)`` target concurrently, returning plans in target order."""
-    read_timestamps = not force_secrets and any(
-        secret.value_from_env is not None
-        for _, desired in targets
-        for secret in desired.all_secrets()
-    )
+    if not targets:
+        return []
+    read_timestamps = not force_secrets and needs_source_timestamps(targets, sections_by_repo)
     source_secrets = await source_secret_timestamps(client) if read_timestamps else {}
 
     async def plan_one(target: tuple[str, SharedConfig]) -> _PlannedTarget:
         name, desired = target
+        repo_sections = None if sections_by_repo is None else sections_by_repo.get(name.casefold())
         try:
             repo = await client.get_repo(name)
         except FLEET_FATAL:
@@ -282,8 +318,11 @@ async def plan_repos(
                 client,
                 repo,
                 desired,
-                force_secrets=force_secrets,
-                source_secrets=source_secrets,
+                options=PlanOptions(
+                    force_secrets=force_secrets,
+                    source_secrets=source_secrets,
+                    sections=repo_sections,
+                ),
             )
             plan = Plan(name, changes)
 
@@ -466,8 +505,7 @@ def _plan_missing_repo(
             client,
             repo,
             desired,
-            force_secrets=force_secrets,
-            source_secrets=source_secrets,
+            options=PlanOptions(force_secrets=force_secrets, source_secrets=source_secrets),
         )
         await _apply_follow_up(full_name, "created", follow_up)
 
@@ -506,8 +544,7 @@ async def _plan_archived_repo(
         client,
         repo,
         desired,
-        force_secrets=force_secrets,
-        source_secrets=source_secrets,
+        options=PlanOptions(force_secrets=force_secrets, source_secrets=source_secrets),
     )
     return Plan(name, changes)
 

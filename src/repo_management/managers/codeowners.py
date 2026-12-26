@@ -37,8 +37,7 @@ class CodeownersManager:
         if desired.codeowners is None:
             return []
 
-        header = _DEFAULT_HEADER if desired.codeowners_header is None else desired.codeowners_header
-        wanted = _render(desired.codeowners, header)
+        wanted = render_codeowners(desired.codeowners, desired.codeowners_header)
         current = await self._get(client, repo)
 
         if wanted is None:  # authoritative-absent (empty list)
@@ -120,10 +119,11 @@ class CodeownersManager:
         )
 
 
-def _render(entries: list[CodeownersEntry], header: str) -> str | None:
+def render_codeowners(entries: list[CodeownersEntry], header: str | None = None) -> str | None:
     """Render entries to a CODEOWNERS file body, or ``None`` for an authoritative-empty set."""
     if not entries:
         return None
-    header_lines = [f"# {line}" for line in (header.splitlines() or [""])]
+    effective_header = _DEFAULT_HEADER if header is None else header
+    header_lines = [f"# {line}" for line in (effective_header.splitlines() or [""])]
     lines = [*header_lines, *(f"{entry.pattern} {' '.join(entry.owners)}" for entry in entries)]
     return "\n".join(lines) + "\n"

@@ -37,17 +37,19 @@ On success:
 ## plan
 
 ```console
-repo-management plan [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--force-secrets]
+repo-management plan [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--base REF | --drift] [--force-secrets]
 ```
 
-Read-only. Computes the diff between the config and the current state of every managed repo on GitHub, and prints it without writing anything.
+Read-only. By default, resolves every repo's effective config (after `extends:` merging and order-independent normalization) against `--base` (defaulting to the repo's default branch) and queries GitHub **only for repos and sections that changed** — unchanged repos make zero API calls. Pass `--drift` to check every managed repo and every section against live GitHub.
 
 | Flag | Description |
 | --- | --- |
 | `--config-dir` | Directory holding the config files. Default: `config`. |
-| `--repo` / `-r` | Limit the run to a single `owner/name` repo, whichever config file lists it. Errors if no file in the directory lists it. |
-| `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. |
-| `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
+| `--repo` / `-r` | Limit the run to a single `owner/name` repo, whichever config file lists it. Errors if no file in the directory lists it. Plans that repo in full unless `--base` is also passed. |
+| `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. Not required when zero repos changed. |
+| `--base` | Git ref to compare resolved per-repo configs against (defaults to `origin/HEAD`, falling back to `origin/main`, `origin/master`, `main`, `master`). Mutually exclusive with `--drift`. An all-zero SHA (`0000…`) is treated as an empty baseline (all repos planned as new). |
+| `--drift` | Check every managed repo and every section against live GitHub, ignoring the git baseline (full drift check). Required to catch out-of-band UI drift or runtime value changes to `value_from_env` variables when YAML didn't change. Mutually exclusive with `--base`. |
+| `--force-secrets` | Re-push every declared secret, as if rotating them. In diff mode, automatically includes `secrets`, environments with secrets, and webhooks with `secret_from_env` even when YAML didn't change. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
 
 ### Output
 
@@ -125,17 +127,19 @@ Secret values are always redacted in output as `***`, regardless of `--force-sec
 ## apply
 
 ```console
-repo-management apply [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--force-secrets] [--yes]
+repo-management apply [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--base REF | --drift] [--force-secrets] [--yes]
 ```
 
-Applies the same diff [`plan`](#plan) would show, to every managed repo. Prints the plan first, then writes the changes to GitHub.
+Applies the same diff [`plan`](#plan) would show. Prints the plan first, then writes the changes to GitHub. Like `plan`, compares resolved per-repo configs against `--base` by default (use `--base ${{ github.event.before }}` on `push` to `main`, or `--drift` for scheduled/manual full-fleet reconciliation).
 
 | Flag | Description |
 | --- | --- |
 | `--config-dir` | Directory holding the config files. Default: `config`. |
-| `--repo` / `-r` | Limit the run to a single `owner/name` repo, whichever config file lists it. Errors if no file in the directory lists it. |
-| `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. |
-| `--force-secrets` | Re-push every declared secret, as if rotating them. By default an existing secret is left alone (values can't be read back), unless it uses `value_from_env` and the source repo's secret named by that `value_from_env` (on `$GITHUB_REPOSITORY`, set under GitHub Actions) was updated more recently, in which case it is re-pushed. |
+| `--repo` / `-r` | Limit the run to a single `owner/name` repo, whichever config file lists it. Errors if no file in the directory lists it. Reconciles that repo in full unless `--base` is also passed. |
+| `--token` | GitHub token to authenticate with. Default: `$GITHUB_TOKEN`. Not required when zero repos changed. |
+| `--base` | Git ref to compare resolved per-repo configs against (see [`plan`](#plan)). Mutually exclusive with `--drift`. |
+| `--drift` | Reconcile every managed repo and every section against live GitHub, ignoring the git baseline. Mutually exclusive with `--base`. |
+| `--force-secrets` | Re-push every declared secret, as if rotating them (see [`plan`](#plan)). |
 | `--yes` / `-y` | Skip the confirmation prompt. |
 
 If every repo is already in sync, it prints `nothing to do` and exits without prompting. If every repo with changes is skipped (see below), it doesn't prompt either: it reports the skips and exits 1. Otherwise, unless `--yes` is given, it asks:
@@ -205,15 +209,17 @@ run even though some repos were reconciled — re-run once the reported problems
 ## list-repos
 
 ```console
-repo-management list-repos [--config-dir DIR] [--format lines|names]
+repo-management list-repos [--config-dir DIR] [--format lines|names] [--changed] [--base REF]
 ```
 
-Lists every managed repo, sorted: the `repos:` lists of every file in the config directory that declares its own. It loads the files exactly as `plan` does, so a file that fails to load, or a repo listed in two files, is an error here too. No network access.
+Lists managed repos, sorted: the `repos:` lists of every file in the config directory that declares its own. Pass `--changed` (or `--base REF`) to output only repos whose resolved config changed relative to the git baseline (empty output if none changed). No network access.
 
 | Flag | Description |
 | --- | --- |
 | `--config-dir` | Directory holding the config files. Default: `config`. |
 | `--format` / `-f` | Output shape: `lines` or `names`. Default: `lines`. |
+| `--changed` | List only repos whose resolved config changed relative to `--base` (or the default branch). |
+| `--base` | Git ref to compare resolved per-repo configs against (implies `--changed`). |
 
 ### Formats
 

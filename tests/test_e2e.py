@@ -247,11 +247,11 @@ def test_full_lifecycle_create_reconcile_update_and_prune(
     assert listed.exit_code == 0
     assert listed.stdout.strip() == "new-repo"
 
-    planned = runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)])
+    planned = runner.invoke(cli.app, ["plan", "--drift", "--config-dir", str(tmp_path)])
     assert planned.exit_code == 0
     assert "+ [repo] org/new-repo" in planned.stdout
 
-    applied = runner.invoke(cli.app, ["apply", "--config-dir", str(tmp_path), "--yes"])
+    applied = runner.invoke(cli.app, ["apply", "--drift", "--config-dir", str(tmp_path), "--yes"])
     assert applied.exit_code == 0, applied.stdout + applied.stderr
     state = fake_gh.repos["org/new-repo"]
     assert state.payload["private"] is True
@@ -266,13 +266,13 @@ def test_full_lifecycle_create_reconcile_update_and_prune(
     assert any(a["bypass_mode"] == "exempt" for a in main_guard["bypass_actors"])
 
     # Re-plan proves idempotency across all 13 managers
-    replan = runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)])
+    replan = runner.invoke(cli.app, ["plan", "--drift", "--config-dir", str(tmp_path)])
     assert replan.exit_code == 0
     assert "0 change(s)" in replan.stdout
 
     # In-place updates across codeowners, add-only collaborator, webhook, pages, rulesets, envs
     cfg.write_text(_UPDATE_REPO_YAML, encoding="utf-8")
-    upd = runner.invoke(cli.app, ["apply", "--config-dir", str(tmp_path), "--yes"])
+    upd = runner.invoke(cli.app, ["apply", "--drift", "--config-dir", str(tmp_path), "--yes"])
     assert upd.exit_code == 0, upd.stdout + upd.stderr
     assert state.variables["REPO_VAR"]["value"] == "updated-var"
     assert state.env_variables["production"]["ENV_VAR"]["value"] == "staging"
@@ -286,7 +286,7 @@ def test_full_lifecycle_create_reconcile_update_and_prune(
     state.collaborators["intruder"] = {"login": "intruder", "role_name": "push", "direct": True}
     state.teams["stale-team"] = {"slug": "stale-team", "permissions": {"pull": True}}
     cfg.write_text(_PRUNE_REPO_YAML, encoding="utf-8")
-    pruned = runner.invoke(cli.app, ["apply", "--config-dir", str(tmp_path), "--yes"])
+    pruned = runner.invoke(cli.app, ["apply", "--drift", "--config-dir", str(tmp_path), "--yes"])
     assert pruned.exit_code == 0, pruned.stdout + pruned.stderr
     assert set(state.labels) == {"bug"}
     assert all(
@@ -311,7 +311,10 @@ def test_full_lifecycle_create_reconcile_update_and_prune(
         and b.get("squash_merge_commit_title") == "PR_TITLE"
         for b in patch_bodies
     )
-    assert "0 change(s)" in runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)]).stdout
+    assert (
+        "0 change(s)"
+        in runner.invoke(cli.app, ["plan", "--drift", "--config-dir", str(tmp_path)]).stdout
+    )
 
 
 async def test_archived_repo_lifecycle_and_wave_safety(fake_gh: FakeGitHub) -> None:
@@ -556,7 +559,7 @@ def test_cli_filtering_diagnostics_and_error_isolation(
         "fleet.yml",
         "repos:\n  - org/good\n  - org/missing-no-vis\nsettings:\n  description: updated\n",
     )
-    plan_res = runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)])
+    plan_res = runner.invoke(cli.app, ["plan", "--drift", "--config-dir", str(tmp_path)])
     assert plan_res.exit_code == 1
     assert "! [repo] org/missing-no-vis" in plan_res.stdout
 
@@ -576,7 +579,7 @@ def test_cli_filtering_diagnostics_and_error_isolation(
     assert declined.exit_code == 1
     assert fake_gh.repos["org/good"].payload["description"] == "old"
 
-    partial = runner.invoke(cli.app, ["apply", "--config-dir", str(tmp_path), "--yes"])
+    partial = runner.invoke(cli.app, ["apply", "--drift", "--config-dir", str(tmp_path), "--yes"])
     assert partial.exit_code == 1
     assert fake_gh.repos["org/good"].payload["description"] == "updated"
 
@@ -813,11 +816,11 @@ def test_renamed_and_transferred_repositories(
         "archived.yml",
         "repos: [org/old-archived]\nsettings:\n  archived: true\n",
     )
-    applied = runner.invoke(cli.app, ["apply", "--config-dir", str(single_dir), "--yes"])
+    applied = runner.invoke(cli.app, ["apply", "--drift", "--config-dir", str(single_dir), "--yes"])
     assert applied.exit_code == 0, applied.stdout + applied.stderr
     assert fake_gh.repos["org/new-name"].payload["description"] == "after"
 
-    replan = runner.invoke(cli.app, ["plan", "--config-dir", str(single_dir)])
+    replan = runner.invoke(cli.app, ["plan", "--drift", "--config-dir", str(single_dir)])
     assert replan.exit_code == 0
     assert "✓ org/old-name: in sync" in replan.stdout
     assert "✓ org/old-archived: in sync (archived)" in replan.stdout
@@ -829,7 +832,9 @@ def test_renamed_and_transferred_repositories(
     transfer_dir = tmp_path / "transfer"
     transfer_dir.mkdir()
     _write(transfer_dir, "fleet.yml", "repos: [org/moved]\nsettings:\n  description: stolen\n")
-    transfer_res = runner.invoke(cli.app, ["apply", "--config-dir", str(transfer_dir), "--yes"])
+    transfer_res = runner.invoke(
+        cli.app, ["apply", "--drift", "--config-dir", str(transfer_dir), "--yes"]
+    )
     assert transfer_res.exit_code == 1
     assert "transferred to a different owner (other-org/moved)" in transfer_res.stdout
     assert fake_gh.repos["other-org/moved"].payload["description"] == "before"
@@ -879,7 +884,7 @@ settings:
   description: updated
 """,
     )
-    plan_res = runner.invoke(cli.app, ["plan", "--config-dir", str(tmp_path)])
+    plan_res = runner.invoke(cli.app, ["plan", "--drift", "--config-dir", str(tmp_path)])
     assert plan_res.exit_code == 1
     for title in ("org/old-name", "org/new-name", "org/old-archived", "org/new-archived"):
         assert f"! [repo] {title}:" in plan_res.stdout
@@ -891,7 +896,7 @@ settings:
     assert filtered_dup.exit_code == 1
     assert "! [repo] org/old-name:" in filtered_dup.stdout
 
-    apply_res = runner.invoke(cli.app, ["apply", "--config-dir", str(tmp_path), "--yes"])
+    apply_res = runner.invoke(cli.app, ["apply", "--drift", "--config-dir", str(tmp_path), "--yes"])
     assert apply_res.exit_code == 1
     assert fake_gh.repos["org/new-name"].payload["description"] == "untouched"
     assert fake_gh.repos["org/healthy"].payload["description"] == "updated"
