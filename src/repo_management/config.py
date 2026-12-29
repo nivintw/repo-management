@@ -610,8 +610,8 @@ class Environment(Strict):
     def _no_raw_duplicates(cls, data: object) -> object:
         if isinstance(data, dict):
             for field in ("secrets", "variables"):
-                if isinstance(raw := data.get(field), list):
-                    _reject_duplicates(raw, ("environments", field))
+                if isinstance(raw := data.get(field), list | tuple):
+                    _reject_duplicates(raw, ("environments", field), exc_type=ValueError)
         return data
 
     @model_validator(mode="after")
@@ -737,8 +737,12 @@ class SharedConfig(Strict):
     def _no_raw_duplicates(cls, data: object) -> object:
         if isinstance(data, dict):
             for path, spec in _KEYED_LISTS.items():
-                if len(path) == 1 and spec.unique and isinstance(raw := data.get(path[0]), list):
-                    _reject_duplicates(raw, path)
+                if (
+                    len(path) == 1
+                    and spec.unique
+                    and isinstance(raw := data.get(path[0]), list | tuple)
+                ):
+                    _reject_duplicates(raw, path, exc_type=ValueError)
         return data
 
     @model_validator(mode="after")
@@ -1126,15 +1130,17 @@ def _raw_identity(spec: _KeySpec, item: object) -> _Identity | None:
     return (raw_key, values) if len(values) == len(raw_overlap) else None
 
 
-def _reject_duplicates(items: list[Any], path: tuple[str, ...]) -> None:
-    """Raise if two raw entries in the list at ``path`` name the same item."""
+def _reject_duplicates(
+    items: Iterable[Any], path: tuple[str, ...], *, exc_type: type[Exception] = ConfigError
+) -> None:
+    """Raise if two raw entries in the sequence at ``path`` name the same item."""
     spec = _KEYED_LISTS[path]
     identities = [identity for item in items if (identity := _raw_identity(spec, item)) is not None]
     duplicates = _repeated_labels(((key, (key, over)) for key, over in identities), spec)
     if duplicates:
         overlapping = f" with overlapping {spec.overlap}" if spec.overlap else ""
         msg = f"{'.'.join(path)}: {spec.field} {duplicates} listed more than once{overlapping}"
-        raise ConfigError(msg)
+        raise exc_type(msg)
 
 
 def _deep_merge(
