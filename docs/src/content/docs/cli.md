@@ -132,6 +132,10 @@ repo-management apply [--config-dir DIR] [--repo owner/name] [--token TOKEN] [--
 
 Applies the same diff [`plan`](#plan) would show. Prints the plan first, then writes the changes to GitHub. Like `plan`, compares resolved per-repo configs against `--base` by default (pass `--base ${{ github.event.before }}` on `push` to `main`, or `--drift` for scheduled/manual full-fleet reconciliation).
 
+:::tip[Prevent dropped runs under GitHub Actions concurrency]
+When running `apply --base ${{ github.event.before }}` on `push` to `main`, set `queue: max` (with `cancel-in-progress: false`) in your workflow's `concurrency:` block. GitHub Actions' default single-slot pending queue cancels an older pending push when a third push arrives, and the newer push's `github.event.before..HEAD` range would not cover the cancelled middle push's changes.
+:::
+
 | Flag | Description |
 | --- | --- |
 | `--config-dir` | Directory holding the config files. Default: `config`. |

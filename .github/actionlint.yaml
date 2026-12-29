@@ -10,7 +10,12 @@
 # (rhysd/actionlint#711) and reports it as a malformed reference. This ignores exactly that
 # report, for `$/` references only; every other actionlint check still runs. Remove it once
 # actionlint supports the syntax.
+# GitHub added `concurrency.queue: max` in May 2026 to allow sequential FIFO queues of up to
+# 100 pending runs instead of cancelling older pending runs. actionlint 1.7.12 doesn't know the
+# `queue` key yet and rejects it as an unexpected key. Remove this ignore once actionlint adds
+# schema support for it.
 paths:
   .github/workflows/**/*.{yml,yaml}:
     ignore:
       - '"\$/'
+      - 'unexpected key "queue" for "concurrency" section'
