@@ -161,19 +161,17 @@ def test_git_e2e_refactor_scoping_shallow_and_drift(
     # Splitting files across extends without effective config changes -> 0 API calls
     _write(cfg / "a.yml", "extends: base.yml\nrepos: [org/alpha]\n")
     _write(cfg / "beta.yml", "extends: base.yml\nrepos: [org/beta]\n")
-    assert (
-        "3 unchanged, skipped" in runner.invoke(cli.app, ["plan", "--config-dir", str(cfg)]).stdout
+    res = runner.invoke(cli.app, ["plan", "--config-dir", str(cfg)])
+    assert res.exit_code == 0, res.stdout + res.stderr
+    assert "3 unchanged, skipped" in res.stdout
+    res = runner.invoke(cli.app, ["apply", "--config-dir", str(cfg), "--yes"])
+    assert res.exit_code == 0, res.stdout + res.stderr
+    assert "3 unchanged, skipped" in res.stdout
+    res = runner.invoke(
+        cli.app, ["list-repos", "--config-dir", str(cfg), "--changed", "--format", "names"]
     )
-    assert (
-        "3 unchanged, skipped"
-        in runner.invoke(cli.app, ["apply", "--config-dir", str(cfg), "--yes"]).stdout
-    )
-    assert (
-        runner.invoke(
-            cli.app, ["list-repos", "--config-dir", str(cfg), "--changed", "--format", "names"]
-        ).stdout
-        == ""
-    )
+    assert res.exit_code == 0, res.stdout + res.stderr
+    assert res.stdout == ""
     assert fake_gh.calls == []
 
     # Edit ONLY labels in shared/common.yml; org/gamma overrides bug -> only alpha & beta /labels
@@ -182,18 +180,16 @@ def test_git_e2e_refactor_scoping_shallow_and_drift(
         'settings:\n  description: Shared\nlabels:\n  - {name: bug, color: "111111"}\n'
         "rulesets:\n  - {name: guard, rules: [{type: deletion}]}\n",
     )
-    assert (
-        runner.invoke(
-            cli.app, ["list-repos", "--config-dir", str(cfg), "--changed", "--format", "names"]
-        ).stdout.strip()
-        == "alpha,beta"
+    res = runner.invoke(
+        cli.app, ["list-repos", "--config-dir", str(cfg), "--changed", "--format", "names"]
     )
-    assert (
-        "1 unchanged, skipped"
-        in runner.invoke(
-            cli.app, ["plan", "--config-dir", str(cfg), "--repo", "org/gamma", "--base", "main"]
-        ).stdout
+    assert res.exit_code == 0, res.stdout + res.stderr
+    assert res.stdout.strip() == "alpha,beta"
+    res = runner.invoke(
+        cli.app, ["plan", "--config-dir", str(cfg), "--repo", "org/gamma", "--base", "main"]
     )
+    assert res.exit_code == 0, res.stdout + res.stderr
+    assert "1 unchanged, skipped" in res.stdout
     assert fake_gh.calls == []
 
     plan_res = runner.invoke(cli.app, ["plan", "--config-dir", str(cfg)])
@@ -231,13 +227,12 @@ def test_git_baseline_errors_and_guards(tmp_path: Path) -> None:
     """Verify NULL_GIT_SHA, absent baseline config, and fail-closed error guards."""
     plain = tmp_path / "plain"
     _write(plain / "fleet.yml", "repos: [org/a]\n")
-    assert "--drift" in runner.invoke(cli.app, ["plan", "--config-dir", str(plain)]).stderr
-    assert (
-        "cannot be used together"
-        in runner.invoke(
-            cli.app, ["plan", "--drift", "--base", "main", "--config-dir", str(plain)]
-        ).stderr
-    )
+    res = runner.invoke(cli.app, ["plan", "--config-dir", str(plain)])
+    assert res.exit_code != 0
+    assert "--drift" in res.stderr
+    res = runner.invoke(cli.app, ["plan", "--drift", "--base", "main", "--config-dir", str(plain)])
+    assert res.exit_code != 0
+    assert "cannot be used together" in res.stderr
 
     repo = _init_repo(tmp_path / "repo")
     _write(repo / "README.md", "hi\n")

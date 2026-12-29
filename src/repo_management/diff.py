@@ -165,9 +165,12 @@ def _baseline_yaml_entries(
     repo_root: Path, commit: str, rel_dir: PurePosixPath
 ) -> list[tuple[str, str]]:
     listed = _git(["ls-tree", "-r", "-z", commit], cwd=repo_root)
+    if listed.returncode != 0:
+        msg = f"failed to list baseline tree at {commit[:12]} — pass --drift"
+        raise ConfigError(msg)
     entries: list[tuple[str, str]] = []
     has_direct = False
-    for raw in listed.stdout.split(b"\0") if listed.returncode == 0 else ():
+    for raw in listed.stdout.split(b"\0"):
         if not raw:
             continue
         meta, _, raw_path = raw.partition(b"\t")
@@ -225,7 +228,14 @@ def load_fleet_at_ref(config_dir: Path, base: str | None = None) -> list[Applied
         tmp_root = Path(tmp).resolve()
         stream = io.BytesIO(batch.stdout)
         for posix_path, _ in entries:
-            size = int(stream.readline().decode("utf-8").split()[2])
+            header = stream.readline().decode("utf-8", errors="replace").split()
+            if len(header) < _LS_TREE_HEADER_FIELDS or header[1] != "blob":
+                msg = (
+                    f"failed to read baseline blob {posix_path!r} at {base or commit[:12]} — "
+                    "pass --drift"
+                )
+                raise ConfigError(msg)
+            size = int(header[2])
             content = stream.read(size)
             stream.read(1)
             dest = (tmp_root / posix_path).resolve()

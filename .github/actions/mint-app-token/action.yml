@@ -97,7 +97,7 @@ runs:
             repos = bare_repo_names(target_names)
             if (
                 target_names[0].split("/", 1)[0].casefold() == owner.casefold()
-                and this_repo not in repos
+                and this_repo.casefold() not in {r.casefold() for r in repos}
                 and needs_source_timestamps(diff.targets, diff.sections_by_repo)
             ):
                 repos = sorted([*repos, this_repo])
