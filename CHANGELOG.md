@@ -7,6 +7,22 @@ SPDX-License-Identifier: MIT
 
 <!-- release-please manages this file; new releases are prepended above the history below. -->
 
+## [6.0.0](https://github.com/nivintw/repo-management/compare/v5.3.0...v6.0.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* plan and apply now compare resolved per-repo configs against the git baseline (--base) by default and skip unchanged repos and sections. Pass --base <ref> (e.g. github.event.before on push) or --drift for full-fleet reconciliation and non-git directories.
+
+### Features
+
+* Diff resolved per-repo configs against git baseline by default ([49be57b](https://github.com/nivintw/repo-management/commit/49be57bc5aab00b3623bc4ee4a6356f808fb69a1))
+
+
+### Bug Fixes
+
+* Harden baseline git reading, duplicate validation, and workflow guards ([3929ed2](https://github.com/nivintw/repo-management/commit/3929ed2399f168e2fb2b31b04e35fd06b53a47d4))
+
 ## [5.3.0](https://github.com/nivintw/repo-management/compare/v5.2.0...v5.3.0) (2026-12-23)
 
 
