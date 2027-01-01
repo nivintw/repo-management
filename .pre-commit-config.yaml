@@ -86,7 +86,7 @@ repos:
         additional_dependencies: ["shellcheck-py"]
 
   - repo: https://github.com/woodruffw/zizmor-pre-commit
-    rev: v1.33.1
+    rev: v1.34.0
     hooks:
       - id: zizmor
         name: "🔒 ci · Audit workflows for security issues (zizmor)"
@@ -199,7 +199,7 @@ repos:
         #   matchPackageNames: ["validate-pyproject-schema-store"], enabled: false
         # (then you re-bump manually once upstream is fixed).
         language: python
-        additional_dependencies: ["validate-pyproject-schema-store[all]==2026.12.29"]
+        additional_dependencies: ["validate-pyproject-schema-store[all]==2026.12.30"]
 
   # --------------------------------- 📐 YAML ---------------------------------------- #
   # check-yaml (above) only checks that YAML *parses*; yamllint enforces style — indentation,
@@ -230,7 +230,7 @@ repos:
   # Plain Conventional Commits (no gitmoji): release-please derives version bumps from
   # commit types and cannot parse a leading emoji, so commits must start with the bare type.
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: v4.21.2
+    rev: v4.21.3
     hooks:
       - id: commitizen
         name: "✨ commit-msg · Enforce Conventional Commits"
