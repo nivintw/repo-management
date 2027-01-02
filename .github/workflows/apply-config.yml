@@ -46,10 +46,12 @@ on:
 permissions:
   contents: read
 
-# Serialize applies so overlapping merges can't race writes to the same repos.
+# Serialize applies sequentially (FIFO) so overlapping merges can't race writes or drop middle
+# pushes whose diff range (`github.event.before..HEAD`) wouldn't be covered by a later push.
 concurrency:
   group: apply-config-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   preflight:
